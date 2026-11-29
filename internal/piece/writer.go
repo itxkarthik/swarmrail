@@ -38,14 +38,15 @@ func NewPieceWriter(outputPath string, tf *torrent.TorrentFile, resume, prealloc
 	type target struct {
 		path   string
 		length int64
+		pad    bool
 	}
 	var targets []target
 	if len(tf.Files) == 0 {
-		targets = []target{{filepath.Join(outputPath, tf.Name), tf.Length}}
+		targets = []target{{filepath.Join(outputPath, tf.Name), tf.Length, false}}
 	} else {
 		baseDir := filepath.Join(outputPath, tf.Name)
 		for _, entry := range tf.Files {
-			targets = append(targets, target{filepath.Join(append([]string{baseDir}, entry.Path...)...), entry.Length})
+			targets = append(targets, target{filepath.Join(append([]string{baseDir}, entry.Path...)...), entry.Length, entry.Pad})
 		}
 	}
 
@@ -55,6 +56,12 @@ func NewPieceWriter(outputPath string, tf *torrent.TorrentFile, resume, prealloc
 		files:    make([]*os.File, 0, len(targets)),
 	}
 	for _, t := range targets {
+		if t.pad {
+			// BEP 47: pad files are all zeros and are never created on disk.
+			pw.files = append(pw.files, nil)
+			pw.lengths = append(pw.lengths, t.length)
+			continue
+		}
 		dir := filepath.Dir(t.path)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			pw.Close()
@@ -109,6 +116,11 @@ func (pw *PieceWriter) ReadBlock(index, begin uint32, data []byte) (int, error) 
 func (pw *PieceWriter) readAt(p []byte, off int64) (int, error) {
 	total := 0
 	for _, s := range fileSpans(pw.lengths, off, int64(len(p))) {
+		if pw.files[s.file] == nil { // pad file
+			clear(p[s.bufOff : s.bufOff+s.length])
+			total += int(s.length)
+			continue
+		}
 		n, err := pw.files[s.file].ReadAt(p[s.bufOff:s.bufOff+s.length], s.fileOff)
 		total += n
 		if int64(n) == s.length {
@@ -129,6 +141,10 @@ func (pw *PieceWriter) readAt(p []byte, off int64) (int, error) {
 func (pw *PieceWriter) writeAt(p []byte, off int64) error {
 	written := int64(0)
 	for _, s := range fileSpans(pw.lengths, off, int64(len(p))) {
+		if pw.files[s.file] == nil { // pad file: nothing to store
+			written += s.length
+			continue
+		}
 		if _, err := pw.files[s.file].WriteAt(p[s.bufOff:s.bufOff+s.length], s.fileOff); err != nil {
 			return fmt.Errorf("file %d: %w", s.file, err)
 		}
@@ -144,6 +160,9 @@ func (pw *PieceWriter) writeAt(p []byte, off int64) error {
 func (pw *PieceWriter) Close() error {
 	var firstErr error
 	for _, f := range pw.files {
+		if f == nil { // pad file
+			continue
+		}
 		if err := f.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}

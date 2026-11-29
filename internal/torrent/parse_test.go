@@ -145,3 +145,35 @@ func TestParseAcceptsNonPowerOfTwoPieceLength(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 }
+
+func TestParsePrivateAndPadAttr(t *testing.T) {
+	data, err := bencode.Marshal(map[string]any{
+		"announce": "http://tracker.example/announce",
+		"info": map[string]any{
+			"name":         "bundle",
+			"piece length": int64(8),
+			"pieces":       strings.Repeat("x", 20),
+			"private":      int64(1),
+			"files": []any{
+				map[string]any{"length": int64(3), "path": []any{"a"}},
+				map[string]any{"length": int64(1), "path": []any{".pad", "1"}, "attr": "p"},
+				map[string]any{"length": int64(4), "path": []any{"b"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tf TorrentFile
+	if err := tf.Parse(data); err != nil {
+		t.Fatal(err)
+	}
+	if !tf.Private {
+		t.Error("Private = false, want true")
+	}
+	for i, want := range []bool{false, true, false} {
+		if tf.Files[i].Pad != want {
+			t.Errorf("Files[%d].Pad = %v, want %v", i, tf.Files[i].Pad, want)
+		}
+	}
+}

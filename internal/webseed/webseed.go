@@ -208,6 +208,10 @@ func (s *urlListSource) FetchPiece(ctx context.Context, index uint32, length int
 		if overlapStart >= overlapEnd {
 			continue
 		}
+		if entry.Pad { // BEP 47: zeros that webseeds do not serve
+			out = append(out, make([]byte, overlapEnd-overlapStart)...)
+			continue
+		}
 		part, err := s.fetchRange(ctx, s.multiFileURL(entry.Path), overlapStart-fileStart, overlapEnd-overlapStart)
 		if err != nil {
 			return nil, err

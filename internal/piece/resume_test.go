@@ -175,3 +175,33 @@ func TestResumePieceReadCostIndependentOfFileCount(t *testing.T) {
 		t.Fatalf("readPiece allocated %.0f times for a one-file piece of a %d-file torrent", allocs, files)
 	}
 }
+
+func TestResumeVerifiesAcrossPadFile(t *testing.T) {
+	payload := []byte("abc\x00defg")
+	tf := resumeTestTorrent("bundle", payload)
+	tf.Files = []torrent.FileEntry{
+		{Length: 3, Path: []string{"a"}},
+		{Length: 1, Path: []string{".pad", "1"}, Pad: true},
+		{Length: 4, Path: []string{"b"}},
+	}
+	dir := t.TempDir()
+	base := filepath.Join(dir, tf.Name)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"a": "abc", "b": "defg"} {
+		if err := os.WriteFile(filepath.Join(base, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true}); err != nil {
+		t.Fatal(err)
+	}
+	state, report, err := LoadVerifiedResume(dir, tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Completed[0] || report.ResetPieces != 0 {
+		t.Fatalf("completed=%v reset=%d, want the piece kept", state.Completed, report.ResetPieces)
+	}
+}
