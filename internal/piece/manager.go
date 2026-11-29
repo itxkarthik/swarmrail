@@ -63,6 +63,7 @@ type Manager struct {
 
 	requestTimeout time.Duration // snub timeout for outstanding block requests
 	preallocate    bool          // reserve each file's full size up front (--preallocate)
+	webseedRetry   time.Duration // first webseed backoff; doubles to maxWebseedRetry
 
 	mu         sync.Mutex
 	inProgress map[uint32]bool
@@ -101,6 +102,7 @@ func NewManager(torrent *torrent.TorrentFile, peers []*peer.PeerConnection) *Man
 		pieceResults:   make(chan PieceResult, 32),
 		inProgress:     make(map[uint32]bool),
 		requestTimeout: defaultRequestTimeout,
+		webseedRetry:   time.Second,
 		logWriter:      os.Stderr,
 	}
 }
@@ -494,8 +496,36 @@ func (m *Manager) downloadPiece(ctx context.Context, p *peer.PeerConnection, idx
 	return nil
 }
 
+// maxWebseedRetry caps the webseed backoff.
+const maxWebseedRetry = time.Minute
+
+// webseedWorker fetches pieces from one webseed until the download ends or
+// the source is disabled. Fetch errors and corrupt pieces back off and
+// retry: a webseed may be the only source, so giving up would hang the
+// download.
 func (m *Manager) webseedWorker(ctx context.Context, source webseed.Source) {
+	backoff := m.webseedRetry
+	wait := func() bool {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		backoff = min(2*backoff, maxWebseedRetry)
+		select {
+		case <-timer.C:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	for {
+		if ctx.Err() != nil || source.Snapshot().State == webseed.StateDisabled {
+			return
+		}
+		if !source.Available() { // in a server-requested backoff
+			if !wait() {
+				return
+			}
+			continue
+		}
 		idx := m.nextWebSeedPiece()
 		if idx == -1 {
 			return
@@ -505,14 +535,20 @@ func (m *Manager) webseedWorker(ctx context.Context, source webseed.Source) {
 		data, err := source.FetchPiece(ctx, uint32(idx), int64(pieceSize))
 		if err != nil {
 			m.markNotInProgress(uint32(idx))
-			return
+			if !wait() {
+				return
+			}
+			continue
 		}
 		m.transferred.Add(uint64(len(data)))
 		if !m.verifyPiece(uint32(idx), data) {
-			source.Disable()
 			m.markNotInProgress(uint32(idx))
-			return
+			if source.HashFailed() || !wait() {
+				return
+			}
+			continue
 		}
+		backoff = m.webseedRetry
 
 		select {
 		case m.pieceResults <- PieceResult{Index: uint32(idx), Data: data}:

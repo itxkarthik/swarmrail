@@ -3,10 +3,12 @@ package piece
 import (
 	"context"
 	"crypto/sha1"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,8 +28,9 @@ func (f *fakeWebSeed) FetchPiece(ctx context.Context, index uint32, length int64
 	copy(out, data)
 	return out, nil
 }
-func (f *fakeWebSeed) Disable()        {}
-func (f *fakeWebSeed) Available() bool { return true }
+func (f *fakeWebSeed) Disable()         {}
+func (f *fakeWebSeed) HashFailed() bool { return false }
+func (f *fakeWebSeed) Available() bool  { return true }
 func (f *fakeWebSeed) Snapshot() webseed.Snapshot {
 	return webseed.Snapshot{Name: f.Name(), State: webseed.StateReady}
 }
@@ -513,5 +516,57 @@ func TestMarkers(t *testing.T) {
 	m.markNotInProgress(1)
 	if m.isInProgress(1) {
 		t.Fatal("piece 1 should not be in progress after clearing")
+	}
+}
+
+// flakySeed fails its first `failures` fetches, then serves pieces.
+type flakySeed struct {
+	fakeWebSeed
+	failures int
+	calls    atomic.Int32
+}
+
+func (f *flakySeed) FetchPiece(ctx context.Context, index uint32, length int64) ([]byte, error) {
+	if int(f.calls.Add(1)) <= f.failures {
+		return nil, errors.New("transient failure")
+	}
+	return f.fakeWebSeed.FetchPiece(ctx, index, length)
+}
+
+func TestWebseedWorkerRetriesTransientErrors(t *testing.T) {
+	piece0 := []byte("abcd")
+	tf := &torrent.TorrentFile{Name: "out.bin", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{sha1.Sum(piece0)}}
+	m := NewManager(tf, nil)
+	m.webseedRetry = 10 * time.Millisecond
+	m.webseeds = []webseed.Source{&flakySeed{fakeWebSeed: fakeWebSeed{pieces: map[uint32][]byte{0: piece0}}, failures: 2}}
+	m.SetLogWriter(io.Discard)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := m.Download(ctx, t.TempDir(), false); err != nil {
+		t.Fatalf("download with a webseed that recovers: %v", err)
+	}
+}
+
+func TestWebseedWorkerStopsOnCancel(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "out.bin", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{{}}}
+	m := NewManager(tf, nil)
+	m.webseedRetry = 10 * time.Millisecond
+	seed := &flakySeed{failures: 1 << 30}
+	m.webseeds = []webseed.Source{seed}
+	m.SetLogWriter(io.Discard)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- m.Download(ctx, t.TempDir(), false) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Download did not return after cancel")
+	}
+	if seed.calls.Load() < 3 {
+		t.Fatalf("source tried %d times in 200ms, want it retried", seed.calls.Load())
 	}
 }
