@@ -17,11 +17,17 @@ const requestTimeout = 30 * time.Second
 
 var ErrUnavailable = fmt.Errorf("webseed unavailable")
 
+// sharedClient serves every webseed so they share one connection pool.
+var sharedClient = &http.Client{Timeout: requestTimeout}
+
 // Source fetches complete torrent pieces over HTTP.
 type Source interface {
 	Name() string
 	FetchPiece(ctx context.Context, index uint32, length int64) ([]byte, error)
 	Disable()
+	// HashFailed records a piece from this source that failed its hash
+	// check and reports whether the source is now disabled.
+	HashFailed() bool
 	Available() bool
 	Snapshot() Snapshot
 }
@@ -44,6 +50,7 @@ type baseSource struct {
 	name         string
 	client       *http.Client
 	disabled     bool
+	hashFailures int
 	backoffUntil time.Time
 	active       int
 	mu           sync.Mutex
@@ -51,10 +58,8 @@ type baseSource struct {
 
 func newBaseSource(name string) baseSource {
 	return baseSource{
-		name: name,
-		client: &http.Client{
-			Timeout: requestTimeout,
-		},
+		name:   name,
+		client: sharedClient,
 	}
 }
 
@@ -64,6 +69,19 @@ func (s *baseSource) Disable() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.disabled = true
+}
+
+// maxHashFailures disables a source that keeps sending corrupt pieces.
+const maxHashFailures = 3
+
+func (s *baseSource) HashFailed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hashFailures++
+	if s.hashFailures >= maxHashFailures {
+		s.disabled = true
+	}
+	return s.disabled
 }
 
 func (s *baseSource) Available() bool {

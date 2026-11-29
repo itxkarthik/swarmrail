@@ -176,3 +176,15 @@ func TestURLListSkipsPadFiles(t *testing.T) {
 		t.Fatalf("data = %q", data)
 	}
 }
+
+func TestSourceDisabledAfterThreeHashFailures(t *testing.T) {
+	source := NewSources(&torrent.TorrentFile{Name: "f", Length: 1, PieceLength: 1, URLList: []string{"http://seed.example/"}})[0]
+	for i := 1; i <= 2; i++ {
+		if source.HashFailed() {
+			t.Fatalf("disabled after %d hash failure(s), want 3", i)
+		}
+	}
+	if !source.HashFailed() || source.Available() {
+		t.Fatal("source still available after three hash failures")
+	}
+}
