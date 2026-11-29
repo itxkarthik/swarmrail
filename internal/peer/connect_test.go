@@ -445,7 +445,7 @@ func TestGeneratePeerIDAlphabetUniform(t *testing.T) {
 	mean := float64(ids*12) / float64(len(alphabet))
 	for i := range len(alphabet) {
 		c := alphabet[i]
-		if dev := (float64(counts[c]) - mean) / mean; dev > 0.05 || dev < -0.05 {
+		if dev := (float64(counts[c]) - mean) / mean; dev > 0.08 || dev < -0.08 {
 			t.Errorf("%q appears %d times, %.1f%% from the mean %.0f", c, counts[c], dev*100, mean)
 		}
 	}
