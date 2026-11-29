@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
 	"testing"
 )
 
@@ -337,5 +338,42 @@ func TestValidateBitfieldStrict(t *testing.T) {
 				t.Fatalf("err = %v, want ErrInvalidMessage", err)
 			}
 		})
+	}
+}
+
+func pieceFrame() *Message {
+	return BuildPiece(1, 0, make([]byte, MaxBlockLength))
+}
+
+func BenchmarkWriteMessagePiece(b *testing.B) {
+	msg := pieceFrame()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := WriteMessage(io.Discard, msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadMessagePiece(b *testing.B) {
+	var frame bytes.Buffer
+	if err := WriteMessage(&frame, pieceFrame()); err != nil {
+		b.Fatal(err)
+	}
+	raw := frame.Bytes()
+	r := bytes.NewReader(raw)
+	b.ReportAllocs()
+	for b.Loop() {
+		r.Reset(raw)
+		if _, err := ReadMessage(r); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Writing a 16 KiB piece must not copy the payload into a new frame buffer.
+func TestWriteMessageAllocsDoNotCopyPayload(t *testing.T) {
+	if got := testing.Benchmark(BenchmarkWriteMessagePiece).AllocedBytesPerOp(); got >= 1024 {
+		t.Fatalf("WriteMessage allocates %d bytes per 16 KiB piece, want < 1024", got)
 	}
 }
