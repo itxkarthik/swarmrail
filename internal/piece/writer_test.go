@@ -193,3 +193,16 @@ func TestPieceWriterSkipsPadFiles(t *testing.T) {
 		t.Fatalf("ReadPiece = %q, %v; want %q", got, err, payload)
 	}
 }
+
+// fallocate(2) rejects a zero length; empty files must still preallocate.
+func TestNewPieceWriterPreallocatesEmptyFile(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "bundle", Length: 4, PieceLength: 4, Files: []torrent.FileEntry{
+		{Length: 0, Path: []string{"empty.txt"}},
+		{Length: 4, Path: []string{"data.bin"}},
+	}}
+	pw, err := NewPieceWriter(t.TempDir(), tf, false, true)
+	if err != nil {
+		t.Fatalf("preallocating a torrent with an empty file: %v", err)
+	}
+	pw.Close()
+}

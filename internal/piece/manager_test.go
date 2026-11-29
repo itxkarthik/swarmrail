@@ -570,3 +570,35 @@ func TestWebseedWorkerStopsOnCancel(t *testing.T) {
 		t.Fatalf("source tried %d times in 200ms, want it retried", seed.calls.Load())
 	}
 }
+
+// A webseed must not quit while every missing piece is held elsewhere: the
+// holder may drop it, leaving the webseed as the only source.
+func TestWebseedWorkerWaitsWhilePiecesInProgress(t *testing.T) {
+	piece0 := []byte("abcd")
+	tf := &torrent.TorrentFile{Name: "out.bin", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{sha1.Sum(piece0)}}
+	m := NewManager(tf, nil)
+	m.webseedRetry = 10 * time.Millisecond
+	m.SetLogWriter(io.Discard)
+	m.inProgress[0] = true // a peer holds the only piece
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	seed := &fakeWebSeed{pieces: map[uint32][]byte{0: piece0}}
+	done := make(chan struct{})
+	go func() { m.webseedWorker(ctx, seed); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	m.markNotInProgress(0) // the peer gives it back
+
+	select {
+	case res := <-m.pieceResults:
+		if res.Index != 0 {
+			t.Fatalf("got piece %d", res.Index)
+		}
+	case <-done:
+		t.Fatal("webseed worker exited while a piece was in progress elsewhere")
+	case <-ctx.Done():
+		t.Fatal("webseed never fetched the released piece")
+	}
+	cancel()
+	<-done
+}
