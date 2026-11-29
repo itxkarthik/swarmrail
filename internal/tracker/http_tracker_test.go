@@ -2,11 +2,15 @@ package tracker
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
 
 func TestEscapeBinaryUsesPercentEncoding(t *testing.T) {
@@ -114,5 +118,101 @@ func TestHTTPFailureReasonIsQuoted(t *testing.T) {
 	_, err := parseHTTPResponse([]byte("d14:failure reason9:bad\x1b[2Jxxe"))
 	if err == nil || strings.Contains(err.Error(), "\x1b") {
 		t.Fatalf("error = %q, want the failure reason with control characters escaped", err)
+	}
+}
+
+func trackerReply(t *testing.T, fields map[string]any) []byte {
+	t.Helper()
+	body, err := bencode.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestParseHTTPResponsePeers6Only(t *testing.T) {
+	peer6 := append(net.ParseIP("2001:db8::1").To16(), 0x1A, 0xE1)
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{"interval": int64(60), "peers6": string(peer6)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Peers) != 1 || !resp.Peers[0].IP.Equal(net.ParseIP("2001:db8::1")) || resp.Peers[0].Port != 6881 {
+		t.Fatalf("peers = %v", resp.Peers)
+	}
+}
+
+func TestParseHTTPResponseEmptyPeers(t *testing.T) {
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{"interval": int64(60), "peers": ""}))
+	if err != nil || len(resp.Peers) != 0 {
+		t.Fatalf("peers = %v, err = %v; want none and no error", resp.Peers, err)
+	}
+}
+
+func TestParseHTTPResponseMergesPeersAndPeers6(t *testing.T) {
+	peer4 := []byte{10, 0, 0, 1, 0x1A, 0xE1}
+	peer6 := append(net.ParseIP("2001:db8::2").To16(), 0x1A, 0xE2)
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{"peers": string(peer4), "peers6": string(peer6)}))
+	if err != nil || len(resp.Peers) != 2 {
+		t.Fatalf("peers = %v, err = %v; want both", resp.Peers, err)
+	}
+}
+
+func TestParseHTTPResponseTrackerIDAndWarning(t *testing.T) {
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{
+		"peers": "", "tracker id": "abc123", "warning message": "slow down\x1b[2J",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.TrackerID != "abc123" {
+		t.Errorf("TrackerID = %q", resp.TrackerID)
+	}
+	if !strings.Contains(resp.Warning, "slow down") || strings.Contains(resp.Warning, "\x1b") {
+		t.Errorf("Warning = %q, want the text without raw escapes", resp.Warning)
+	}
+}
+
+func TestParseHTTPResponseRejectsBadPeerEntries(t *testing.T) {
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{"peers": []any{
+		map[string]any{"ip": "not-an-ip", "port": int64(6881)},
+		map[string]any{"ip": "10.0.0.1", "port": int64(0)},
+		map[string]any{"ip": "10.0.0.2", "port": int64(70000)},
+		map[string]any{"ip": "10.0.0.3", "port": int64(6881)},
+	}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Peers) != 1 || !resp.Peers[0].IP.Equal(net.ParseIP("10.0.0.3")) {
+		t.Fatalf("peers = %v, want only 10.0.0.3:6881", resp.Peers)
+	}
+}
+
+func TestAnnounceHTTPLimitsBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A well-formed reply (6-byte compact peers) that is only too long.
+		n := (maxTrackerResponse/6 + 1) * 6
+		w.Write([]byte("d5:peers" + strconv.Itoa(n) + ":"))
+		w.Write(make([]byte, n))
+		w.Write([]byte("e"))
+	}))
+	defer server.Close()
+	if _, err := announceHTTP(context.Background(), server.URL, AnnounceRequest{Port: 6881}); err == nil {
+		t.Fatal("oversized tracker reply was accepted")
+	}
+}
+
+func TestAnnounceHTTPSendsNumwantAndUserAgent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("numwant"); got != "80" {
+			t.Errorf("numwant = %q, want 80", got)
+		}
+		if got := r.Header.Get("User-Agent"); got != "SwarmRail/0001" {
+			t.Errorf("User-Agent = %q", got)
+		}
+		w.Write([]byte("d5:peers0:e"))
+	}))
+	defer server.Close()
+	if _, err := announceHTTP(context.Background(), server.URL, AnnounceRequest{Port: 6881}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -45,11 +45,15 @@ type AnnounceRequest struct {
 	// Key identifies this client across IP changes. Zero means the
 	// process-wide session key.
 	Key uint32
+	// TrackerID echoes the tracker's "tracker id" from an earlier reply.
+	TrackerID string
 }
 
 type AnnounceResponse struct {
-	Peers    []Peer
-	Interval time.Duration
+	Peers     []Peer
+	Interval  time.Duration
+	TrackerID string // "tracker id", to echo on later announces
+	Warning   string // "warning message", sanitised for display
 }
 
 // AnnounceResult records the outcome of one tracker announce.

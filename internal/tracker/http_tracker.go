@@ -15,6 +15,19 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
 
+// maxTrackerResponse bounds how much of a tracker reply is read.
+const maxTrackerResponse = 1 << 20
+
+// numWant is how many peers each announce asks for.
+const numWant = 80
+
+// userAgent matches the -SR0001- peer ID prefix.
+const userAgent = "SwarmRail/0001"
+
+// httpClient is shared by every HTTP announce; the per-call context still
+// bounds each request.
+var httpClient = &http.Client{Timeout: 30 * time.Second}
+
 type Peer struct {
 	IP   net.IP
 	Port uint16
@@ -48,7 +61,8 @@ func announceHTTP(ctx context.Context, announceURL string, request AnnounceReque
 	if err != nil {
 		return AnnounceResponse{}, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return AnnounceResponse{}, err
 	}
@@ -58,9 +72,12 @@ func announceHTTP(ctx context.Context, announceURL string, request AnnounceReque
 		return AnnounceResponse{}, fmt.Errorf("tracker returned HTTP %s", resp.Status)
 	}
 	// Read the response body
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTrackerResponse+1))
 	if err != nil {
 		return AnnounceResponse{}, err
+	}
+	if len(body) > maxTrackerResponse {
+		return AnnounceResponse{}, fmt.Errorf("tracker reply exceeds %d bytes", maxTrackerResponse)
 	}
 	// Parse the response body
 	return parseHTTPResponse(body)
@@ -84,6 +101,10 @@ func buildAnnounceURL(base *url.URL, request AnnounceRequest) string {
 	params.Set("downloaded", strconv.FormatUint(request.Downloaded, 10))
 	params.Set("left", strconv.FormatUint(request.Left, 10))
 	params.Set("compact", "1")
+	params.Set("numwant", strconv.Itoa(numWant))
+	if request.TrackerID != "" {
+		params.Set("trackerid", request.TrackerID)
+	}
 	params.Set("key", fmt.Sprintf("%08x", key))
 	if event := request.Event.HTTPValue(); event != "" {
 		params.Set("event", event)
@@ -105,6 +126,7 @@ func buildAnnounceURL(base *url.URL, request AnnounceRequest) string {
 var announceFields = map[string]bool{
 	"info_hash": true, "peer_id": true, "port": true, "uploaded": true,
 	"downloaded": true, "left": true, "compact": true, "key": true, "event": true,
+	"numwant": true, "trackerid": true,
 }
 
 // trackerOnlyQuery keeps the announce URL's own parameters (a private
@@ -168,11 +190,6 @@ func parseHTTPResponse(body []byte) (AnnounceResponse, error) {
 		return AnnounceResponse{}, fmt.Errorf("tracker failure: %s", sanitizeTrackerText([]byte(failure)))
 	}
 
-	// Check for peers in the response
-	peersVal, ok := top["peers"]
-	if !ok {
-		return AnnounceResponse{}, fmt.Errorf("invalid tracker response: missing peers")
-	}
 	interval := DefaultAnnounceInterval
 	if seconds, ok := top["interval"].(int64); ok && seconds > 0 {
 		interval = time.Duration(seconds) * time.Second
@@ -180,32 +197,60 @@ func parseHTTPResponse(body []byte) (AnnounceResponse, error) {
 	if seconds, ok := top["min interval"].(int64); ok && seconds > 0 {
 		interval = max(interval, time.Duration(seconds)*time.Second)
 	}
-
-	// Unmarshal the peers based on their type
-	switch peers := peersVal.(type) {
-	case string:
-		parsed, err := unmarshalCompactPeers([]byte(peers))
-		return AnnounceResponse{Peers: parsed, Interval: interval}, err
-	case []any:
-		parsed, err := unmarshalPeerList(peers)
-		return AnnounceResponse{Peers: parsed, Interval: interval}, err
-	default:
-		return AnnounceResponse{}, fmt.Errorf("invalid tracker response: unsupported peers type %T", peersVal)
+	response := AnnounceResponse{Interval: interval}
+	if id, ok := top["tracker id"].(string); ok {
+		response.TrackerID = id
 	}
+	if warning, ok := top["warning message"].(string); ok {
+		response.Warning = sanitizeTrackerText([]byte(warning))
+	}
+
+	peersVal, hasPeers := top["peers"]
+	peers6, hasPeers6 := top["peers6"].(string) // BEP 7: compact, 18 bytes each
+	if !hasPeers && !hasPeers6 {
+		return AnnounceResponse{}, fmt.Errorf("invalid tracker response: missing peers")
+	}
+	if hasPeers {
+		var parsed []Peer
+		switch peers := peersVal.(type) {
+		case string:
+			parsed, err = parseCompactPeers([]byte(peers), net.IPv4len)
+		case []any:
+			parsed, err = unmarshalPeerList(peers)
+		default:
+			err = fmt.Errorf("invalid tracker response: unsupported peers type %T", peersVal)
+		}
+		if err != nil {
+			return AnnounceResponse{}, err
+		}
+		response.Peers = parsed
+	}
+	if hasPeers6 {
+		parsed, err := parseCompactPeers([]byte(peers6), net.IPv6len)
+		if err != nil {
+			return AnnounceResponse{}, err
+		}
+		response.Peers = append(response.Peers, parsed...)
+	}
+	return response, nil
 }
 
-// unmarshalCompactPeers parses compact peer data (6 bytes per peer).
-func unmarshalCompactPeers(peersBin []byte) ([]Peer, error) {
-	const peerSize = 6
-	if len(peersBin)%peerSize != 0 {
-		return nil, fmt.Errorf("received malformed peers: length is not a multiple of %d", peerSize)
+// parseCompactPeers parses compact peers: ipLen address bytes then a
+// 2-byte port each (BEP 23, BEP 7). Entries with port 0 are skipped.
+func parseCompactPeers(b []byte, ipLen int) ([]Peer, error) {
+	size := ipLen + 2
+	if len(b)%size != 0 {
+		return nil, fmt.Errorf("received malformed peers: %d bytes is not a multiple of %d", len(b), size)
 	}
-	numPeers := len(peersBin) / peerSize
-	peers := make([]Peer, numPeers)
-	for i := range numPeers {
-		offset := i * peerSize
-		peers[i].IP = net.IP(peersBin[offset : offset+4])
-		peers[i].Port = binary.BigEndian.Uint16(peersBin[offset+4 : offset+6])
+	peers := make([]Peer, 0, len(b)/size)
+	for off := 0; off < len(b); off += size {
+		port := binary.BigEndian.Uint16(b[off+ipLen : off+size])
+		if port == 0 {
+			continue
+		}
+		ip := make(net.IP, ipLen) // copy: b may alias a reused read buffer
+		copy(ip, b[off:off+ipLen])
+		peers = append(peers, Peer{IP: ip, Port: port})
 	}
 	return peers, nil
 }
@@ -226,7 +271,11 @@ func unmarshalPeerList(peersList []any) ([]Peer, error) {
 		if !ok {
 			return nil, fmt.Errorf("invalid peers entry: missing port")
 		}
-		peers = append(peers, Peer{IP: net.ParseIP(ipStr), Port: uint16(portVal)})
+		ip := net.ParseIP(ipStr)
+		if ip == nil || portVal < 1 || portVal > 65535 {
+			continue // skip entries that would dial nowhere
+		}
+		peers = append(peers, Peer{IP: ip, Port: uint16(portVal)})
 	}
 	return peers, nil
 }

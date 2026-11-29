@@ -155,24 +155,13 @@ func parseUDPAnnounce(resp []byte, ipv6 bool) (AnnounceResponse, error) {
 		return AnnounceResponse{}, fmt.Errorf("%w: %d bytes", errUDPMalformed, len(resp))
 	}
 
-	peerSize := 6
+	ipLen := net.IPv4len
 	if ipv6 {
-		peerSize = 18
+		ipLen = net.IPv6len
 	}
-	peerBytes := resp[20:]
-	if len(peerBytes)%peerSize != 0 {
-		return AnnounceResponse{}, fmt.Errorf("%w: %d peer bytes is not a multiple of %d", errUDPMalformed, len(peerBytes), peerSize)
-	}
-	peers := make([]Peer, 0, len(peerBytes)/peerSize)
-	for off := 0; off < len(peerBytes); off += peerSize {
-		ipLen := peerSize - 2
-		ip := make(net.IP, ipLen) // copy: peerBytes aliases the read buffer
-		copy(ip, peerBytes[off:off+ipLen])
-		port := binary.BigEndian.Uint16(peerBytes[off+ipLen : off+peerSize])
-		if port == 0 {
-			continue
-		}
-		peers = append(peers, Peer{IP: ip, Port: port})
+	peers, err := parseCompactPeers(resp[20:], ipLen)
+	if err != nil {
+		return AnnounceResponse{}, fmt.Errorf("%w: %v", errUDPMalformed, err)
 	}
 
 	interval := time.Duration(binary.BigEndian.Uint32(resp[8:12])) * time.Second
