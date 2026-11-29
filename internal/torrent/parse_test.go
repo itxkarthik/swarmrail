@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
 
 func TestParseRealTorrent(t *testing.T) {
@@ -107,5 +109,39 @@ func TestParseRejectsNegativeAndOverflowingFileLengths(t *testing.T) {
 				t.Fatal("expected invalid file lengths to be rejected")
 			}
 		})
+	}
+}
+
+func singleFileTorrent(t *testing.T, pieceLength, length int64) []byte {
+	t.Helper()
+	data, err := bencode.Marshal(map[string]any{
+		"announce": "http://tracker.example/announce",
+		"info": map[string]any{
+			"name":         "file",
+			"length":       length,
+			"piece length": pieceLength,
+			"pieces":       strings.Repeat("x", 20),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A crafted piece length would make every worker allocate that many bytes.
+func TestParseRejectsHugePieceLength(t *testing.T) {
+	var tf TorrentFile
+	err := tf.Parse(singleFileTorrent(t, 1<<40, 1))
+	if err == nil || !strings.Contains(err.Error(), "piece length") {
+		t.Fatalf("Parse() error = %v, want a piece length error", err)
+	}
+}
+
+// BEP 3 only says piece lengths are "almost always" powers of two.
+func TestParseAcceptsNonPowerOfTwoPieceLength(t *testing.T) {
+	var tf TorrentFile
+	if err := tf.Parse(singleFileTorrent(t, 3<<18, 3<<18)); err != nil {
+		t.Fatalf("Parse() error = %v", err)
 	}
 }
