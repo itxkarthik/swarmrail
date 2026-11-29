@@ -62,6 +62,7 @@ type Manager struct {
 	files        []torrent.FileEntry // multi-file entries (nil for single-file)
 
 	requestTimeout time.Duration // snub timeout for outstanding block requests
+	preallocate    bool          // reserve each file's full size up front (--preallocate)
 
 	mu         sync.Mutex
 	inProgress map[uint32]bool
@@ -151,7 +152,7 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 		Name:        m.outputName,
 		Files:       m.files,
 	}
-	pw, err := NewPieceWriter(outputPath, tf, resume)
+	pw, err := NewPieceWriter(outputPath, tf, resume, m.preallocate)
 	if err != nil {
 		return fmt.Errorf("creating piece writer: %w", err)
 	}
@@ -639,6 +640,10 @@ func (m *Manager) SetCompleted(completed []bool) {
 		m.notifyPieceEventLocked()
 	}
 }
+
+// SetPreallocate makes Download reserve every file's full size on disk
+// before writing, so a full disk fails at start rather than mid-download.
+func (m *Manager) SetPreallocate(on bool) { m.preallocate = on }
 
 // SetLogWriter sets the writer for status/progress messages.
 // Pass io.Discard to silence all progress output (used in TUI mode).

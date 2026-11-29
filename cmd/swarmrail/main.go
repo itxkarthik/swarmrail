@@ -147,6 +147,7 @@ func run() error {
 	port := flag.Int("port", 6881, "listen port for incoming connections (0 picks a free port)")
 	output := flag.String("output", "", "output directory (default: current directory)")
 	tuiMode := flag.Bool("tui", false, "terminal UI mode")
+	preallocate := flag.Bool("preallocate", false, "reserve the full download size on disk before starting")
 	flag.Usage = func() {
 		fmt.Fprintln(flag.CommandLine.Output(), "Usage: swarmrail [flags] <torrent-file>")
 		fmt.Fprintln(flag.CommandLine.Output(), "\nFlags:")
@@ -185,6 +186,7 @@ func run() error {
 	}
 
 	m := piece.NewManager(&tf, nil)
+	m.SetPreallocate(*preallocate)
 	statePath := piece.StateFilePath(outputPath, tf.Name, tf.InfoHash)
 
 	// Resume only from pieces that still match the payload on disk.

@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
@@ -23,7 +27,7 @@ func patterned(n int) []byte {
 
 func newTestWriter(t *testing.T, tf *torrent.TorrentFile, payload []byte) *PieceWriter {
 	t.Helper()
-	pw, err := NewPieceWriter(t.TempDir(), tf, false)
+	pw, err := NewPieceWriter(t.TempDir(), tf, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,5 +125,39 @@ func TestFileSpans(t *testing.T) {
 				t.Fatalf("fileSpans(%d, %d) = %+v, want %+v", tt.off, tt.n, got, tt.want)
 			}
 		})
+	}
+}
+
+// A file that cannot be sized (a full disk, or here a device) must fail at
+// open time, not later as a confusing WriteAt error.
+func TestNewPieceWriterReportsSizingError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("relies on truncate(/dev/null) failing with EINVAL")
+	}
+	tf := &torrent.TorrentFile{Name: "null", Length: 10, PieceLength: 10}
+	pw, err := NewPieceWriter("/dev", tf, true, false)
+	if err == nil {
+		pw.Close()
+		t.Fatal("NewPieceWriter succeeded although the file could not be sized")
+	}
+	if !strings.Contains(err.Error(), "/dev/null") {
+		t.Fatalf("error %q does not name the file", err)
+	}
+}
+
+func TestNewPieceWriterPreallocates(t *testing.T) {
+	dir := t.TempDir()
+	tf := &torrent.TorrentFile{Name: "big.bin", Length: 1 << 20, PieceLength: 1 << 18}
+	pw, err := NewPieceWriter(dir, tf, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pw.Close()
+	info, err := os.Stat(filepath.Join(dir, "big.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != tf.Length {
+		t.Fatalf("size = %d, want %d", info.Size(), tf.Length)
 	}
 }

@@ -28,7 +28,7 @@ type PieceWriter struct {
 // is preserved for previously completed pieces) and pre-allocated to the
 // torrent's full size so WriteAt works at any offset. When false, files
 // are created fresh with O_TRUNC.
-func NewPieceWriter(outputPath string, tf *torrent.TorrentFile, resume bool) (*PieceWriter, error) {
+func NewPieceWriter(outputPath string, tf *torrent.TorrentFile, resume, preallocate bool) (*PieceWriter, error) {
 	// Always use O_RDWR so the writer can also serve uploaded pieces.
 	openFlags := os.O_CREATE | os.O_RDWR | os.O_TRUNC
 	if resume {
@@ -65,9 +65,18 @@ func NewPieceWriter(outputPath string, tf *torrent.TorrentFile, resume bool) (*P
 			pw.Close()
 			return nil, fmt.Errorf("opening file %s: %w", t.path, err)
 		}
-		if resume {
-			// Pre-allocate to the full size so WriteAt works at any offset.
-			_ = f.Truncate(t.length)
+		var sizeErr error
+		switch {
+		case preallocate:
+			sizeErr = preallocateFile(f, t.length)
+		case resume:
+			// Size the file so WriteAt works at any offset.
+			sizeErr = f.Truncate(t.length)
+		}
+		if sizeErr != nil {
+			f.Close()
+			pw.Close()
+			return nil, fmt.Errorf("sizing %s: %w", t.path, sizeErr)
 		}
 		pw.files = append(pw.files, f)
 		pw.lengths = append(pw.lengths, t.length)
