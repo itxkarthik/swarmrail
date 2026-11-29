@@ -529,9 +529,17 @@ func (m *Manager) webseedWorker(ctx context.Context, source webseed.Source) {
 			}
 			continue
 		}
+		events := m.pieceEventsChan() // taken first so a release in between still wakes us
 		idx := m.nextWebSeedPiece()
 		if idx == -1 {
-			return
+			// Every missing piece is held elsewhere, and its holder may drop
+			// it. Download cancels ctx once everything is stored.
+			select {
+			case <-events:
+				continue
+			case <-ctx.Done():
+				return
+			}
 		}
 
 		pieceSize := m.sizeOfPiece(idx)
