@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"net"
@@ -126,12 +127,15 @@ func (pc *PeerConnection) Start(first *Message) {
 func (pc *PeerConnection) reader() {
 	defer pc.Close()
 	seenMessage := false
+	// One buffered reader per connection: most frames arrive in a few
+	// syscalls instead of two each. The read deadline still applies to conn.
+	in := bufio.NewReaderSize(pc.conn, 64<<10)
 	for {
 		if err := pc.conn.SetReadDeadline(time.Now().Add(pc.idleTimeout)); err != nil {
 			return
 		}
 
-		msg, err := ReadMessage(pc.conn)
+		msg, err := ReadMessage(in)
 		if err != nil {
 			return // connection lost
 		}

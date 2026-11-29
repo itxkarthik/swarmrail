@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 )
 
 type MessageID uint8
@@ -128,13 +129,15 @@ func ValidateRequest(work PieceWork, totalPieces int, pieceLength, totalLength i
 	return pieceSize >= 0 && begin <= pieceSize && length <= pieceSize-begin
 }
 
+// WriteMessage writes one length-prefixed frame. The header and payload go
+// out as separate buffers (a single writev on TCP), so a 16 KiB piece is
+// never copied into a new frame buffer.
 func WriteMessage(w io.Writer, msg *Message) error {
-	// length = 1 (ID) + len(Payload)
-	buf := make([]byte, 4+1+len(msg.Payload))                        // 4 bytes for length, 1 byte for ID, len(Payload) bytes for payload
-	binary.BigEndian.PutUint32(buf[0:4], uint32(1+len(msg.Payload))) // store the length of the payload (1 byte for ID + len(Payload))
-	buf[4] = byte(msg.ID)
-	copy(buf[5:], msg.Payload)
-	_, err := w.Write(buf)
+	var hdr [5]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(1+len(msg.Payload)))
+	hdr[4] = byte(msg.ID)
+	bufs := net.Buffers{hdr[:], msg.Payload}
+	_, err := bufs.WriteTo(w)
 	return err
 }
 
