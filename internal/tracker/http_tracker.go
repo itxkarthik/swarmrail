@@ -33,25 +33,6 @@ type Peer struct {
 	Port uint16
 }
 
-// AnnounceHTTP sends an HTTP announce request to the tracker and returns the list of peers.
-func AnnounceHTTP(announceURL string, infoHash [20]byte, peerID [20]byte, port uint16, totalLength int64) ([]Peer, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultAnnounceTimeout)
-	defer cancel()
-	return AnnounceHTTPContext(ctx, announceURL, infoHash, peerID, port, totalLength)
-}
-
-// AnnounceHTTPContext sends an HTTP announce that can be cancelled by ctx.
-func AnnounceHTTPContext(ctx context.Context, announceURL string, infoHash [20]byte, peerID [20]byte, port uint16, totalLength int64) ([]Peer, error) {
-	response, err := announceHTTP(ctx, announceURL, AnnounceRequest{
-		InfoHash: infoHash,
-		PeerID:   peerID,
-		Port:     port,
-		Left:     uint64(totalLength),
-		Event:    EventStarted,
-	})
-	return response.Peers, err
-}
-
 func announceHTTP(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
 	parsedURL, err := url.Parse(announceURL)
 	if err != nil {

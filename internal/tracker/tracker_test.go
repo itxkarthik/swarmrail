@@ -30,7 +30,7 @@ func TestAnnounceHTTPWithTorrentFile(t *testing.T) {
 	copy(peerID[:], peerIDBytes)
 
 	mock := NewMockTrackerServer(t)
-	peers, err := AnnounceHTTP(mock.URL, tf.InfoHash, peerID, 6881, tf.Length)
+	peers, err := announceStarted(mock.URL, tf.InfoHash, peerID, 6881, tf.Length)
 	if err != nil {
 		t.Fatalf("announce failed: %v", err)
 	}

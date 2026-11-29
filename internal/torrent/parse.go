@@ -33,6 +33,16 @@ type TorrentFile struct {
 	Private      bool // BEP 27: use only the torrent's trackers (no DHT, PEX or LSD)
 }
 
+// Parse decodes and validates a .torrent file.
+func Parse(data []byte) (*TorrentFile, error) {
+	tf := new(TorrentFile)
+	if err := tf.Parse(data); err != nil {
+		return nil, err
+	}
+	return tf, nil
+}
+
+// Parse decodes rawTorrent into tf. Prefer the package-level Parse.
 func (tf *TorrentFile) Parse(rawTorrent []byte) error {
 	decoded, _, err := bencode.Decode(rawTorrent)
 	if err != nil {

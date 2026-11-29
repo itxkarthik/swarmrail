@@ -1,6 +1,7 @@
 package tracker
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,7 +27,7 @@ func TestAnnounceHTTP_MockTracker(t *testing.T) {
 	infoHash = [20]byte{0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12, 0x13, 0x14}
 	peerID = [20]byte{0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12, 0x13, 0x14}
 
-	peers, err := AnnounceHTTP(mock.URL, infoHash, peerID, 6881, 1000)
+	peers, err := announceStarted(mock.URL, infoHash, peerID, 6881, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +61,7 @@ func TestAnnounceHTTP_TrackerFailure(t *testing.T) {
 	mock.FailReason = "torrent not found"
 
 	var infoHash, peerID [20]byte
-	_, err := AnnounceHTTP(mock.URL, infoHash, peerID, 6881, 1000)
+	_, err := announceStarted(mock.URL, infoHash, peerID, 6881, 1000)
 	if err == nil || !strings.Contains(err.Error(), "torrent not found") {
 		t.Fatalf("expected failure reason error, got: %v", err)
 	}
@@ -74,7 +75,7 @@ func TestAnnounceHTTP_MalformedResponse(t *testing.T) {
 	defer server.Close()
 
 	var infoHash, peerID [20]byte
-	_, err := AnnounceHTTP(server.URL, infoHash, peerID, 6881, 1000)
+	_, err := announceStarted(server.URL, infoHash, peerID, 6881, 1000)
 	if err == nil {
 		t.Fatal("expected error for malformed response")
 	}
@@ -87,8 +88,18 @@ func TestAnnounceHTTP_HTTP500(t *testing.T) {
 	}))
 	defer server.Close()
 	var infoHash, peerID [20]byte
-	_, err := AnnounceHTTP(server.URL, infoHash, peerID, 6881, 1000)
+	_, err := announceStarted(server.URL, infoHash, peerID, 6881, 1000)
 	if err == nil {
 		t.Fatal("expected error for HTTP 500 response")
 	}
+}
+
+// announceStarted sends a 'started' announce for a fresh download.
+func announceStarted(announceURL string, infoHash, peerID [20]byte, port uint16, totalLength int64) ([]Peer, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultAnnounceTimeout)
+	defer cancel()
+	response, err := announceHTTP(ctx, announceURL, AnnounceRequest{
+		InfoHash: infoHash, PeerID: peerID, Port: port, Left: uint64(totalLength), Event: EventStarted,
+	})
+	return response.Peers, err
 }
