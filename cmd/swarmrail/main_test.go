@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,5 +182,18 @@ func TestSendTrackerEventIsBounded(t *testing.T) {
 	sendTrackerEvent(context.Background(), tf, piece.NewManager(tf, nil), [20]byte{1}, 6881, tracker.EventStopped, true)
 	if elapsed := time.Since(start); elapsed > trackerEventTimeout+time.Second {
 		t.Fatalf("stopped announce took %s, want at most about %s", elapsed, trackerEventTimeout)
+	}
+}
+
+// Test helpers (httptest servers, *testing.T) must not ship in the binary.
+func TestBinaryDoesNotLinkTestingPackages(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", ".").Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if dep == "testing" || dep == "net/http/httptest" {
+			t.Errorf("swarmrail links %s", dep)
+		}
 	}
 }

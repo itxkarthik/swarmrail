@@ -153,7 +153,7 @@ func TestConnectToPeers_SinglePeer(t *testing.T) {
 		{IP: net.ParseIP("127.0.0.1"), Port: uint16(addr.(*net.TCPAddr).Port)},
 	}
 
-	results := ConnectToPeers(torrentFile, peers)
+	results := connectAll(torrentFile, peers)
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 connection, got %d", len(results))
@@ -227,7 +227,7 @@ func TestConnectToPeersWithIDUsesAnnouncedPeerID(t *testing.T) {
 		Name:        "test.torrent",
 	}
 	addr := listener.Addr().(*net.TCPAddr)
-	connections, report := ConnectToPeersWithID(tf, []tracker.Peer{{IP: addr.IP, Port: uint16(addr.Port)}}, announcedPeerID)
+	connections, report := ConnectToPeersWithContext(context.Background(), tf, []tracker.Peer{{IP: addr.IP, Port: uint16(addr.Port)}}, announcedPeerID, nil)
 	defer func() {
 		for _, connection := range connections {
 			connection.Close()
@@ -256,7 +256,7 @@ func TestConnectToPeers_SkipUnreachable(t *testing.T) {
 		{IP: net.ParseIP("127.0.0.1"), Port: 1},
 	}
 
-	results := ConnectToPeers(torrentFile, peers)
+	results := connectAll(torrentFile, peers)
 
 	if len(results) != 0 {
 		t.Fatalf("expected 0 connections for unreachable peer, got %d", len(results))
@@ -287,7 +287,7 @@ func TestConnectToPeers_MultiplePeers(t *testing.T) {
 		{IP: net.ParseIP("127.0.0.1"), Port: uint16(addr2.(*net.TCPAddr).Port)},
 	}
 
-	results := ConnectToPeers(torrentFile, peers)
+	results := connectAll(torrentFile, peers)
 
 	if len(results) != 2 {
 		t.Fatalf("expected 2 connections, got %d", len(results))
@@ -323,7 +323,7 @@ func TestConnectToPeers_MixedReachability(t *testing.T) {
 		{IP: net.ParseIP("127.0.0.1"), Port: 2},
 	}
 
-	results := ConnectToPeers(torrentFile, peers)
+	results := connectAll(torrentFile, peers)
 	_ = fmt.Sprintf("Connected to %d of %d peers", len(results), len(peers))
 
 	// Only the reachable peer should be in results
@@ -342,7 +342,7 @@ func TestConnectToPeers_EmptyPeers(t *testing.T) {
 		Name:        "test.torrent",
 	}
 
-	results := ConnectToPeers(torrentFile, []tracker.Peer{})
+	results := connectAll(torrentFile, []tracker.Peer{})
 	if len(results) != 0 {
 		t.Fatalf("expected 0 connections for empty peers, got %d", len(results))
 	}
@@ -428,4 +428,31 @@ func TestConnectToPeersRejectsSelfConnection(t *testing.T) {
 	if len(report.Failures) != 1 || !errors.Is(report.Failures[0].Err, errSelfConnection) {
 		t.Fatalf("failures = %+v, want one self-connection failure", report.Failures)
 	}
+}
+
+// The random suffix must use every alphabet character equally often; byte%36
+// over-weights the first four by 12.5%.
+func TestGeneratePeerIDAlphabetUniform(t *testing.T) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	counts := make(map[byte]int)
+	const ids = 20000
+	for range ids {
+		id := GeneratePeerID()
+		for _, c := range id[8:] {
+			counts[c]++
+		}
+	}
+	mean := float64(ids*12) / float64(len(alphabet))
+	for i := range len(alphabet) {
+		c := alphabet[i]
+		if dev := (float64(counts[c]) - mean) / mean; dev > 0.05 || dev < -0.05 {
+			t.Errorf("%q appears %d times, %.1f%% from the mean %.0f", c, counts[c], dev*100, mean)
+		}
+	}
+}
+
+// connectAll dials peers with a fresh peer ID and no bitfield.
+func connectAll(tf *torrent.TorrentFile, peers []tracker.Peer) []*PeerConnection {
+	connections, _ := ConnectToPeersWithContext(context.Background(), tf, peers, GeneratePeerID(), nil)
+	return connections
 }

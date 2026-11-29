@@ -2,9 +2,9 @@ package peer
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -37,12 +37,11 @@ func GeneratePeerID() [20]byte {
 	var id [20]byte
 	copy(id[:], peerIDPrefix) // 8 bytes: "-SR0001-"
 
-	// Fill remaining 12 bytes with random printable chars
-	var buf [12]byte
-	_, _ = rand.Read(buf[:])
+	// Fill the remaining 12 bytes with random printable characters. IntN
+	// has no modulo bias, unlike byte%36.
 	const chars = "abcdefghijklmnopqrstuvwxyz0123456789"
-	for i, b := range buf {
-		id[8+i] = chars[int(b)%len(chars)]
+	for i := 8; i < len(id); i++ {
+		id[i] = chars[rand.IntN(len(chars))]
 	}
 	return id
 }
@@ -56,23 +55,6 @@ func countSetBits(bits []bool) int {
 		}
 	}
 	return n
-}
-
-// ConnectToPeers opens TCP connections to each peer and performs the
-// BitTorrent handshake. It sends no bitfield and is kept for callers that
-// have no pieces yet.
-//
-// Returns only the peers that successfully completed the full handshake flow.
-// Unreachable or slow peers are skipped silently.
-func ConnectToPeers(tf *torrent.TorrentFile, peers []tracker.Peer) []*PeerConnection {
-	connections, _ := ConnectToPeersWithID(tf, peers, GeneratePeerID())
-	return connections
-}
-
-// ConnectToPeersWithID connects to peers using the same peer ID that was sent
-// to the tracker and returns diagnostics for failed connection stages.
-func ConnectToPeersWithID(tf *torrent.TorrentFile, peers []tracker.Peer, localPeerID [20]byte) ([]*PeerConnection, ConnectReport) {
-	return ConnectToPeersWithContext(context.Background(), tf, peers, localPeerID, nil)
 }
 
 // ConnectToPeersWithContext cancels outstanding dials and handshakes when ctx

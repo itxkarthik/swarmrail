@@ -174,8 +174,8 @@ func run() error {
 		fmt.Printf("Read %d bytes from %s\n", len(torrentData), torrentPath)
 	}
 
-	var tf torrent.TorrentFile
-	if err := tf.Parse(torrentData); err != nil {
+	tf, err := torrent.Parse(torrentData)
+	if err != nil {
 		return fmt.Errorf("parsing torrent file: %w", err)
 	}
 
@@ -185,12 +185,12 @@ func run() error {
 		outputPath = "."
 	}
 
-	m := piece.NewManager(&tf, nil)
+	m := piece.NewManager(tf, nil)
 	m.SetPreallocate(*preallocate)
 	statePath := piece.StateFilePath(outputPath, tf.Name, tf.InfoHash)
 
 	// Resume only from pieces that still match the payload on disk.
-	if state, report, err := piece.LoadVerifiedResume(outputPath, &tf); err == nil {
+	if state, report, err := piece.LoadVerifiedResume(outputPath, tf); err == nil {
 		completed := piece.CountCompleted(state.Completed)
 		if !*tuiMode {
 			fmt.Printf("Resuming from %d/%d completed pieces\n", completed, len(tf.PieceHashes))
@@ -204,7 +204,7 @@ func run() error {
 	}
 
 	m.EnablePeriodicSave(statePath, tf.InfoHash)
-	peerListener, err := session.NewPeerListener(net.JoinHostPort("", fmt.Sprintf("%d", *port)), &tf, peerID, m)
+	peerListener, err := session.NewPeerListener(net.JoinHostPort("", fmt.Sprintf("%d", *port)), tf, peerID, m)
 	if err != nil {
 		return fmt.Errorf("listening for inbound peers on port %d: %w", *port, err)
 	}
@@ -221,7 +221,7 @@ func run() error {
 	}
 
 	if *tuiMode {
-		return runTUIFlow(ctx, m, statePath, outputPath, &tf, peerID, announcePort, peerListener)
+		return runTUIFlow(ctx, m, statePath, outputPath, tf, peerID, announcePort, peerListener)
 	}
 
 	var (
@@ -252,7 +252,7 @@ func run() error {
 				return discovery.Peers, announceErr
 			},
 			func(discovered []tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
-				return peer.ConnectToPeersWithContext(ctx, &tf, discovered, peerID, m.BitfieldMessage)
+				return peer.ConnectToPeersWithContext(ctx, tf, discovered, peerID, m.BitfieldMessage)
 			},
 			func(status string) { fmt.Println(status) },
 		)
@@ -269,7 +269,7 @@ func run() error {
 	// BEP 3: tell trackers we are leaving so they stop handing out our
 	// address. Deferred before the reannounce loop's cleanup so that loop
 	// has stopped by the time this runs.
-	defer sendTrackerEvent(ctx, &tf, m, peerID, announcePort, tracker.EventStopped, false)
+	defer sendTrackerEvent(ctx, tf, m, peerID, announcePort, tracker.EventStopped, false)
 	fmt.Printf("Got %d peers from tracker\n", len(peers))
 
 	fmt.Printf("Connected to %d peers\n", len(connections))
@@ -289,7 +289,7 @@ func run() error {
 		go func() {
 			defer close(reannounceDone)
 			session.RunPeriodicReannounce(reannounceCtx, session.Config{
-				Torrent:        &tf,
+				Torrent:        tf,
 				PeerID:         peerID,
 				Port:           announcePort,
 				Manager:        m,
@@ -314,7 +314,7 @@ func run() error {
 		return fmt.Errorf("download failed: %w", err)
 	}
 	if !alreadyComplete {
-		sendTrackerEvent(ctx, &tf, m, peerID, announcePort, tracker.EventCompleted, false)
+		sendTrackerEvent(ctx, tf, m, peerID, announcePort, tracker.EventCompleted, false)
 	}
 
 	piece.RemoveResume(statePath)
