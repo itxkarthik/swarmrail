@@ -72,6 +72,8 @@ type Manager struct {
 	// Guarded by mu; read it through pieceEventsChan.
 	pieceEvents chan struct{}
 	transferred atomic.Uint64 // accepted peer/webseed payload bytes, including retries
+	// sessionDownloaded counts verified bytes stored this session (BEP 3 "downloaded").
+	sessionDownloaded atomic.Uint64
 
 	// Resume support
 	savePath string   // path to .gtstate file (empty = no periodic saves)
@@ -208,6 +210,7 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 		}
 
 		m.markCompleted(result.Index)
+		m.sessionDownloaded.Add(m.sizeOfPiece(int(result.Index)))
 		completedPieces++
 
 		// Announce the new piece to all connected peers so they can request it.
@@ -838,6 +841,10 @@ func (m *Manager) CompletedBytes() uint64 {
 // TransferredBytes returns accepted download payload bytes. Unlike
 // CompletedBytes, it includes data that is later rejected or downloaded again.
 func (m *Manager) TransferredBytes() uint64 { return m.transferred.Load() }
+
+// SessionDownloadedBytes returns the verified payload stored since Download
+// started, excluding pieces resumed from disk. It is BEP 3's "downloaded".
+func (m *Manager) SessionDownloadedBytes() uint64 { return m.sessionDownloaded.Load() }
 
 // UploadedBytes returns payload bytes successfully written to remote peers.
 func (m *Manager) UploadedBytes() uint64 {

@@ -79,7 +79,7 @@ func runPeriodicReannounceWith(
 			InfoHash:   config.Torrent.InfoHash,
 			PeerID:     config.PeerID,
 			Port:       config.Port,
-			Downloaded: completed,
+			Downloaded: config.Manager.SessionDownloadedBytes(),
 			Uploaded:   config.Manager.UploadedBytes(),
 			Left:       config.Manager.TotalLength() - completed,
 			Event:      tracker.EventNone,

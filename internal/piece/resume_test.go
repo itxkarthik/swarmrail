@@ -1,7 +1,9 @@
 package piece
 
 import (
+	"context"
 	"crypto/sha1"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/itxkarthik/swarmrail/internal/torrent"
+	"github.com/itxkarthik/swarmrail/internal/webseed"
 )
 
 func TestStateFilePathIncludesShortInfoHash(t *testing.T) {
@@ -203,5 +206,29 @@ func TestResumeVerifiesAcrossPadFile(t *testing.T) {
 	}
 	if !state.Completed[0] || report.ResetPieces != 0 {
 		t.Fatalf("completed=%v reset=%d, want the piece kept", state.Completed, report.ResetPieces)
+	}
+}
+
+// BEP 3: "downloaded" counts bytes fetched since the started event, so
+// pieces resumed from disk must not be reported again.
+func TestSessionDownloadedExcludesResumedPieces(t *testing.T) {
+	piece0, piece1 := []byte("abcd"), []byte("ef")
+	tf := &torrent.TorrentFile{
+		Name: "out.bin", Length: 6, PieceLength: 4,
+		PieceHashes: [][20]byte{sha1.Sum(piece0), sha1.Sum(piece1)},
+	}
+	m := NewManager(tf, nil)
+	m.SetCompleted([]bool{true, false}) // piece 0 resumed from disk
+	m.webseeds = []webseed.Source{&fakeWebSeed{pieces: map[uint32][]byte{1: piece1}}}
+	m.SetLogWriter(io.Discard)
+
+	if err := m.Download(context.Background(), t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.SessionDownloadedBytes(); got != uint64(len(piece1)) {
+		t.Fatalf("SessionDownloadedBytes() = %d, want %d", got, len(piece1))
+	}
+	if got := m.CompletedBytes(); got != 6 {
+		t.Fatalf("CompletedBytes() = %d, want 6", got)
 	}
 }
