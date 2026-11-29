@@ -88,8 +88,13 @@ func ValidateMessage(msg *Message, totalPieces int) error {
 			return invalid("have piece index out of range")
 		}
 	case MsgBitfield:
-		if totalPieces > 0 && len(msg.Payload) > (totalPieces+7)/8 {
-			return invalid("bitfield is %d bytes for %d pieces", len(msg.Payload), totalPieces)
+		if totalPieces > 0 {
+			if len(msg.Payload) != (totalPieces+7)/8 {
+				return invalid("bitfield is %d bytes for %d pieces", len(msg.Payload), totalPieces)
+			}
+			if spare := totalPieces % 8; spare != 0 && msg.Payload[len(msg.Payload)-1]&(0xFF>>spare) != 0 {
+				return invalid("bitfield sets bits beyond piece %d", totalPieces-1)
+			}
 		}
 	case MsgRequest, MsgCancel:
 		if len(msg.Payload) != 12 {

@@ -311,3 +311,31 @@ func TestBuildRequest(t *testing.T) {
 		t.Fatalf("payload: got %x, want %x", msg.Payload, want)
 	}
 }
+
+// BEP 3: a bitfield is exactly ceil(n/8) bytes and its spare bits are zero.
+func TestValidateBitfieldStrict(t *testing.T) {
+	tests := []struct {
+		name    string
+		pieces  int
+		payload []byte
+		wantErr bool
+	}{
+		{"exact with spare bits clear", 10, []byte{0xFF, 0xC0}, false},
+		{"multiple of eight has no spare bits", 16, []byte{0xFF, 0xFF}, false},
+		{"short", 10, []byte{0xFF}, true},
+		{"long", 10, []byte{0xFF, 0xC0, 0x00}, true},
+		{"first spare bit set", 10, []byte{0xFF, 0xE0}, true},
+		{"last spare bit set", 10, []byte{0xFF, 0xC1}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateMessage(&Message{ID: MsgBitfield, Payload: tt.payload}, tt.pieces)
+			if tt.wantErr != (err != nil) {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr && !errors.Is(err, ErrInvalidMessage) {
+				t.Fatalf("err = %v, want ErrInvalidMessage", err)
+			}
+		})
+	}
+}
