@@ -9,6 +9,9 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
 
+// MaxPieceLength bounds the per-piece buffer a torrent can make us allocate.
+const MaxPieceLength = 64 << 20
+
 // FileEntry represents a single file in a multi-file torrent.
 type FileEntry struct {
 	Length int64
@@ -55,6 +58,11 @@ func (tf *TorrentFile) Parse(rawTorrent []byte) error {
 	}
 	if pieceLength <= 0 {
 		return fmt.Errorf("invalid torrent: piece length must be positive")
+	}
+	// Only the upper bound matters for safety; real torrents with
+	// non-power-of-two lengths exist, so no other shape is enforced.
+	if pieceLength > MaxPieceLength {
+		return fmt.Errorf("invalid torrent: piece length %d exceeds %d", pieceLength, MaxPieceLength)
 	}
 
 	length, hasLength := infoMap["length"].(int64)
