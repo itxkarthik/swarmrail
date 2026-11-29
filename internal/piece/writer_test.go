@@ -161,3 +161,35 @@ func TestNewPieceWriterPreallocates(t *testing.T) {
 		t.Fatalf("size = %d, want %d", info.Size(), tf.Length)
 	}
 }
+
+// BEP 47: pad files are never created and always read as zeros.
+func TestPieceWriterSkipsPadFiles(t *testing.T) {
+	dir := t.TempDir()
+	tf := &torrent.TorrentFile{Name: "bundle", Length: 8, PieceLength: 8, Files: []torrent.FileEntry{
+		{Length: 3, Path: []string{"a"}},
+		{Length: 1, Path: []string{".pad", "1"}, Pad: true},
+		{Length: 4, Path: []string{"b"}},
+	}}
+	pw, err := NewPieceWriter(dir, tf, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pw.Close()
+	payload := []byte("abc\x00defg")
+	if err := pw.WritePiece(0, payload); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"a": "abc", "b": "defg"} {
+		got, err := os.ReadFile(filepath.Join(dir, "bundle", name))
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bundle", ".pad")); !os.IsNotExist(err) {
+		t.Errorf("pad directory exists (err=%v)", err)
+	}
+	got := make([]byte, 8)
+	if _, err := pw.ReadPiece(0, got); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadPiece = %q, %v; want %q", got, err, payload)
+	}
+}

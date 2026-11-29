@@ -16,6 +16,7 @@ const MaxPieceLength = 64 << 20
 type FileEntry struct {
 	Length int64
 	Path   []string // path components relative to the torrent name
+	Pad    bool     // BEP 47 padding file: its bytes are zero and it is never written
 }
 
 type TorrentFile struct {
@@ -29,6 +30,7 @@ type TorrentFile struct {
 	Length       int64
 	Name         string
 	Files        []FileEntry
+	Private      bool // BEP 27: use only the torrent's trackers (no DHT, PEX or LSD)
 }
 
 func (tf *TorrentFile) Parse(rawTorrent []byte) error {
@@ -121,6 +123,8 @@ func (tf *TorrentFile) Parse(rawTorrent []byte) error {
 	tf.Length = length
 	tf.Name = name
 	tf.PieceHashes = pieceHashes
+	private, _ := infoMap["private"].(int64)
+	tf.Private = private == 1
 
 	return nil
 }
@@ -285,7 +289,8 @@ func parseFileEntries(files []any) ([]FileEntry, error) {
 			}
 			path[i] = s
 		}
-		entries = append(entries, FileEntry{Length: lengthVal, Path: path})
+		attr, _ := fileMap["attr"].(string)
+		entries = append(entries, FileEntry{Length: lengthVal, Path: path, Pad: strings.Contains(attr, "p")})
 	}
 	return entries, nil
 }

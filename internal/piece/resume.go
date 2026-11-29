@@ -179,6 +179,10 @@ func (l *payloadLayout) readPiece(index int) ([]byte, error) {
 	data := make([]byte, length)
 	read := int64(0)
 	for _, s := range fileSpans(l.lengths, start, length) {
+		if len(l.tf.Files) > 0 && l.tf.Files[s.file].Pad {
+			read += s.length // zeros, already in data
+			continue
+		}
 		if err := readFileRange(l.path(s.file), data[s.bufOff:s.bufOff+s.length], s.fileOff); err != nil {
 			return nil, err
 		}

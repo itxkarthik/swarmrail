@@ -141,3 +141,38 @@ func TestHTTPSeedQuery(t *testing.T) {
 		t.Fatalf("data = %q, want piece-two", data)
 	}
 }
+
+// Pad files hold zeros by definition (BEP 47); webseeds don't serve them.
+func TestURLListSkipsPadFiles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/root/bundle/a":
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write([]byte("abc"))
+		case "/root/bundle/b":
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write([]byte("defg"))
+		default:
+			t.Errorf("requested %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	tf := &torrent.TorrentFile{
+		Name: "bundle", Length: 8, PieceLength: 8,
+		Files: []torrent.FileEntry{
+			{Length: 3, Path: []string{"a"}},
+			{Length: 1, Path: []string{".pad", "1"}, Pad: true},
+			{Length: 4, Path: []string{"b"}},
+		},
+		URLList: []string{server.URL + "/root/"},
+	}
+	data, err := NewSources(tf)[0].FetchPiece(context.Background(), 0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "abc\x00defg" {
+		t.Fatalf("data = %q", data)
+	}
+}
