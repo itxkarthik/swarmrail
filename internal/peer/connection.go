@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,11 @@ const (
 	idleTimeout = 3 * time.Minute
 )
 
+// maxUploadQueue caps the upload requests queued from one peer. BEP 3
+// clients keep a few dozen outstanding; a peer that queues more is flooding
+// us and is disconnected.
+const maxUploadQueue = 250
+
 // MaxPendingRequests caps the block requests a download worker keeps
 // outstanding on one connection. It also sizes the incoming channel, so the
 // reader can always hand over a requested block without blocking.
@@ -33,26 +39,26 @@ const MaxPendingRequests = 32
 // goroutine pair. Supports both downloading (requesting blocks) and uploading
 // (responding to peer requests).
 type PeerConnection struct {
-	conn          net.Conn
-	peerID        [20]byte
-	peerChoking   atomic.Bool    // BEP 3 peer_choking: the remote is choking us
-	chokes        atomic.Uint64  // number of Choke messages received
-	amInterested  atomic.Bool    // BEP 3 am_interested: we told the remote we want data
-	bitfield      []bool         // pieces the remote has
-	incoming      chan *Message  // reader -> download worker (requested blocks only)
-	pieceRequests chan PieceWork // reader -> writer (upload requests from remote peer)
-	outgoing      chan *Message  // everyone -> writer (requests, control messages)
-	ctx           context.Context
-	cancel        context.CancelFunc
-	closeOnce     sync.Once
-	direction     Direction
-	uploaded      atomic.Uint64
-	totalPieces   int
-	pieceLength   int64
-	totalLength   int64
-	metadataMu    sync.RWMutex
-	bitfieldMu    sync.RWMutex
-	stateChanged  chan struct{} // cap 1; signalled on choke, unchoke, have and bitfield
+	conn         net.Conn
+	peerID       [20]byte
+	peerChoking  atomic.Bool   // BEP 3 peer_choking: the remote is choking us
+	chokes       atomic.Uint64 // number of Choke messages received
+	amInterested atomic.Bool   // BEP 3 am_interested: we told the remote we want data
+	amChoking    atomic.Bool   // BEP 3 am_choking: we refuse the remote's requests
+	bitfield     []bool        // pieces the remote has
+	incoming     chan *Message // reader -> download worker (requested blocks only)
+	outgoing     chan *Message // everyone -> writer (requests, control messages)
+	ctx          context.Context
+	cancel       context.CancelFunc
+	closeOnce    sync.Once
+	direction    Direction
+	uploaded     atomic.Uint64
+	totalPieces  int
+	pieceLength  int64
+	totalLength  int64
+	metadataMu   sync.RWMutex
+	bitfieldMu   sync.RWMutex
+	stateChanged chan struct{} // cap 1; signalled on choke, unchoke, have and bitfield
 
 	keepAliveInterval time.Duration
 	idleTimeout       time.Duration
@@ -65,6 +71,13 @@ type PeerConnection struct {
 	// The reader forwards a Piece message only when it matches one of them.
 	pendingMu sync.Mutex
 	pending   map[PieceWork]struct{}
+
+	// uploads holds the remote's requests that we have not served yet. The
+	// reader appends and Cancel removes; the uploader pops. uploadReady has a
+	// buffer of one and wakes the uploader.
+	uploadMu    sync.Mutex
+	uploads     []PieceWork
+	uploadReady chan struct{}
 
 	// Upload callback: set by Manager to serve piece data from disk
 	getPieceData func(PieceWork) ([]byte, bool)
@@ -95,21 +108,22 @@ func NewInboundPeerConnection(conn net.Conn, peerID [20]byte) *PeerConnection {
 func newPeerConnection(conn net.Conn, peerID [20]byte, direction Direction) *PeerConnection {
 	ctx, cancel := context.WithCancel(context.Background())
 	pc := &PeerConnection{
-		conn:          conn,
-		peerID:        peerID,
-		incoming:      make(chan *Message, MaxPendingRequests),
-		pieceRequests: make(chan PieceWork, 10),
-		outgoing:      make(chan *Message, 2*MaxPendingRequests),
-		ctx:           ctx,
-		cancel:        cancel,
-		direction:     direction,
-		stateChanged:  make(chan struct{}, 1),
-		pending:       make(map[PieceWork]struct{}),
+		conn:         conn,
+		peerID:       peerID,
+		incoming:     make(chan *Message, MaxPendingRequests),
+		uploadReady:  make(chan struct{}, 1),
+		outgoing:     make(chan *Message, 2*MaxPendingRequests),
+		ctx:          ctx,
+		cancel:       cancel,
+		direction:    direction,
+		stateChanged: make(chan struct{}, 1),
+		pending:      make(map[PieceWork]struct{}),
 
 		keepAliveInterval: keepAliveInterval,
 		idleTimeout:       idleTimeout,
 	}
 	pc.peerChoking.Store(true) // BEP 3: connections start choked
+	pc.amChoking.Store(true)
 	return pc
 }
 
@@ -123,6 +137,7 @@ func (pc *PeerConnection) Start(first *Message) {
 	}
 	go pc.reader()
 	go pc.writer(first)
+	go pc.uploader()
 }
 
 func (pc *PeerConnection) reader() {
@@ -173,17 +188,22 @@ func (pc *PeerConnection) reader() {
 				Begin:  int(binary.BigEndian.Uint32(msg.Payload[4:8])),
 				Length: int(binary.BigEndian.Uint32(msg.Payload[8:12])),
 			}
-			if !ValidateRequest(work, totalPieces, pieceLength, totalLength) {
+			// BEP 3: requests from a peer we choke are discarded.
+			if pc.AmChoking() || !ValidateRequest(work, totalPieces, pieceLength, totalLength) {
 				continue
 			}
-			select {
-			case pc.pieceRequests <- work:
-			case <-pc.ctx.Done():
-				return
+			if !pc.queueUpload(work) {
+				return // flooding: more than maxUploadQueue outstanding
 			}
+		case MsgCancel:
+			pc.cancelUpload(PieceWork{
+				Index:  int(binary.BigEndian.Uint32(msg.Payload[0:4])),
+				Begin:  int(binary.BigEndian.Uint32(msg.Payload[4:8])),
+				Length: int(binary.BigEndian.Uint32(msg.Payload[8:12])),
+			})
 		case MsgInterested:
 			// Peer wants our pieces — auto-unchoke them immediately.
-			pc.sendUnchoke()
+			pc.SetChoking(false)
 		case MsgBitfield:
 			pc.SetBitfield(ParseBitfield(msg.Payload, totalPieces))
 			pc.signalStateChange()
@@ -192,7 +212,7 @@ func (pc *PeerConnection) reader() {
 		case MsgPiece:
 			pc.deliverBlock(msg)
 		}
-		// Cancel, NotInterested and unsupported extension messages need no
+		// NotInterested and unsupported extension messages need no
 		// action yet.
 	}
 }
@@ -222,11 +242,93 @@ func (pc *PeerConnection) deliverBlock(msg *Message) {
 	}
 }
 
-// sendUnchoke sends an unchoke message to the remote peer via the writer.
-func (pc *PeerConnection) sendUnchoke() {
+// SetChoking chokes or unchokes the remote. Choke or Unchoke is sent only
+// when the state changes, and choking discards the queued upload requests,
+// as BEP 3 allows.
+func (pc *PeerConnection) SetChoking(choking bool) {
+	if !pc.amChoking.CompareAndSwap(!choking, choking) {
+		return
+	}
+	id := MsgUnchoke
+	if choking {
+		id = MsgChoke
+		pc.uploadMu.Lock()
+		pc.uploads = nil
+		pc.uploadMu.Unlock()
+	}
 	select {
-	case pc.outgoing <- &Message{ID: MsgUnchoke}:
+	case pc.outgoing <- &Message{ID: id}:
 	case <-pc.ctx.Done():
+	}
+}
+
+// AmChoking reports whether we are choking the remote. Connections start
+// choked.
+func (pc *PeerConnection) AmChoking() bool { return pc.amChoking.Load() }
+
+func (pc *PeerConnection) queueUpload(work PieceWork) bool {
+	pc.uploadMu.Lock()
+	defer pc.uploadMu.Unlock()
+	if len(pc.uploads) >= maxUploadQueue {
+		return false
+	}
+	pc.uploads = append(pc.uploads, work)
+	select {
+	case pc.uploadReady <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (pc *PeerConnection) cancelUpload(work PieceWork) {
+	pc.uploadMu.Lock()
+	defer pc.uploadMu.Unlock()
+	pc.uploads = slices.DeleteFunc(pc.uploads, func(w PieceWork) bool { return w == work })
+}
+
+func (pc *PeerConnection) popUpload() (PieceWork, bool) {
+	pc.uploadMu.Lock()
+	defer pc.uploadMu.Unlock()
+	if len(pc.uploads) == 0 {
+		return PieceWork{}, false
+	}
+	work := pc.uploads[0]
+	pc.uploads = pc.uploads[1:]
+	return work, true
+}
+
+func (pc *PeerConnection) uploadQueueLen() int {
+	pc.uploadMu.Lock()
+	defer pc.uploadMu.Unlock()
+	return len(pc.uploads)
+}
+
+// uploader serves queued requests one at a time. The disk read happens
+// here, so a slow read delays only uploads to this peer, never the reader
+// or our own requests on the writer.
+func (pc *PeerConnection) uploader() {
+	for {
+		select {
+		case <-pc.uploadReady:
+		case <-pc.ctx.Done():
+			return
+		}
+		for {
+			work, ok := pc.popUpload()
+			if !ok {
+				break
+			}
+			data, ok := pc.pieceData(work)
+			// A choke while the block was being read discards it too.
+			if !ok || len(data) == 0 || pc.AmChoking() {
+				continue
+			}
+			select {
+			case pc.outgoing <- BuildPiece(uint32(work.Index), uint32(work.Begin), data):
+			case <-pc.ctx.Done():
+				return
+			}
+		}
 	}
 }
 
@@ -367,17 +469,6 @@ func (pc *PeerConnection) writer(first *Message) {
 		select {
 		case <-keepAlive.C:
 			if err := write(nil); err != nil {
-				return
-			}
-
-		case req := <-pc.pieceRequests:
-			// Upload: remote peer requested a block from us.
-			data, ok := pc.pieceData(req)
-			if !ok || len(data) == 0 {
-				continue
-			}
-			msg := BuildPiece(uint32(req.Index), uint32(req.Begin), data)
-			if err := write(msg); err != nil {
 				return
 			}
 
