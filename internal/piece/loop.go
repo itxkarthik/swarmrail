@@ -232,7 +232,7 @@ func (l *loop) handle(ev peer.Event) {
 	case peer.MsgChoke:
 		// BEP 3: a choke discards every outstanding request.
 		lp.choked = true
-		l.pk.Release(lp.key, l.pk.outstandingBlocks(lp.key))
+		l.pk.PeerChoked(lp.key)
 		l.refill()
 	case peer.MsgUnchoke:
 		lp.choked = false
