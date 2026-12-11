@@ -228,9 +228,11 @@ func TestSwarmBacksOffDuplicatePeer(t *testing.T) {
 	m.AddPeers([]*peer.PeerConnection{pipeConn(t, a)})
 	s.Add([]netip.AddrPort{a})
 	runSwarm(t, s)
-	eventually(t, "the first dial", func() bool { return dials.Load() == 1 })
+	// Wait for the failure to be recorded, not just the dial: the retry
+	// time is computed from the clock at that moment.
+	eventually(t, "the first failure", func() bool { return failuresOf(s, a) == 1 })
 	clock.advance(31 * time.Second)
-	eventually(t, "the second dial", func() bool { return dials.Load() == 2 })
+	eventually(t, "the second failure", func() bool { return dials.Load() == 2 && failuresOf(s, a) == 2 })
 	clock.advance(31 * time.Second)
 	time.Sleep(50 * time.Millisecond)
 	if n := dials.Load(); n != 2 {
@@ -260,4 +262,13 @@ func TestSwarmRetriesAtCapWithoutBackoff(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	fillers[0].Close() // room again; the clock does not move
 	eventually(t, "a redial without backoff", func() bool { return dials.Load() == 2 })
+}
+
+func failuresOf(s *Swarm, ap netip.AddrPort) int {
+	s.book.mu.Lock()
+	defer s.book.mu.Unlock()
+	if e := s.book.entries[ap]; e != nil {
+		return e.failures
+	}
+	return 0
 }
