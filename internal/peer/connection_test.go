@@ -874,3 +874,23 @@ func TestSendQueueCapDisconnects(t *testing.T) {
 		t.Fatal("peer that never reads still connected with a full send queue")
 	}
 }
+
+// Haves are bounded by the piece count (one per piece), so a slow but
+// honest peer collecting one per verified piece must not hit the cap.
+func TestSendQueueCapAllowsAHavePerPiece(t *testing.T) {
+	const pieces = maxSendQueue + 1000
+	client, server := net.Pipe() // the remote is mid-way through a slow read
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.ConfigureTorrent(pieces, 16384, pieces*16384)
+	pc.Start(nil)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	for i := range pieces {
+		pc.SendHave(uint32(i))
+	}
+	for range 100 { // plus a normal batch of requests and control messages
+		pc.Send(BuildRequest(0, 0, 16384))
+	}
+	if !pc.Active() {
+		t.Fatal("slow peer dropped for collecting one Have per piece")
+	}
+}

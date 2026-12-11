@@ -31,9 +31,10 @@ const (
 // cap sits well above that. Entries are 24 bytes, so memory is not the limit.
 const maxUploadQueue = 2000
 
-// maxSendQueue caps the messages waiting for a peer that is not reading.
-// Requests are bounded by the owner, but Haves and control messages are
-// not, so a stalled or hostile peer is disconnected past this many.
+// maxSendQueue caps the messages waiting for a peer that is not reading,
+// on top of one Have per piece (each piece is announced once, so Haves are
+// bounded by the piece count). Requests are bounded by the owner, control
+// messages are not, so a stalled or hostile peer is cut off past this.
 const maxSendQueue = 8192
 
 // PeerConnection manages a single peer's TCP connection with a reader/writer
@@ -396,13 +397,15 @@ func (pc *PeerConnection) SendHave(index uint32) {
 
 // Send queues msg for the writer and returns at once. Messages are written
 // in Send order. After Close it does nothing. A peer with maxSendQueue
-// messages already waiting is not reading and is disconnected.
+// messages already waiting, beyond one Have per piece, is not reading and
+// is disconnected.
 func (pc *PeerConnection) Send(msg *Message) {
 	if pc.ctx.Err() != nil {
 		return
 	}
+	totalPieces, _, _ := pc.torrentMetadata()
 	pc.sendMu.Lock()
-	full := len(pc.sendQueue) >= maxSendQueue
+	full := len(pc.sendQueue) >= maxSendQueue+totalPieces
 	if !full {
 		pc.sendQueue = append(pc.sendQueue, msg)
 	}
