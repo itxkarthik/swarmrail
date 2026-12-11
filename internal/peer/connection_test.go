@@ -857,3 +857,20 @@ func TestEventsSkipUploadTraffic(t *testing.T) {
 		t.Fatal("no event")
 	}
 }
+
+// A peer that stops reading cannot make us buffer without limit: past
+// maxSendQueue waiting messages it is disconnected.
+func TestSendQueueCapDisconnects(t *testing.T) {
+	client, server := net.Pipe() // the remote never reads
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.Start(nil)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	for range maxSendQueue + 2 { // one may sit in the blocked writer
+		pc.Send(BuildHave(1))
+	}
+	select {
+	case <-pc.Done():
+	case <-time.After(time.Second):
+		t.Fatal("peer that never reads still connected with a full send queue")
+	}
+}

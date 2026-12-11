@@ -31,6 +31,11 @@ const (
 // cap sits well above that. Entries are 24 bytes, so memory is not the limit.
 const maxUploadQueue = 2000
 
+// maxSendQueue caps the messages waiting for a peer that is not reading.
+// Requests are bounded by the owner, but Haves and control messages are
+// not, so a stalled or hostile peer is disconnected past this many.
+const maxSendQueue = 8192
+
 // PeerConnection manages a single peer's TCP connection with a reader/writer
 // goroutine pair. Supports both downloading (requesting blocks) and uploading
 // (responding to peer requests).
@@ -42,9 +47,8 @@ type PeerConnection struct {
 	amChoking    atomic.Bool // BEP 3 am_choking: we refuse the remote's requests
 	peerInterest atomic.Bool // BEP 3 peer_interested: the remote wants our data
 	bitfield     []bool      // pieces the remote has
-	// sendQueue holds messages for the writer in order. It is unbounded so
-	// Send never blocks the caller; only our own control messages and
-	// requests go here, which the owner already bounds. sendReady has a
+	// sendQueue holds messages for the writer in order. Send never blocks
+	// the caller; past maxSendQueue the peer is disconnected instead. sendReady has a
 	// buffer of one and wakes the writer.
 	sendMu    sync.Mutex
 	sendQueue []*Message
@@ -391,14 +395,22 @@ func (pc *PeerConnection) SendHave(index uint32) {
 }
 
 // Send queues msg for the writer and returns at once. Messages are written
-// in Send order. After Close it does nothing.
+// in Send order. After Close it does nothing. A peer with maxSendQueue
+// messages already waiting is not reading and is disconnected.
 func (pc *PeerConnection) Send(msg *Message) {
 	if pc.ctx.Err() != nil {
 		return
 	}
 	pc.sendMu.Lock()
-	pc.sendQueue = append(pc.sendQueue, msg)
+	full := len(pc.sendQueue) >= maxSendQueue
+	if !full {
+		pc.sendQueue = append(pc.sendQueue, msg)
+	}
 	pc.sendMu.Unlock()
+	if full {
+		pc.Close()
+		return
+	}
 	select {
 	case pc.sendReady <- struct{}{}:
 	default:
