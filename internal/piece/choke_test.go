@@ -581,14 +581,23 @@ func interestedPeers(t *testing.T, n int) ([]*peer.PeerConnection, []*scriptedPe
 	return pcs, sps
 }
 
-func TestInterestedPeerNotUnchokedBeforeTick(t *testing.T) {
+// An interested peer takes a free upload slot at once instead of waiting
+// up to 10 s for the next round, but slots stay capped at 3 + 1 optimistic.
+func TestInterestedPeerFillsFreeSlotBeforeTick(t *testing.T) {
 	tf, _ := twoBlockTorrent()
-	pcs, sps := interestedPeers(t, 1)
+	pcs, sps := interestedPeers(t, 5)
 	m := NewManager(tf, pcs)
 	m.chokeEvery = time.Hour
 	startDownload(t, m)
-	if _, n := chokeStates(sps, 200*time.Millisecond); n[0] != 0 {
-		t.Fatal("peer unchoked as soon as it was interested, before any choke round")
+	unchoked, _ := chokeStates(sps, 300*time.Millisecond)
+	n := 0
+	for _, u := range unchoked {
+		if u {
+			n++
+		}
+	}
+	if n != regularUnchokes+1 {
+		t.Fatalf("%d peers unchoked before any round, want %d", n, regularUnchokes+1)
 	}
 }
 

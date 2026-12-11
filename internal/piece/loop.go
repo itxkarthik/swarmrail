@@ -215,6 +215,7 @@ func (l *loop) attach(p *peer.PeerConnection) {
 		}
 	}
 	lp.pc.SetInterested(l.pk.Wants(lp.key))
+	l.fillSlot(lp) // Interested may have arrived before we attached
 	l.fill(lp)
 }
 
@@ -239,6 +240,8 @@ func (l *loop) handle(ev peer.Event) {
 	case peer.MsgUnchoke:
 		lp.choked = false
 		l.fill(lp)
+	case peer.MsgInterested:
+		l.fillSlot(lp)
 	case peer.MsgHave:
 		l.pk.PeerHas(lp.key, int(binary.BigEndian.Uint32(ev.Msg.Payload)))
 		lp.pc.SetInterested(l.pk.Wants(lp.key))
@@ -453,6 +456,24 @@ func (l *loop) tick(now time.Time, every time.Duration) {
 	}
 	if freed {
 		l.refill()
+	}
+}
+
+// fillSlot unchokes an interested peer at once when an upload slot is
+// free, so it need not wait for the next round; rounds still decide who
+// keeps a slot.
+func (l *loop) fillSlot(lp *loopPeer) {
+	if !lp.pc.PeerInterested() || !lp.pc.AmChoking() {
+		return
+	}
+	n := 0
+	for _, o := range l.peers {
+		if !o.pc.AmChoking() {
+			n++
+		}
+	}
+	if n < regularUnchokes+1 {
+		lp.pc.SetChoking(false)
 	}
 }
 
