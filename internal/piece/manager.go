@@ -157,14 +157,6 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 			}
 		}
 	}()
-	if len(m.peers) == 0 {
-		if len(m.webseeds) > 0 {
-			fmt.Fprintf(m.logWriter, "No peers available; using %d webseed(s)\n", len(m.webseeds))
-		} else {
-			m.SetStatus("Waiting for inbound peers...")
-		}
-	}
-
 	// If all pieces already completed, nothing to do
 	if m.allCompleted() {
 		fmt.Fprintf(m.logWriter, "All %d pieces already completed\n", m.totalPieces)
