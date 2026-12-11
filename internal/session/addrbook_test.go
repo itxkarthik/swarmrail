@@ -176,3 +176,16 @@ func TestAddrBookShortConnectionBacksOff(t *testing.T) {
 		dueAfter(t, book, clock, wait)
 	}
 }
+
+func TestAddrBookBanIPStopsDialling(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_000_000, 0)}
+	b := NewAddrBook(clock.now)
+	a, other := netip.MustParseAddrPort("10.0.0.1:6881"), netip.MustParseAddrPort("10.0.0.2:6881")
+	b.Add([]netip.AddrPort{a, other})
+	b.BanIP(a.Addr())
+	b.Add([]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:7000")}) // same IP, new port
+	clock.advance(time.Hour)
+	if got := b.Candidates(10); len(got) != 1 || got[0] != other {
+		t.Fatalf("Candidates = %v, want only %v", got, other)
+	}
+}

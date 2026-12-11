@@ -41,7 +41,9 @@ type Manager struct {
 	totalLength  uint64
 	pieceHashes  [][20]byte
 	peers        []*peer.PeerConnection
-	uploadedGone uint64 // bytes uploaded to peers since pruned; guarded by mu
+	uploadedGone uint64              // bytes uploaded to peers since pruned; guarded by mu
+	banned       map[netip.Addr]bool // peers that kept sending bad pieces; guarded by mu
+	banHook      func(netip.Addr)    // told about each new ban; guarded by mu
 	webseeds     []webseed.Source
 	completed    []bool
 	bufs         *bufList            // recycled piece buffers
@@ -329,6 +331,10 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 			}
 			seenEndpoints[endpoint] = struct{}{}
 		}
+		if m.banned[candidate.AddrPort().Addr()] {
+			candidate.Close()
+			continue
+		}
 		if len(m.peers)+len(valid) >= MaxPeers {
 			candidate.Close()
 			continue
@@ -357,6 +363,29 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 		}
 	}
 	return len(valid)
+}
+
+// SetBanHook registers f to hear about every address banned for sending bad
+// pieces, so the dialer can stop trying it. f runs on the download loop and
+// must not block.
+func (m *Manager) SetBanHook(f func(netip.Addr)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.banHook = f
+}
+
+// ban refuses ip from now on and reports it to the ban hook.
+func (m *Manager) ban(ip netip.Addr) {
+	m.mu.Lock()
+	if m.banned == nil {
+		m.banned = map[netip.Addr]bool{}
+	}
+	m.banned[ip] = true
+	hook := m.banHook
+	m.mu.Unlock()
+	if hook != nil {
+		hook(ip)
+	}
 }
 
 // Completed returns a copy of the completed bitfield for external save.

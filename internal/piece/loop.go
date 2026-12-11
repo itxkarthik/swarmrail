@@ -82,6 +82,8 @@ type loop struct {
 
 	peers    map[*peer.PeerConnection]*loopPeer
 	byKey    map[peerKey]*loopPeer
+	addrs    map[peerKey]netip.Addr // every peer ever attached, for bans after it leaves
+	failures failureLedger
 	nextKey  peerKey
 	partial  map[int][]byte // piece buffers with some blocks received
 	pending  []wsClaim      // webseeds waiting for an unclaimed piece
@@ -104,6 +106,7 @@ func newLoop(m *Manager, pw *PieceWriter) *loop {
 		stop:      make(chan struct{}),
 		peers:     map[*peer.PeerConnection]*loopPeer{},
 		byKey:     map[peerKey]*loopPeer{},
+		addrs:     map[peerKey]netip.Addr{},
 		nextKey:   1,
 		partial:   map[int][]byte{},
 	}
@@ -186,6 +189,7 @@ func (l *loop) attach(p *peer.PeerConnection) {
 	l.nextKey++
 	l.peers[p] = lp
 	l.byKey[lp.key] = lp
+	l.addrs[lp.key] = lp.addr
 	for i, has := range p.Bitfield() {
 		if has {
 			l.pk.PeerHas(lp.key, i)
@@ -327,6 +331,24 @@ func (l *loop) finish(d pieceDone) error {
 		return d.err
 	}
 	if !d.ok {
+		// Every contributor gets a failure, connected or not; webseed keys
+		// have no address and are skipped.
+		var ips []netip.Addr
+		for _, k := range l.pk.Contributors(d.index) {
+			if ip, ok := l.addrs[k]; ok {
+				ips = append(ips, ip)
+			}
+		}
+		slices.SortFunc(ips, netip.Addr.Compare)
+		for _, ip := range l.failures.Failed(slices.Compact(ips)) {
+			fmt.Fprintf(l.m.logWriter, "\nBanning %v: %d bad pieces\n", ip, banAfterFailures)
+			l.m.ban(ip)
+			for _, lp := range l.peers {
+				if lp.addr == ip {
+					lp.pc.Close() // its close event cleans up
+				}
+			}
+		}
 		l.pk.PieceFailed(d.index)
 		l.refill()
 		return nil
