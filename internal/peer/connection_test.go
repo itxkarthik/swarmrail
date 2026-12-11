@@ -737,3 +737,91 @@ func TestChokeClearsUploadQueue(t *testing.T) {
 		t.Fatal("choking left requests queued")
 	}
 }
+
+func TestEventsForwardEveryMessageThenClose(t *testing.T) {
+	client, server := net.Pipe()
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.ConfigureTorrent(8, 4, 32)
+	events := make(chan Event, 16)
+	pc.StartWithEvents(nil, events)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	go func() { // drain what we write so the writer never blocks the test
+		for {
+			if _, err := ReadMessage(server); err != nil {
+				return
+			}
+		}
+	}()
+	sent := []*Message{
+		{ID: MsgBitfield, Payload: []byte{0x80}},
+		BuildHave(3),
+		{ID: MsgUnchoke},
+		BuildPiece(0, 0, []byte("data")),
+		{ID: MsgInterested},
+	}
+	for _, msg := range sent {
+		if err := WriteMessage(server, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, want := range sent {
+		select {
+		case ev := <-events:
+			if ev.Peer != pc || ev.Msg == nil || ev.Msg.ID != want.ID {
+				t.Fatalf("event %d = %+v, want ID %d", i, ev, want.ID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("event %d missing", i)
+		}
+	}
+	server.Close()
+	select {
+	case ev := <-events:
+		if ev.Peer != pc || ev.Msg != nil {
+			t.Fatalf("close event = %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no close event")
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("event after close: %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestSendNeverBlocks(t *testing.T) {
+	client, server := net.Pipe()
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.Start(nil)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	start := time.Now()
+	for range 10000 {
+		pc.Send(BuildHave(1))
+	}
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Fatalf("10000 sends to a stalled peer took %v", d)
+	}
+}
+
+func TestPeerInterestedTracksRemote(t *testing.T) {
+	client, server := net.Pipe()
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.Start(nil)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	go func() {
+		for {
+			if _, err := ReadMessage(server); err != nil {
+				return
+			}
+		}
+	}()
+	if err := WriteMessage(server, &Message{ID: MsgInterested}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "peer interested", pc.PeerInterested)
+	if err := WriteMessage(server, &Message{ID: MsgNotInterested}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "peer not interested", func() bool { return !pc.PeerInterested() })
+}

@@ -45,9 +45,21 @@ type PeerConnection struct {
 	chokes       atomic.Uint64 // number of Choke messages received
 	amInterested atomic.Bool   // BEP 3 am_interested: we told the remote we want data
 	amChoking    atomic.Bool   // BEP 3 am_choking: we refuse the remote's requests
+	peerInterest atomic.Bool   // BEP 3 peer_interested: the remote wants our data
+	events       chan<- Event  // owner's events channel, or nil
 	bitfield     []bool        // pieces the remote has
 	incoming     chan *Message // reader -> download worker (requested blocks only)
-	outgoing     chan *Message // everyone -> writer (requests, control messages)
+	// sendQueue holds messages for the writer in order. It is unbounded so
+	// Send never blocks the caller; only our own control messages and
+	// requests go here, which the owner already bounds. sendReady has a
+	// buffer of one and wakes the writer.
+	sendMu    sync.Mutex
+	sendQueue []*Message
+	sendReady chan struct{}
+	// pieces carries upload data from the uploader to the writer. It is
+	// bounded, so a remote that requests but never reads stalls only its
+	// own uploads instead of growing memory.
+	pieces       chan *Message
 	ctx          context.Context
 	cancel       context.CancelFunc
 	closeOnce    sync.Once
@@ -112,7 +124,8 @@ func newPeerConnection(conn net.Conn, peerID [20]byte, direction Direction) *Pee
 		peerID:       peerID,
 		incoming:     make(chan *Message, MaxPendingRequests),
 		uploadReady:  make(chan struct{}, 1),
-		outgoing:     make(chan *Message, 2*MaxPendingRequests),
+		sendReady:    make(chan struct{}, 1),
+		pieces:       make(chan *Message, 4),
 		ctx:          ctx,
 		cancel:       cancel,
 		direction:    direction,
@@ -125,6 +138,23 @@ func newPeerConnection(conn net.Conn, peerID [20]byte, direction Direction) *Pee
 	pc.peerChoking.Store(true) // BEP 3: connections start choked
 	pc.amChoking.Store(true)
 	return pc
+}
+
+// Event is one message from a peer, delivered to the owner's channel. A nil
+// Msg means the connection closed; it is sent exactly once, after every
+// other event from that peer.
+type Event struct {
+	Peer *PeerConnection
+	Msg  *Message
+}
+
+// StartWithEvents is Start, and also forwards every message the remote sends
+// (keep-alives excluded) to events after the connection has applied it. The
+// owner must keep draining events until it has received the close event of
+// every connection it started.
+func (pc *PeerConnection) StartWithEvents(first *Message, events chan<- Event) {
+	pc.events = events
+	pc.Start(first)
 }
 
 // Start launches the reader and writer goroutines. If first is not nil it is
@@ -141,7 +171,12 @@ func (pc *PeerConnection) Start(first *Message) {
 }
 
 func (pc *PeerConnection) reader() {
-	defer pc.Close()
+	defer func() {
+		pc.Close()
+		if pc.events != nil {
+			pc.events <- Event{Peer: pc} // the owner drains until it sees this
+		}
+	}()
 	seenMessage := false
 	// One buffered reader per connection: most frames arrive in a few
 	// syscalls instead of two each. The read deadline still applies to conn.
@@ -202,8 +237,11 @@ func (pc *PeerConnection) reader() {
 				Length: int(binary.BigEndian.Uint32(msg.Payload[8:12])),
 			})
 		case MsgInterested:
+			pc.peerInterest.Store(true)
 			// Peer wants our pieces — auto-unchoke them immediately.
 			pc.SetChoking(false)
+		case MsgNotInterested:
+			pc.peerInterest.Store(false)
 		case MsgBitfield:
 			pc.SetBitfield(ParseBitfield(msg.Payload, totalPieces))
 			pc.signalStateChange()
@@ -212,8 +250,14 @@ func (pc *PeerConnection) reader() {
 		case MsgPiece:
 			pc.deliverBlock(msg)
 		}
-		// NotInterested and unsupported extension messages need no
-		// action yet.
+		// Unsupported extension messages need no action.
+		if pc.events != nil {
+			select {
+			case pc.events <- Event{Peer: pc, Msg: msg}:
+			case <-pc.ctx.Done():
+				return
+			}
+		}
 	}
 }
 
@@ -256,11 +300,11 @@ func (pc *PeerConnection) SetChoking(choking bool) {
 		pc.uploads = nil
 		pc.uploadMu.Unlock()
 	}
-	select {
-	case pc.outgoing <- &Message{ID: id}:
-	case <-pc.ctx.Done():
-	}
+	pc.Send(&Message{ID: id})
 }
+
+// PeerInterested reports whether the remote last told us it is interested.
+func (pc *PeerConnection) PeerInterested() bool { return pc.peerInterest.Load() }
 
 // AmChoking reports whether we are choking the remote. Connections start
 // choked.
@@ -324,7 +368,7 @@ func (pc *PeerConnection) uploader() {
 				continue
 			}
 			select {
-			case pc.outgoing <- BuildPiece(uint32(work.Index), uint32(work.Begin), data):
+			case pc.pieces <- BuildPiece(uint32(work.Index), uint32(work.Begin), data):
 			case <-pc.ctx.Done():
 				return
 			}
@@ -357,12 +401,8 @@ func (pc *PeerConnection) Request(work PieceWork) bool {
 	pc.pending[work] = struct{}{}
 	pc.pendingMu.Unlock()
 
-	select {
-	case pc.outgoing <- BuildRequest(work.Index, work.Begin, work.Length):
-		return true
-	case <-pc.ctx.Done():
-		return false
-	}
+	pc.Send(BuildRequest(work.Index, work.Begin, work.Length))
+	return pc.Active()
 }
 
 // CancelPending sends Cancel for every outstanding request and forgets them,
@@ -371,11 +411,7 @@ func (pc *PeerConnection) CancelPending() {
 	for _, work := range pc.clearPending() {
 		msg := BuildRequest(work.Index, work.Begin, work.Length)
 		msg.ID = MsgCancel
-		select {
-		case pc.outgoing <- msg:
-		case <-pc.ctx.Done():
-			return
-		}
+		pc.Send(msg)
 	}
 }
 
@@ -410,10 +446,34 @@ func (pc *PeerConnection) pieceData(work PieceWork) ([]byte, bool) {
 
 // SendHave queues a Have message to announce a newly completed piece.
 func (pc *PeerConnection) SendHave(index uint32) {
-	select {
-	case pc.outgoing <- BuildHave(index):
-	case <-pc.ctx.Done():
+	pc.Send(BuildHave(index))
+}
+
+// Send queues msg for the writer and returns at once. Messages are written
+// in Send order. After Close it does nothing.
+func (pc *PeerConnection) Send(msg *Message) {
+	if pc.ctx.Err() != nil {
+		return
 	}
+	pc.sendMu.Lock()
+	pc.sendQueue = append(pc.sendQueue, msg)
+	pc.sendMu.Unlock()
+	select {
+	case pc.sendReady <- struct{}{}:
+	default:
+	}
+}
+
+func (pc *PeerConnection) popSend() *Message {
+	pc.sendMu.Lock()
+	defer pc.sendMu.Unlock()
+	if len(pc.sendQueue) == 0 {
+		return nil
+	}
+	msg := pc.sendQueue[0]
+	pc.sendQueue[0] = nil
+	pc.sendQueue = pc.sendQueue[1:]
+	return msg
 }
 
 // SetInterested tells the remote whether it has pieces we want. Interested
@@ -426,10 +486,7 @@ func (pc *PeerConnection) SetInterested(interested bool) {
 	if interested {
 		id = MsgInterested
 	}
-	select {
-	case pc.outgoing <- &Message{ID: id}:
-	case <-pc.ctx.Done():
-	}
+	pc.Send(&Message{ID: id})
 }
 
 // AdvertisedHas reports whether the bitfield sent as the first message
@@ -472,7 +529,18 @@ func (pc *PeerConnection) writer(first *Message) {
 				return
 			}
 
-		case msg := <-pc.outgoing:
+		case <-pc.sendReady:
+			for msg := pc.popSend(); msg != nil; msg = pc.popSend() {
+				if err := write(msg); err != nil {
+					return
+				}
+			}
+
+		case msg := <-pc.pieces:
+			// A choke after the block was queued discards it.
+			if pc.AmChoking() {
+				continue
+			}
 			if err := write(msg); err != nil {
 				return
 			}
