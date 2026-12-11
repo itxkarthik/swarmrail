@@ -133,6 +133,10 @@ func (l *PeerListener) handle(ctx context.Context, conn net.Conn) {
 		l.reject(conn, peer.ErrSelfConnection)
 		return
 	}
+	if l.manager.PeerCount() >= maxPeers {
+		l.reject(conn, errors.New("peer limit reached"))
+		return
+	}
 	connection := peer.NewInboundPeerConnection(conn, remoteID)
 	connection.ConfigureTorrent(len(l.torrent.PieceHashes), l.torrent.PieceLength, l.torrent.Length)
 	connection.SetBitfield(make([]bool, len(l.torrent.PieceHashes)))
