@@ -34,10 +34,11 @@ func addrList(n int) []netip.AddrPort {
 func pipeConn(t *testing.T, ap netip.AddrPort) *peer.PeerConnection {
 	t.Helper()
 	client, server := net.Pipe()
-	t.Cleanup(func() { client.Close(); server.Close() })
 	var id [20]byte
 	copy(id[:], ap.String())
-	return peer.NewPeerConnection(client, id)
+	pc := peer.NewPeerConnection(client, id)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	return pc
 }
 
 func newTestSwarm(t *testing.T, dial DialFunc) (*Swarm, *piece.Manager, *fakeClock) {

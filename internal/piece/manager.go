@@ -93,19 +93,19 @@ type Manager struct {
 }
 
 // NewManager creates a Manager ready to start downloading.
-func NewManager(torrent *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager {
+func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager {
 	m := &Manager{
-		totalPieces:    len(torrent.PieceHashes),
-		pieceLength:    uint64(torrent.PieceLength),
-		totalLength:    uint64(torrent.Length),
-		pieceHashes:    torrent.PieceHashes,
+		totalPieces:    len(tf.PieceHashes),
+		pieceLength:    uint64(tf.PieceLength),
+		totalLength:    uint64(tf.Length),
+		pieceHashes:    tf.PieceHashes,
 		peers:          peers,
-		webseeds:       webseed.NewSources(torrent),
-		outputName:     torrent.Name,
-		files:          torrent.Files,
-		completed:      make([]bool, len(torrent.PieceHashes)),
+		webseeds:       webseed.NewSources(tf),
+		outputName:     tf.Name,
+		files:          tf.Files,
+		completed:      make([]bool, len(tf.PieceHashes)),
 		pieceResults:   make(chan PieceResult, 32),
-		bufs:           newBufList(int(torrent.PieceLength), 16),
+		bufs:           newBufList(int(tf.PieceLength), 16),
 		inProgress:     make(map[uint32]bool),
 		requestTimeout: defaultRequestTimeout,
 		webseedRetry:   time.Second,

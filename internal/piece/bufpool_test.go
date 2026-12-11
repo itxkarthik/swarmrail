@@ -44,8 +44,8 @@ func TestDownloadRecyclesPieceBuffers(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "out.bin", Length: pieces * size, PieceLength: size, PieceHashes: hashes}
 
 	client, server := net.Pipe()
-	t.Cleanup(func() { client.Close(); server.Close() })
 	pc := peer.NewPeerConnection(client, [20]byte{1})
+	t.Cleanup(func() { pc.Close(); server.Close() })
 	have := make([]bool, pieces)
 	for i := range have {
 		have[i] = true
