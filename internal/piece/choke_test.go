@@ -501,3 +501,85 @@ func TestUnexpectedPieceDoesNotKillPeer(t *testing.T) {
 		t.Fatalf("TransferredBytes = %d, want %d", got, 2*blockSize)
 	}
 }
+
+// chokeStates drains each peer's control messages for d and reports which
+// ones were last told Unchoke, and how many Unchokes each received.
+func chokeStates(peers []*scriptedPeer, d time.Duration) (unchoked []bool, unchokes []int) {
+	unchoked, unchokes = make([]bool, len(peers)), make([]int, len(peers))
+	deadline := time.After(d)
+	for {
+		for i, sp := range peers {
+			select {
+			case id := <-sp.control:
+				switch id {
+				case peer.MsgUnchoke:
+					unchoked[i] = true
+					unchokes[i]++
+				case peer.MsgChoke:
+					unchoked[i] = false
+				}
+			default:
+			}
+		}
+		select {
+		case <-deadline:
+			return unchoked, unchokes
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func interestedPeers(t *testing.T, n int) ([]*peer.PeerConnection, []*scriptedPeer) {
+	t.Helper()
+	tf, _ := twoBlockTorrent()
+	var pcs []*peer.PeerConnection
+	var sps []*scriptedPeer
+	for range n {
+		pc, sp := newScriptedPeer(t, tf)
+		sp.send(&peer.Message{ID: peer.MsgInterested})
+		pcs = append(pcs, pc)
+		sps = append(sps, sp)
+	}
+	return pcs, sps
+}
+
+func TestInterestedPeerNotUnchokedBeforeTick(t *testing.T) {
+	tf, _ := twoBlockTorrent()
+	pcs, sps := interestedPeers(t, 1)
+	m := NewManager(tf, pcs)
+	m.chokeEvery = time.Hour
+	startDownload(t, m)
+	if _, n := chokeStates(sps, 200*time.Millisecond); n[0] != 0 {
+		t.Fatal("peer unchoked as soon as it was interested, before any choke round")
+	}
+}
+
+func TestChokeTickUnchokesFourOfFive(t *testing.T) {
+	tf, _ := twoBlockTorrent()
+	pcs, sps := interestedPeers(t, 5)
+	m := NewManager(tf, pcs)
+	m.chokeEvery = 20 * time.Millisecond
+	startDownload(t, m)
+	unchoked, _ := chokeStates(sps, 300*time.Millisecond)
+	n := 0
+	for _, u := range unchoked {
+		if u {
+			n++
+		}
+	}
+	if n != 4 {
+		t.Fatalf("%d peers unchoked, want 4 (3 regular + 1 optimistic)", n)
+	}
+}
+
+func TestChokeSentOnlyOnChange(t *testing.T) {
+	tf, _ := twoBlockTorrent()
+	pcs, sps := interestedPeers(t, 1)
+	m := NewManager(tf, pcs)
+	m.chokeEvery = 20 * time.Millisecond
+	startDownload(t, m)
+	unchoked, n := chokeStates(sps, 300*time.Millisecond)
+	if !unchoked[0] || n[0] != 1 {
+		t.Fatalf("unchoked=%v after %d Unchokes, want one Unchoke across ~15 rounds", unchoked[0], n[0])
+	}
+}

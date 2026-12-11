@@ -51,6 +51,7 @@ type Manager struct {
 	requestTimeout time.Duration // snub timeout for outstanding block requests
 	preallocate    bool          // reserve each file's full size up front (--preallocate)
 	webseedRetry   time.Duration // first webseed backoff; doubles to maxWebseedRetry
+	chokeEvery     time.Duration // how often the choker re-picks whom to upload to
 
 	mu          sync.Mutex
 	transferred atomic.Uint64 // accepted peer/webseed payload bytes, including retries
@@ -87,6 +88,7 @@ func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager 
 		bufs:           newBufList(int(tf.PieceLength), 16),
 		requestTimeout: defaultRequestTimeout,
 		webseedRetry:   time.Second,
+		chokeEvery:     defaultChokeEvery,
 		logWriter:      os.Stderr,
 	}
 	for _, p := range peers {

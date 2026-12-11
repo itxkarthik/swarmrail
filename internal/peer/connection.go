@@ -247,9 +247,7 @@ func (pc *PeerConnection) reader() {
 				Length: int(binary.BigEndian.Uint32(msg.Payload[8:12])),
 			})
 		case MsgInterested:
-			pc.peerInterest.Store(true)
-			// Peer wants our pieces — auto-unchoke them immediately.
-			pc.SetChoking(false)
+			pc.peerInterest.Store(true) // the owner's choker decides when to unchoke
 		case MsgNotInterested:
 			pc.peerInterest.Store(false)
 		case MsgBitfield:
