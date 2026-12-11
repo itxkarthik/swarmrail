@@ -17,7 +17,7 @@ import (
 // connections in total, inbound included.
 const (
 	maxDials = 32
-	maxPeers = 60
+	maxPeers = piece.MaxPeers
 )
 
 // DialFunc opens one outbound peer connection.
@@ -110,9 +110,8 @@ func (s *Swarm) dialOne(ctx context.Context, ap netip.AddrPort) {
 	case s.m.AddPeers([]*peer.PeerConnection{pc}) == 1:
 		s.book.Connected(ap)
 		go s.watch(ctx, ap, pc)
-	default: // the peer is already connected some other way
-		s.book.Connected(ap)
-		s.book.Disconnected(ap)
+	default: // already connected another way, or at the cap: back off
+		s.book.Failed(ap)
 	}
 }
 

@@ -214,3 +214,26 @@ func TestListenerRejectsAtMaxPeers(t *testing.T) {
 		t.Fatalf("PeerCount = %d, want %d", n, maxPeers)
 	}
 }
+
+// A peer already connected another way (inbound, or listed under a second
+// address) is rejected by the manager; redials must back off, not repeat
+// every 30 s.
+func TestSwarmBacksOffDuplicatePeer(t *testing.T) {
+	a := addrN(1)
+	var dials atomic.Int32
+	s, m, clock := newTestSwarm(t, func(_ context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
+		dials.Add(1)
+		return pipeConn(t, ap), nil // same peer ID as the registered one
+	})
+	m.AddPeers([]*peer.PeerConnection{pipeConn(t, a)})
+	s.Add([]netip.AddrPort{a})
+	runSwarm(t, s)
+	eventually(t, "the first dial", func() bool { return dials.Load() == 1 })
+	clock.advance(31 * time.Second)
+	eventually(t, "the second dial", func() bool { return dials.Load() == 2 })
+	clock.advance(31 * time.Second)
+	time.Sleep(50 * time.Millisecond)
+	if n := dials.Load(); n != 2 {
+		t.Fatalf("dials = %d after 62 s, want 2 (second retry waits 60 s)", n)
+	}
+}
