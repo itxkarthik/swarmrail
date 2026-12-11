@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
@@ -35,6 +36,7 @@ func TestReannounceIntervalAppliesSafetyFloor(t *testing.T) {
 func TestReannounceFeedsEveryReplyToSwarm(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "test", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
 	m := piece.NewManager(tf, nil)
+	m.AddPeers([]*peer.PeerConnection{pipeConn(t, addrN(9))}) // not starved: normal intervals
 	a := netip.MustParseAddrPort("10.0.0.1:6881")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -80,6 +82,7 @@ func TestReannounceFeedsEveryReplyToSwarm(t *testing.T) {
 func TestManualReannounceWakesPeriodicLoopImmediately(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "test", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
 	m := piece.NewManager(tf, nil)
+	m.AddPeers([]*peer.PeerConnection{pipeConn(t, addrN(9))}) // not starved: normal intervals
 	controller := NewReannounceController(time.Minute)
 	announceCalls := 0
 	waits := 0
@@ -141,5 +144,25 @@ func TestReannounceControllerRejectsWhileAttemptActive(t *testing.T) {
 	controller.FinishAttempt()
 	if result := controller.Request(); !result.Accepted {
 		t.Fatalf("Request() after FinishAttempt = %+v, want accepted", result)
+	}
+}
+
+// With no peers and no webseeds, a slow tracker that missed the first
+// announce is asked again after the floor, not after its full interval.
+func TestReannounceRetriesSoonWhenStarved(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "test", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
+	var first time.Duration
+	runPeriodicReannounceWith(context.Background(), Config{
+		Torrent: tf, Manager: piece.NewManager(tf, nil),
+		InitialResults: []tracker.AnnounceResult{{URL: "udp://tracker", Interval: 30 * time.Minute}},
+		Announce: func(context.Context, tracker.AnnounceRequest) (tracker.DiscoveryResult, error) {
+			return tracker.DiscoveryResult{}, nil
+		},
+	}, func(_ context.Context, interval time.Duration, _ <-chan struct{}) reannounceWake {
+		first = interval
+		return wakeStopped
+	})
+	if first != minimumReannounceInterval {
+		t.Fatalf("starved wait = %s, want %s", first, minimumReannounceInterval)
 	}
 }
