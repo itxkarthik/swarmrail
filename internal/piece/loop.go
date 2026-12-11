@@ -421,7 +421,8 @@ func (l *loop) chokeRound(now time.Time) {
 }
 
 // serveClaims gives waiting webseeds the first piece of the longest run of
-// unclaimed missing pieces, which keeps HTTP reads sequential.
+// untouched missing pieces, which keeps HTTP reads sequential, and claims
+// for them the blocks nobody else is fetching.
 func (l *loop) serveClaims() {
 	for len(l.pending) > 0 {
 		i := l.webseedPiece()
@@ -430,7 +431,7 @@ func (l *loop) serveClaims() {
 		}
 		c := l.pending[0]
 		l.pending = l.pending[1:]
-		for _, b := range l.pk.blocks(i) {
+		for _, b := range l.pk.unclaimed(i) {
 			l.pk.requestFor(c.key, b)
 		}
 		c.reply <- i
@@ -452,7 +453,17 @@ func (l *loop) webseedPiece() int {
 			bestStart, bestLen = start, i-start
 		}
 	}
-	return bestStart
+	if bestStart >= 0 {
+		return bestStart
+	}
+	// Otherwise a started piece with blocks nobody is fetching, such as one
+	// a peer left half done.
+	for _, i := range l.pk.active {
+		if len(l.pk.unclaimed(i)) > 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 func (l *loop) webseedResult(r wsResult) {
