@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -23,6 +24,10 @@ const (
 	// defaultRequestTimeout is how long a peer may hold requests without
 	// sending any block before it counts as snubbing us.
 	defaultRequestTimeout = 60 * time.Second
+	// defaultChokeEvery is BEP 3's choke round; every optimisticEvery-th
+	// round also rotates the optimistic unchoke (every 30 s).
+	defaultChokeEvery = 10 * time.Second
+	optimisticEvery   = 3
 	// maxWebseedRetry caps the webseed backoff.
 	maxWebseedRetry = time.Minute
 )
@@ -65,6 +70,7 @@ type loop struct {
 	m  *Manager
 	pw *PieceWriter
 	pk *picker
+	ch *choker
 
 	events    chan peer.Event
 	admit     chan *peer.PeerConnection
@@ -81,6 +87,7 @@ type loop struct {
 	pending  []wsClaim      // webseeds waiting for an unclaimed piece
 	verified int
 	lastSave int
+	rounds   int // choke rounds so far
 }
 
 func newLoop(m *Manager, pw *PieceWriter) *loop {
@@ -88,6 +95,7 @@ func newLoop(m *Manager, pw *PieceWriter) *loop {
 		m:         m,
 		pw:        pw,
 		pk:        newPicker(int64(m.pieceLength), int64(m.totalLength), m.Completed(), rand.New(rand.NewSource(time.Now().UnixNano()))),
+		ch:        newChoker(rand.New(rand.NewSource(time.Now().UnixNano()))),
 		events:    make(chan peer.Event, 64),
 		admit:     make(chan *peer.PeerConnection),
 		stored:    make(chan pieceDone),
@@ -126,6 +134,8 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 	every := min(tickEvery, l.m.requestTimeout/2)
 	tick := time.NewTicker(every)
 	defer tick.Stop()
+	chokeTick := time.NewTicker(l.m.chokeEvery)
+	defer chokeTick.Stop()
 	for l.verified < l.m.totalPieces {
 		select {
 		case ev := <-l.events:
@@ -143,6 +153,8 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 			l.webseedResult(r)
 		case now := <-tick.C:
 			l.tick(now, every)
+		case now := <-chokeTick.C:
+			l.chokeRound(now)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -359,6 +371,30 @@ func (l *loop) tick(now time.Time, every time.Duration) {
 	}
 	if freed {
 		l.refill()
+	}
+}
+
+// chokeRound unchokes the fastest interested peers plus one optimistic
+// peer, and chokes the rest. The loop exits when the download completes, so
+// it always ranks by download rate; ranking by upload rate while seeding
+// comes with seeding (#32).
+func (l *loop) chokeRound(now time.Time) {
+	cands := make([]chokeCandidate, 0, len(l.peers))
+	for _, lp := range l.peers {
+		cands = append(cands, chokeCandidate{
+			Key:         lp.key,
+			Interested:  lp.pc.PeerInterested(),
+			Rate:        lp.rate,
+			Snubbed:     lp.snubbed,
+			ConnectedAt: lp.connectedAt,
+		})
+	}
+	// Map order is random; sort so equal rates keep their slots.
+	slices.SortFunc(cands, func(a, b chokeCandidate) int { return int(a.Key - b.Key) })
+	unchoke := l.ch.Unchoked(now, cands, l.rounds%optimisticEvery == 0)
+	l.rounds++
+	for _, lp := range l.peers {
+		lp.pc.SetChoking(!unchoke[lp.key]) // sends only on change
 	}
 }
 
