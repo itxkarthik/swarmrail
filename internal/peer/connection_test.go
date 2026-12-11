@@ -810,3 +810,20 @@ func TestAttachEventsRefusedAfterReaderStops(t *testing.T) {
 	<-pc.Done()
 	waitUntil(t, "attach refused", func() bool { return !pc.AttachEvents(make(chan Event, 1), nil) })
 }
+
+// libtorrent keeps up to 500 requests outstanding when the peer sends no
+// BEP 10 reqq, as we don't; such a peer is fast, not flooding.
+func TestUploadQueueToleratesDeepPipelines(t *testing.T) {
+	handler, _, _ := blockingHandler(t)
+	pc, server := startUploader(t, handler)
+	_ = server.SetWriteDeadline(time.Now().Add(time.Second))
+	for i := range 500 {
+		if err := WriteMessage(server, BuildRequest(i%4, 0, 4)); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	waitUntil(t, "all queued", func() bool { return pc.uploadQueueLen() == 499 })
+	if !pc.Active() {
+		t.Fatal("peer with 500 outstanding requests was disconnected")
+	}
+}

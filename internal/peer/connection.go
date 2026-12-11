@@ -25,10 +25,11 @@ const (
 	idleTimeout = 3 * time.Minute
 )
 
-// maxUploadQueue caps the upload requests queued from one peer. BEP 3
-// clients keep a few dozen outstanding; a peer that queues more is flooding
-// us and is disconnected.
-const maxUploadQueue = 250
+// maxUploadQueue caps the upload requests queued from one peer; a peer that
+// queues more is flooding us and is disconnected. libtorrent keeps up to 500
+// outstanding when the peer advertises no BEP 10 reqq (we send none), so the
+// cap sits well above that. Entries are 24 bytes, so memory is not the limit.
+const maxUploadQueue = 2000
 
 // PeerConnection manages a single peer's TCP connection with a reader/writer
 // goroutine pair. Supports both downloading (requesting blocks) and uploading
