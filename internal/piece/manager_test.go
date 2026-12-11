@@ -540,3 +540,20 @@ func TestWebseedFinishesPieceAPeerLeftHalfDone(t *testing.T) {
 	pc.Close()
 	waitDownload(t, done, dir, tf, payload)
 }
+
+// A peer that holds requests and goes silent must not keep them from a
+// waiting webseed: once it is snubbed, the webseed gets the blocks first.
+func TestWebseedGetsBlocksFromSnubbedPeer(t *testing.T) {
+	tf, payload := twoBlockTorrent()
+	pc, remote := newScriptedPeer(t, tf)
+	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+	remote.send(&peer.Message{ID: peer.MsgUnchoke})
+	m := NewManager(tf, []*peer.PeerConnection{pc})
+	m.requestTimeout = 100 * time.Millisecond
+	m.webseeds = []webseed.Source{&fakeWebSeed{pieces: map[uint32][]byte{0: payload}}}
+	dir, done := startDownload(t, m)
+	if _, ok := remote.nextRequest(2 * time.Second); !ok {
+		t.Fatal("the peer did not claim the piece first")
+	}
+	waitDownload(t, done, dir, tf, payload) // the peer never answers
+}

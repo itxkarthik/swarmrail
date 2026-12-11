@@ -301,17 +301,21 @@ func (l *loop) fill(lp *loopPeer) {
 	}
 }
 
-// refill offers released blocks to every peer, snubbed peers last, and to
-// waiting webseeds.
+// refill offers released blocks to responsive peers, then waiting
+// webseeds, then snubbed peers, so a peer that stalled cannot take back the
+// blocks it was just snubbed on while another source waits.
 func (l *loop) refill() {
-	for _, snubbed := range []bool{false, true} {
-		for _, lp := range l.peers {
-			if lp.snubbed == snubbed {
-				l.fill(lp)
-			}
+	for _, lp := range l.peers {
+		if !lp.snubbed {
+			l.fill(lp)
 		}
 	}
 	l.serveClaims()
+	for _, lp := range l.peers {
+		if lp.snubbed {
+			l.fill(lp)
+		}
+	}
 }
 
 // store hashes and writes a finished piece off the loop.
