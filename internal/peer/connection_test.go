@@ -1,7 +1,10 @@
 package peer
 
 import (
+	"encoding/binary"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -318,6 +321,10 @@ func TestPeerConnectionCountsSuccessfullyUploadedPayload(t *testing.T) {
 	pc.ConfigureTorrent(1, 4, 4)
 	pc.SetPieceDataHandler(func(PieceWork) ([]byte, bool) { return []byte("data"), true })
 	pc.Start(nil)
+	pc.SetChoking(false)
+	if msg, err := ReadMessage(server); err != nil || msg.ID != MsgUnchoke {
+		t.Fatalf("first message = %v, %v; want unchoke", msg, err)
+	}
 	if err := WriteMessage(server, BuildRequest(0, 0, 4)); err != nil {
 		t.Fatal(err)
 	}
@@ -372,6 +379,10 @@ func TestReaderKeepsServingRequestsAfterManyHaves(t *testing.T) {
 	pc.SetPieceDataHandler(func(PieceWork) ([]byte, bool) { return []byte("data"), true })
 	pc.Start(nil)
 	defer pc.Close()
+	pc.SetChoking(false)
+	if msg, err := ReadMessage(server); err != nil || msg.ID != MsgUnchoke {
+		t.Fatalf("first message = %v, %v; want unchoke", msg, err)
+	}
 
 	go func() {
 		for i := range uint32(200) {
@@ -573,5 +584,156 @@ func TestUnservableRequestsDoNotSuppressKeepAlive(t *testing.T) {
 		case <-deadline:
 			t.Fatal("no keep-alive while the peer sent requests we could not serve")
 		}
+	}
+}
+
+// startUploader starts an inbound connection for a 4-piece, 16-byte torrent
+// that we are unchoking, and consumes the Unchoke on the remote side.
+func startUploader(t *testing.T, handler func(PieceWork) ([]byte, bool)) (*PeerConnection, net.Conn) {
+	t.Helper()
+	client, server := net.Pipe()
+	pc := NewInboundPeerConnection(client, [20]byte{1})
+	pc.ConfigureTorrent(4, 4, 16)
+	pc.SetBitfield(make([]bool, 4))
+	pc.SetPieceDataHandler(handler)
+	pc.Start(nil)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	pc.SetChoking(false)
+	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if msg, err := ReadMessage(server); err != nil || msg == nil || msg.ID != MsgUnchoke {
+		t.Fatalf("first message = %v, %v; want unchoke", msg, err)
+	}
+	return pc, server
+}
+
+func buildCancel(index, begin, length int) *Message {
+	msg := BuildRequest(index, begin, length)
+	msg.ID = MsgCancel
+	return msg
+}
+
+// blockingHandler serves "data" once release is closed. The release channel
+// is closed at cleanup so no goroutine outlives the test.
+func blockingHandler(t *testing.T) (func(PieceWork) ([]byte, bool), func(), *atomic.Int32) {
+	ch := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(ch) }) }
+	t.Cleanup(release)
+	calls := new(atomic.Int32)
+	return func(PieceWork) ([]byte, bool) {
+		calls.Add(1)
+		<-ch
+		return []byte("data"), true
+	}, release, calls
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func expectSilence(t *testing.T, server net.Conn) {
+	t.Helper()
+	_ = server.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if msg, err := ReadMessage(server); err == nil {
+		t.Fatalf("unexpected message %+v", msg)
+	}
+}
+
+func TestUploadQueueHonoursCancel(t *testing.T) {
+	handler, release, calls := blockingHandler(t)
+	pc, server := startUploader(t, handler)
+	for _, msg := range []*Message{BuildRequest(0, 0, 4), BuildRequest(1, 0, 4), buildCancel(1, 0, 4)} {
+		if err := WriteMessage(server, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, "request 0 in service and request 1 cancelled", func() bool {
+		return calls.Load() == 1 && pc.uploadQueueLen() == 0
+	})
+	release()
+	_ = server.SetReadDeadline(time.Now().Add(time.Second))
+	msg, err := ReadMessage(server)
+	if err != nil || msg.ID != MsgPiece || binary.BigEndian.Uint32(msg.Payload) != 0 {
+		t.Fatalf("got %+v, %v; want piece 0", msg, err)
+	}
+	expectSilence(t, server)
+	if calls.Load() != 1 {
+		t.Fatalf("handler called %d times, want 1", calls.Load())
+	}
+}
+
+func TestUploadFloodDoesNotBlockReader(t *testing.T) {
+	handler, _, _ := blockingHandler(t)
+	pc, server := startUploader(t, handler)
+	_ = server.SetWriteDeadline(time.Now().Add(time.Second))
+	for i := range 200 {
+		if err := WriteMessage(server, BuildRequest(i%4, 0, 4)); err != nil {
+			t.Fatalf("request %d blocked: %v", i, err)
+		}
+	}
+	if err := WriteMessage(server, &Message{ID: MsgUnchoke}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "unchoke after the flood", func() bool { return !pc.PeerChoking() })
+}
+
+func TestUploadQueueCapDisconnects(t *testing.T) {
+	handler, _, _ := blockingHandler(t)
+	pc, server := startUploader(t, handler)
+	_ = server.SetWriteDeadline(time.Now().Add(time.Second))
+	for i := range maxUploadQueue + 2 { // one in service, the rest queued
+		if WriteMessage(server, BuildRequest(i%4, 0, 4)) != nil {
+			break // closed
+		}
+	}
+	select {
+	case <-pc.Done():
+	case <-time.After(time.Second):
+		t.Fatal("connection stayed open past the upload queue cap")
+	}
+}
+
+func TestUploadQueueDropsUnservable(t *testing.T) {
+	pc, server := startUploader(t, func(PieceWork) ([]byte, bool) { return nil, false })
+	for _, msg := range []*Message{BuildRequest(3, 0, 4), BuildRequest(9, 0, 4), BuildHave(2)} {
+		if err := WriteMessage(server, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, "Have after unservable requests", func() bool { return pc.Bitfield()[2] })
+	expectSilence(t, server)
+	if pc.uploadQueueLen() != 0 {
+		t.Fatalf("queue = %d, want 0", pc.uploadQueueLen())
+	}
+}
+
+func TestChokeClearsUploadQueue(t *testing.T) {
+	handler, release, calls := blockingHandler(t)
+	pc, server := startUploader(t, handler)
+	for i := range 3 {
+		if err := WriteMessage(server, BuildRequest(i, 0, 4)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, "two queued behind one in service", func() bool {
+		return calls.Load() == 1 && pc.uploadQueueLen() == 2
+	})
+	pc.SetChoking(true)
+	pc.SetChoking(true) // no second Choke
+	_ = server.SetReadDeadline(time.Now().Add(time.Second))
+	if msg, err := ReadMessage(server); err != nil || msg == nil || msg.ID != MsgChoke {
+		t.Fatalf("got %+v, %v; want choke", msg, err)
+	}
+	release()
+	expectSilence(t, server)
+	if pc.uploadQueueLen() != 0 || !pc.AmChoking() {
+		t.Fatal("choking left requests queued")
 	}
 }

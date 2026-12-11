@@ -710,6 +710,10 @@ func TestUploadedBytesSurvivePeerDisconnect(t *testing.T) {
 	pc.SetPieceDataHandler(func(peer.PieceWork) ([]byte, bool) { return []byte("data"), true })
 	pc.Start(nil)
 	m.AddPeers([]*peer.PeerConnection{pc})
+	pc.SetChoking(false)
+	if msg, err := peer.ReadMessage(server); err != nil || msg.ID != peer.MsgUnchoke {
+		t.Fatalf("first message = %v, %v; want unchoke", msg, err)
+	}
 	if err := peer.WriteMessage(server, peer.BuildRequest(0, 0, 4)); err != nil {
 		t.Fatal(err)
 	}
