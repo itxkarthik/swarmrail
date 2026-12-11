@@ -388,6 +388,12 @@ func (m *Manager) ban(ip netip.Addr) {
 	}
 }
 
+func (m *Manager) isBanned(ip netip.Addr) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.banned[ip]
+}
+
 // Completed returns a copy of the completed bitfield for external save.
 func (m *Manager) Completed() []bool {
 	m.mu.Lock()

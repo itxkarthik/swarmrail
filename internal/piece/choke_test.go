@@ -689,3 +689,22 @@ func TestBanCountsContributorAfterDisconnect(t *testing.T) {
 		t.Fatal("contributor that disconnected was never banned")
 	}
 }
+
+// A connection admitted just as its IP is banned must not be attached.
+func TestBannedPeerNotAttached(t *testing.T) {
+	tf, _ := oneBlockPieces(1)
+	m := NewManager(tf, nil)
+	startDownload(t, m)
+	waitFor(t, time.Second, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.admit != nil })
+	pc, _ := newTCPScriptedPeer(t, tf)
+	m.ban(loopback) // after AddPeers' check, before the loop sees it
+	m.mu.Lock()
+	admit := m.admit
+	m.mu.Unlock()
+	admit <- pc
+	select {
+	case <-pc.Done():
+	case <-time.After(time.Second):
+		t.Fatal("banned connection was attached and kept open")
+	}
+}

@@ -172,6 +172,10 @@ func (l *loop) attach(p *peer.PeerConnection) {
 	if _, ok := l.peers[p]; ok {
 		return
 	}
+	if l.m.isBanned(p.AddrPort().Addr()) { // banned after AddPeers let it in
+		p.Close()
+		return
+	}
 	l.m.initPeerUpload(p)
 	if !p.AttachEvents(l.events, l.stop) {
 		return // already closed
