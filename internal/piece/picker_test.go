@@ -224,3 +224,40 @@ func TestPickerWantsTracksNeededPieces(t *testing.T) {
 		t.Fatal("still wants after verifying the only needed piece")
 	}
 }
+
+// A piece on parole comes from one source only, endgame and webseeds
+// included, so its next hash result names a single sender.
+func TestPickerParoledPieceHasOneSource(t *testing.T) {
+	const a, b = peerKey(1), peerKey(2)
+	pk := fullPicker(1, 1, a, b)
+	pk.Parole(0)
+	if got := pk.Next(a, 1); len(got) != 1 {
+		t.Fatalf("owner got %v", got)
+	}
+	if got := pk.Next(b, 4); len(got) != 0 {
+		t.Fatalf("second peer got %v from a paroled piece", got)
+	}
+	if got := pk.unclaimed(0); len(got) != 0 {
+		t.Fatalf("webseed offered %v", got)
+	}
+	if got := pk.Next(a, 4); len(got) != 1 {
+		t.Fatalf("owner should get the rest, got %v", got)
+	}
+}
+
+// If the owner of a paroled piece stalls or leaves, the piece starts over
+// so another source can take all of it.
+func TestPickerParoledPieceResetsWhenOwnerLeaves(t *testing.T) {
+	const a, b = peerKey(1), peerKey(2)
+	pk := fullPicker(1, 1, a, b)
+	pk.Parole(0)
+	first := pk.Next(a, 1)
+	if ok, _, _ := pk.Received(a, first[0]); !ok {
+		t.Fatal("block not accepted")
+	}
+	pk.Next(a, 1)
+	pk.PeerGone(a)
+	if got := pk.Next(b, 4); len(got) != 2 {
+		t.Fatalf("new owner got %v, want both blocks", got)
+	}
+}

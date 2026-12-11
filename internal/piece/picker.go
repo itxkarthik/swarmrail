@@ -23,6 +23,7 @@ type pieceState struct {
 	requesters [][]peerKey // per block: who it is requested from
 	received   []bool
 	nReceived  int
+	owner      peerKey // first requester; the only source while paroled
 }
 
 // picker decides which blocks to request from which peer. It is not safe for
@@ -44,8 +45,9 @@ type picker struct {
 	wanted                   map[peerKey]int // pieces a peer has that we lack
 	outstanding              map[peerKey]map[Block]struct{}
 	pieces                   map[int]*pieceState
-	active                   []int // started pieces in start order
-	unrequested              int   // missing blocks with no requester
+	active                   []int        // started pieces in start order
+	unrequested              int          // missing blocks with no requester
+	paroled                  map[int]bool // pieces whose next attempt must have one source
 	rng                      *rand.Rand
 }
 
@@ -57,6 +59,7 @@ func newPicker(pieceLength, totalLength int64, completed []bool, rng *rand.Rand)
 		verifiedSet: slices.Clone(completed),
 		avail:       make([]int, len(completed)),
 		has:         map[peerKey][]bool{},
+		paroled:     map[int]bool{},
 		wanted:      map[peerKey]int{},
 		outstanding: map[peerKey]map[Block]struct{}{},
 		pieces:      map[int]*pieceState{},
@@ -157,6 +160,9 @@ func (pk *picker) Next(key peerKey, n int) []Block {
 	var out []Block
 	take := func(i int, endgame bool) {
 		ps := pk.pieces[i]
+		if pk.paroled[i] && ps != nil && ps.owner != key {
+			return
+		}
 		for b := 0; b < pk.numBlocks(i) && len(out) < n; b++ {
 			if ps != nil && ps.received[b] {
 				continue
@@ -224,7 +230,7 @@ func (pk *picker) requestFor(key peerKey, blk Block) {
 	ps := pk.pieces[blk.Piece]
 	if ps == nil {
 		nb := pk.numBlocks(blk.Piece)
-		ps = &pieceState{requesters: make([][]peerKey, nb), received: make([]bool, nb)}
+		ps = &pieceState{requesters: make([][]peerKey, nb), received: make([]bool, nb), owner: key}
 		pk.pieces[blk.Piece] = ps
 		pk.active = append(pk.active, blk.Piece)
 	}
@@ -271,8 +277,14 @@ func (pk *picker) Release(key peerKey, blocks []Block) {
 		if _, ok := pk.outstanding[key][blk]; !ok {
 			continue
 		}
-		delete(pk.outstanding[key], blk)
 		ps := pk.pieces[blk.Piece]
+		if pk.paroled[blk.Piece] && ps.owner == key {
+			// shortcut: drops the blocks the owner already sent; fine while
+			// parole is rare (only after a shared hash failure).
+			pk.PieceFailed(blk.Piece) // start over with a new sole source
+			continue
+		}
+		delete(pk.outstanding[key], blk)
 		b := blk.Begin / blockSize
 		ps.requesters[b] = slices.DeleteFunc(ps.requesters[b], func(k peerKey) bool { return k == key })
 		if len(ps.requesters[b]) == 0 && !ps.received[b] {
@@ -296,6 +308,9 @@ func (pk *picker) unclaimed(i int) []Block {
 	if ps == nil {
 		return pk.blocks(i)
 	}
+	if pk.paroled[i] {
+		return nil // its owner fetches all of it
+	}
 	var out []Block
 	for b := range ps.received {
 		if !ps.received[b] && len(ps.requesters[b]) == 0 {
@@ -312,6 +327,7 @@ func (pk *picker) PieceVerified(i int) {
 	}
 	pk.verifiedSet[i] = true
 	pk.verified++
+	delete(pk.paroled, i)
 	for k, has := range pk.has {
 		if has[i] {
 			pk.wanted[k]--
@@ -319,6 +335,10 @@ func (pk *picker) PieceVerified(i int) {
 	}
 	pk.forget(i)
 }
+
+// Parole makes the next attempt at piece i come from one source, so a
+// failure names a single sender. It lasts until the piece verifies.
+func (pk *picker) Parole(i int) { pk.paroled[i] = true }
 
 // PieceFailed makes piece i fully missing again after a hash failure.
 func (pk *picker) PieceFailed(i int) {

@@ -59,7 +59,7 @@ type pieceDone struct {
 // block is compared with the good one.
 type suspect struct {
 	block int
-	key   peerKey
+	ip    netip.Addr
 	hash  [20]byte
 }
 
@@ -93,9 +93,8 @@ type loop struct {
 
 	peers    map[*peer.PeerConnection]*loopPeer
 	byKey    map[peerKey]*loopPeer
-	addrs    map[peerKey]netip.Addr // every peer ever attached, for bans after it leaves
-	senders  map[int][]peerKey      // per started piece: who supplied each block
-	suspects map[int][][]suspect    // per failed shared piece, one entry per failure, until it verifies
+	senders  map[int][]netip.Addr // per started piece: the IP that supplied each block
+	suspects map[int][][]suspect  // per failed shared piece, one entry per failure, until it verifies
 	failures failureLedger
 	nextKey  peerKey
 	partial  map[int][]byte // piece buffers with some blocks received
@@ -119,8 +118,7 @@ func newLoop(m *Manager, pw *PieceWriter) *loop {
 		stop:      make(chan struct{}),
 		peers:     map[*peer.PeerConnection]*loopPeer{},
 		byKey:     map[peerKey]*loopPeer{},
-		addrs:     map[peerKey]netip.Addr{},
-		senders:   map[int][]peerKey{},
+		senders:   map[int][]netip.Addr{},
 		suspects:  map[int][][]suspect{},
 		nextKey:   1,
 		partial:   map[int][]byte{},
@@ -208,7 +206,6 @@ func (l *loop) attach(p *peer.PeerConnection) {
 	l.nextKey++
 	l.peers[p] = lp
 	l.byKey[lp.key] = lp
-	l.addrs[lp.key] = lp.addr
 	for i, has := range p.Bitfield() {
 		if has {
 			l.pk.PeerHas(lp.key, i)
@@ -285,9 +282,13 @@ func (l *loop) accept(key peerKey, blk Block, data []byte) bool {
 	}
 	copy(buf[blk.Begin:], data)
 	if l.senders[blk.Piece] == nil {
-		l.senders[blk.Piece] = make([]peerKey, l.pk.numBlocks(blk.Piece))
+		l.senders[blk.Piece] = make([]netip.Addr, l.pk.numBlocks(blk.Piece))
 	}
-	l.senders[blk.Piece][blk.Begin/blockSize] = key
+	var ip netip.Addr // stays invalid for a webseed, which is never struck
+	if lp := l.byKey[key]; lp != nil {
+		ip = lp.addr
+	}
+	l.senders[blk.Piece][blk.Begin/blockSize] = ip
 	l.m.transferred.Add(uint64(blk.Length))
 	for _, k := range others {
 		if o := l.byKey[k]; o != nil {
@@ -371,28 +372,32 @@ func (l *loop) finish(d pieceDone) error {
 	if !d.ok {
 		// A sole sender sent the bad data. With several, record who sent
 		// what and judge once the piece verifies (smart ban), so an honest
-		// peer sharing a piece with an attacker is not blamed.
-		if keys := slices.Compact(slices.Sorted(slices.Values(senders))); len(keys) == 1 {
-			l.strike(keys)
+		// peer sharing a piece with an attacker is not blamed. Parole makes
+		// the retry single-source, so an attacker cannot keep it failing
+		// shared and unjudged.
+		if ips := slices.Compact(slices.SortedFunc(slices.Values(senders), netip.Addr.Compare)); len(ips) == 1 {
+			l.strike(ips)
 		} else {
 			round := make([]suspect, 0, len(senders))
-			for b, k := range senders {
-				round = append(round, suspect{block: b, key: k, hash: d.blocks[b]})
+			for b, ip := range senders {
+				round = append(round, suspect{block: b, ip: ip, hash: d.blocks[b]})
 			}
 			l.suspects[d.index] = append(l.suspects[d.index], round)
+			l.pk.Parole(d.index)
 		}
 		l.pk.PieceFailed(d.index)
 		l.refill()
 		return nil
 	}
 	for _, round := range l.suspects[d.index] { // each failure counts once
-		var guilty []peerKey
+		var guilty []netip.Addr
 		for _, s := range round {
 			if s.hash != d.blocks[s.block] {
-				guilty = append(guilty, s.key)
+				guilty = append(guilty, s.ip)
 			}
 		}
-		l.strike(guilty)
+		slices.SortFunc(guilty, netip.Addr.Compare)
+		l.strike(slices.Compact(guilty))
 	}
 	delete(l.suspects, d.index)
 	l.pk.PieceVerified(d.index)
@@ -414,17 +419,11 @@ func (l *loop) finish(d pieceDone) error {
 	return nil
 }
 
-// strike records one failure per IP among keys and bans IPs that reach
-// banAfterFailures. Webseed keys have no address and are skipped.
-func (l *loop) strike(keys []peerKey) {
-	var ips []netip.Addr
-	for _, k := range keys {
-		if ip, ok := l.addrs[k]; ok {
-			ips = append(ips, ip)
-		}
-	}
-	slices.SortFunc(ips, netip.Addr.Compare)
-	for _, ip := range l.failures.Failed(slices.Compact(ips)) {
+// strike records one failure for each of ips, which must be distinct, and
+// bans those that reach banAfterFailures. Invalid (webseed) addresses are
+// skipped.
+func (l *loop) strike(ips []netip.Addr) {
+	for _, ip := range l.failures.Failed(ips) {
 		fmt.Fprintf(l.m.logWriter, "\nBanning %v: %d bad pieces\n", ip, banAfterFailures)
 		l.m.ban(ip)
 		for _, lp := range l.peers {
