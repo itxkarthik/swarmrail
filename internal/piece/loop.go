@@ -31,6 +31,10 @@ const (
 	optimisticEvery   = 3
 	// maxWebseedRetry caps the webseed backoff.
 	maxWebseedRetry = time.Minute
+	// maxStoring is how many finished pieces may wait to be hashed and
+	// written before peers get no new requests, so a disk slower than the
+	// network cannot fill memory with piece buffers.
+	maxStoring = 8
 )
 
 // loopPeer is the loop's view of one connection.
@@ -100,6 +104,7 @@ type loop struct {
 	partial  map[int][]byte // piece buffers with some blocks received
 	pending  []wsClaim      // webseeds waiting for an unclaimed piece
 	verified int
+	inStore  int // finished pieces not yet back from storage
 	lastSave int
 	rounds   int // choke rounds so far
 }
@@ -311,7 +316,7 @@ func cancelMessage(b Block) *peer.Message {
 
 // fill tops up lp's requests to its queue target.
 func (l *loop) fill(lp *loopPeer) {
-	if lp.choked {
+	if lp.choked || l.inStore >= maxStoring {
 		return
 	}
 	outstanding := l.pk.outstandingCount(lp.key)
@@ -345,6 +350,7 @@ func (l *loop) refill() {
 // added when the piece fails, or verifies with suspects to judge.
 func (l *loop) store(i int, buf []byte) {
 	judging := len(l.suspects[i]) > 0
+	l.inStore++
 	l.storing.Go(func() {
 		d := pieceDone{index: i, ok: l.m.verifyPiece(uint32(i), buf)}
 		if !d.ok || judging {
@@ -364,8 +370,12 @@ func (l *loop) store(i int, buf []byte) {
 }
 
 func (l *loop) finish(d pieceDone) error {
+	l.inStore--
 	if d.err != nil {
 		return d.err
+	}
+	if l.inStore == maxStoring-1 {
+		defer l.refill() // fill paused while storage was full
 	}
 	senders := l.senders[d.index]
 	delete(l.senders, d.index)
