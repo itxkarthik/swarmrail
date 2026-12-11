@@ -227,21 +227,6 @@ func TestWorkerReleasesPieceFromSnubbingPeer(t *testing.T) {
 	}
 }
 
-// Replies that arrive after a choke or cancel must be dropped, not fed to the
-// next piece.
-func TestUnrequestedBlocksAreDropped(t *testing.T) {
-	tf, payload := twoBlockTorrent()
-	pc, remote := newScriptedPeer(t, tf)
-	remote.send(&peer.Message{ID: peer.MsgUnchoke})
-	remote.send(peer.BuildPiece(0, 0, payload[:blockSize])) // never requested
-
-	select {
-	case msg := <-pc.Incoming():
-		t.Fatalf("unrequested block delivered: index %d", binary.BigEndian.Uint32(msg.Payload))
-	case <-time.After(200 * time.Millisecond):
-	}
-}
-
 // BEP 3: interested means the remote has a piece we lack.
 func TestWorkerSendsInterestedOnlyWhenPeerHasNeededPiece(t *testing.T) {
 	tf := &torrent.TorrentFile{
@@ -338,57 +323,181 @@ func TestNewPeerIsToldAboutPiecesMissingFromItsBitfield(t *testing.T) {
 	}
 }
 
-// A piece completed by another source while this peer is silent must release
-// the worker at once: it cancels its duplicate requests instead of holding
-// them until the snub timeout.
-func TestWorkerCancelsWhenPieceCompletedElsewhere(t *testing.T) {
-	tf, _ := twoBlockTorrent()
-	pc, remote := newScriptedPeer(t, tf)
-	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
-	remote.send(&peer.Message{ID: peer.MsgUnchoke})
+// A choked peer loses our interest when another peer completes the only
+// piece we needed from it.
+func TestChokedPeerLosesInterestWhenPieceCompletedElsewhere(t *testing.T) {
+	tf, payload := twoBlockTorrent()
+	pcA, a := newScriptedPeer(t, tf)
+	a.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}}) // stays choking
+	pcB, b := newScriptedPeer(t, tf)
+	b.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+	b.send(&peer.Message{ID: peer.MsgUnchoke})
 
-	m := NewManager(tf, []*peer.PeerConnection{pc})
-	startDownload(t, m) // default 60 s snub timeout
-
+	m := NewManager(tf, []*peer.PeerConnection{pcA, pcB})
+	dir, done := startDownload(t, m)
+	a.waitControl(peer.MsgInterested)
 	for range 2 {
-		if _, ok := remote.nextRequest(2 * time.Second); !ok {
-			t.Fatal("initial requests not sent")
+		work, ok := b.nextRequest(2 * time.Second)
+		if !ok {
+			t.Fatal("b was not asked for the piece")
 		}
+		b.serve(work, payload)
 	}
-	m.markCompleted(0) // e.g. a webseed finished it; this peer stays silent
+	waitDownload(t, done, dir, tf, payload)
+	a.waitControl(peer.MsgNotInterested)
+}
 
-	select {
-	case <-remote.cancels:
-	case <-time.After(2 * time.Second):
-		t.Fatal("worker kept its requests after the piece completed elsewhere")
+func (sp *scriptedPeer) waitControl(want peer.MessageID) {
+	sp.t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case id := <-sp.control:
+			if id == want {
+				return
+			}
+		case <-deadline:
+			sp.t.Fatalf("message %d not sent", want)
+		}
 	}
 }
 
-// A choked worker re-evaluates its interest when another source completes
-// the only piece it needed from that peer.
-func TestChokedWorkerDropsInterestWhenNeedCompletedElsewhere(t *testing.T) {
-	tf, _ := twoBlockTorrent()
-	pc, remote := newScriptedPeer(t, tf)
-	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}}) // stays choking
-
-	m := NewManager(tf, []*peer.PeerConnection{pc})
-	startDownload(t, m)
-
-	waitFor := func(want peer.MessageID) {
-		t.Helper()
-		deadline := time.After(2 * time.Second)
-		for {
-			select {
-			case id := <-remote.control:
-				if id == want {
-					return
-				}
-			case <-deadline:
-				t.Fatalf("message %d not sent", want)
+// twoPeerEndgame starts a download of the two-block piece from a and b, both
+// unchoked. a is attached first and gets both blocks; b then gets duplicates
+// of both because every block is already requested.
+func twoPeerEndgame(t *testing.T) (m *Manager, a, b *scriptedPeer, payload []byte, dir string, done <-chan error) {
+	t.Helper()
+	tf, payload := twoBlockTorrent()
+	pcA, a := newScriptedPeer(t, tf)
+	pcB, b := newScriptedPeer(t, tf)
+	for _, sp := range []*scriptedPeer{a, b} {
+		sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+		sp.send(&peer.Message{ID: peer.MsgUnchoke})
+	}
+	m = NewManager(tf, []*peer.PeerConnection{pcA, pcB})
+	dir, done = startDownload(t, m)
+	for _, sp := range []*scriptedPeer{a, b} {
+		for range 2 {
+			if _, ok := sp.nextRequest(2 * time.Second); !ok {
+				t.Fatal("both peers should be asked for both blocks in endgame")
 			}
 		}
 	}
-	waitFor(peer.MsgInterested)
-	m.markCompleted(0)
-	waitFor(peer.MsgNotInterested)
+	return m, a, b, payload, dir, done
+}
+
+func TestEndgameCancelsDuplicate(t *testing.T) {
+	_, a, b, payload, _, _ := twoPeerEndgame(t)
+	b.serve(peer.PieceWork{Index: 0, Begin: 0, Length: blockSize}, payload)
+	select {
+	case work := <-a.cancels:
+		if work.Begin != 0 {
+			t.Fatalf("cancelled %+v, want block 0", work)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("duplicate request on a was not cancelled")
+	}
+}
+
+func TestLateCancelledBlockIgnored(t *testing.T) {
+	m, a, b, payload, dir, done := twoPeerEndgame(t)
+	first := peer.PieceWork{Index: 0, Begin: 0, Length: blockSize}
+	b.serve(first, payload)
+	<-a.cancels
+	a.serve(first, payload) // arrives after our Cancel
+	b.serve(peer.PieceWork{Index: 0, Begin: blockSize, Length: blockSize}, payload)
+	tf, _ := twoBlockTorrent()
+	waitDownload(t, done, dir, tf, payload)
+	if got := m.TransferredBytes(); got != 2*blockSize {
+		t.Fatalf("TransferredBytes = %d, want %d: the late copy was counted", got, 2*blockSize)
+	}
+}
+
+func TestEndgameRecoversWhenPeerChokes(t *testing.T) {
+	tf, payload := twoBlockTorrent()
+	pcA, a := newScriptedPeer(t, tf)
+	pcB, b := newScriptedPeer(t, tf)
+	a.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+	a.send(&peer.Message{ID: peer.MsgUnchoke})
+	b.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}}) // choking for now
+
+	m := NewManager(tf, []*peer.PeerConnection{pcA, pcB})
+	dir, done := startDownload(t, m)
+	for range 2 {
+		if _, ok := a.nextRequest(2 * time.Second); !ok {
+			t.Fatal("a was not asked for both blocks")
+		}
+	}
+	a.send(&peer.Message{ID: peer.MsgChoke}) // discards both requests
+	b.send(&peer.Message{ID: peer.MsgUnchoke})
+	for range 2 {
+		work, ok := b.nextRequest(2 * time.Second)
+		if !ok {
+			t.Fatal("blocks a dropped were not re-requested from b")
+		}
+		b.serve(work, payload)
+	}
+	waitDownload(t, done, dir, tf, payload)
+}
+
+// oneBlockPieces returns a torrent of n pieces of one block each.
+func oneBlockPieces(n int) (*torrent.TorrentFile, []byte) {
+	payload := patterned(n * blockSize)
+	hashes := make([][20]byte, n)
+	for i := range hashes {
+		hashes[i] = sha1.Sum(payload[i*blockSize : (i+1)*blockSize])
+	}
+	return &torrent.TorrentFile{Name: "span.bin", Length: int64(len(payload)), PieceLength: blockSize, PieceHashes: hashes}, payload
+}
+
+func serveFlat(sp *scriptedPeer, work peer.PieceWork, payload []byte) {
+	off := work.Index*blockSize + work.Begin
+	sp.send(peer.BuildPiece(uint32(work.Index), uint32(work.Begin), payload[off:off+work.Length]))
+}
+
+// The old worker asked for one piece at a time, so a peer with small pieces
+// sat idle between them.
+func TestRequestsSpanPieces(t *testing.T) {
+	tf, payload := oneBlockPieces(4)
+	pc, remote := newScriptedPeer(t, tf)
+	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0xf0}})
+	remote.send(&peer.Message{ID: peer.MsgUnchoke})
+
+	m := NewManager(tf, []*peer.PeerConnection{pc})
+	dir, done := startDownload(t, m)
+	var works []peer.PieceWork
+	for range 4 {
+		work, ok := remote.nextRequest(2 * time.Second)
+		if !ok {
+			t.Fatalf("only %d requests in flight before any reply, want 4", len(works))
+		}
+		works = append(works, work)
+	}
+	for _, work := range works {
+		serveFlat(remote, work, payload)
+	}
+	waitDownload(t, done, dir, tf, payload)
+}
+
+func TestUnexpectedPieceDoesNotKillPeer(t *testing.T) {
+	tf, payload := twoBlockTorrent()
+	pc, remote := newScriptedPeer(t, tf)
+	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+
+	m := NewManager(tf, []*peer.PeerConnection{pc})
+	dir, done := startDownload(t, m)
+	remote.waitControl(peer.MsgInterested)
+	remote.send(peer.BuildPiece(0, 0, payload[:blockSize])) // never requested
+	remote.send(&peer.Message{ID: peer.MsgUnchoke})
+	for range 2 {
+		work, ok := remote.nextRequest(2 * time.Second)
+		if !ok {
+			t.Fatal("peer was dropped after an unrequested block")
+		}
+		remote.serve(work, payload)
+	}
+	waitDownload(t, done, dir, tf, payload)
+	if got := m.TransferredBytes(); got != 2*blockSize {
+		t.Fatalf("TransferredBytes = %d, want %d", got, 2*blockSize)
+	}
 }

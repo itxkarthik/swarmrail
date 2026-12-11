@@ -42,6 +42,7 @@ type picker struct {
 	verified                 int
 	avail                    []int
 	has                      map[peerKey][]bool
+	wanted                   map[peerKey]int // pieces a peer has that we lack
 	outstanding              map[peerKey]map[Block]struct{}
 	pieces                   map[int]*pieceState
 	active                   []int // started pieces in start order
@@ -57,6 +58,7 @@ func newPicker(pieceLength, totalLength int64, completed []bool, rng *rand.Rand)
 		verifiedSet: slices.Clone(completed),
 		avail:       make([]int, len(completed)),
 		has:         map[peerKey][]bool{},
+		wanted:      map[peerKey]int{},
 		outstanding: map[peerKey]map[Block]struct{}{},
 		pieces:      map[int]*pieceState{},
 		rng:         rng,
@@ -104,6 +106,9 @@ func (pk *picker) PeerHas(key peerKey, i int) {
 	if !has[i] {
 		has[i] = true
 		pk.avail[i]++
+		if !pk.verifiedSet[i] {
+			pk.wanted[key]++
+		}
 	}
 }
 
@@ -115,6 +120,7 @@ func (pk *picker) PeerGone(key peerKey) []Block {
 		}
 	}
 	delete(pk.has, key)
+	delete(pk.wanted, key)
 	out := make([]Block, 0, len(pk.outstanding[key]))
 	for b := range pk.outstanding[key] {
 		out = append(out, b)
@@ -122,6 +128,21 @@ func (pk *picker) PeerGone(key peerKey) []Block {
 	slices.SortFunc(out, func(x, y Block) int { return cmp.Or(x.Piece-y.Piece, x.Begin-y.Begin) })
 	pk.Release(key, out)
 	delete(pk.outstanding, key)
+	return out
+}
+
+// Wants reports whether key has a piece we have not verified, which is when
+// BEP 3 says we should be interested in it.
+func (pk *picker) Wants(key peerKey) bool { return pk.wanted[key] > 0 }
+
+func (pk *picker) outstandingCount(key peerKey) int { return len(pk.outstanding[key]) }
+
+// outstandingBlocks returns the blocks requested from key and not received.
+func (pk *picker) outstandingBlocks(key peerKey) []Block {
+	out := make([]Block, 0, len(pk.outstanding[key]))
+	for b := range pk.outstanding[key] {
+		out = append(out, b)
+	}
 	return out
 }
 
@@ -287,6 +308,11 @@ func (pk *picker) PieceVerified(i int) {
 	}
 	pk.verifiedSet[i] = true
 	pk.verified++
+	for k, has := range pk.has {
+		if has[i] {
+			pk.wanted[k]--
+		}
+	}
 	pk.forget(i)
 }
 

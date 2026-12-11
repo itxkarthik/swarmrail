@@ -75,7 +75,9 @@ func TestDownloadRecyclesPieceBuffers(t *testing.T) {
 	if err := m.Download(context.Background(), t.TempDir(), false); err != nil {
 		t.Fatal(err)
 	}
-	if n := m.bufs.fresh.Load(); n > 2 {
-		t.Fatalf("allocated %d piece buffers for %d pieces, want at most 2", n, pieces)
+	// Pieces overlap now: a few are partly received or being hashed at
+	// once. Without reuse every piece would get a fresh buffer.
+	if n := m.bufs.fresh.Load(); n > pieces/2 {
+		t.Fatalf("allocated %d piece buffers for %d pieces, want at most %d", n, pieces, pieces/2)
 	}
 }

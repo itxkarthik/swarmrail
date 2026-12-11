@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -21,20 +19,6 @@ import (
 )
 
 const blockSize = 16 * 1024 // 16KB
-
-// PieceWork represents a single block to request from a peer.
-type PieceWork struct {
-	Index  uint32 // piece index
-	Begin  uint32 // offset within the piece
-	Length uint32 // block size
-}
-
-// PieceResult is the outcome of downloading a complete piece.
-type PieceResult struct {
-	Index uint32
-	Data  []byte
-	Err   error
-}
 
 type SourceKind string
 
@@ -60,7 +44,6 @@ type Manager struct {
 	uploadedGone uint64 // bytes uploaded to peers since pruned; guarded by mu
 	webseeds     []webseed.Source
 	completed    []bool
-	pieceResults chan PieceResult    // workers -> manager collector
 	bufs         *bufList            // recycled piece buffers
 	outputName   string              // torrent name for output files
 	files        []torrent.FileEntry // multi-file entries (nil for single-file)
@@ -69,12 +52,7 @@ type Manager struct {
 	preallocate    bool          // reserve each file's full size up front (--preallocate)
 	webseedRetry   time.Duration // first webseed backoff; doubles to maxWebseedRetry
 
-	mu         sync.Mutex
-	inProgress map[uint32]bool
-	// pieceEvents is closed and replaced whenever a piece completes or is
-	// released, waking every worker that might now pick or abandon a piece.
-	// Guarded by mu; read it through pieceEventsChan.
-	pieceEvents chan struct{}
+	mu          sync.Mutex
 	transferred atomic.Uint64 // accepted peer/webseed payload bytes, including retries
 	// sessionDownloaded counts verified bytes stored this session (BEP 3 "downloaded").
 	sessionDownloaded atomic.Uint64
@@ -84,8 +62,9 @@ type Manager struct {
 	infoHash [20]byte // for matching saved state
 
 	// Upload support
-	pw          *PieceWriter // set during Download for serving uploaded pieces
-	downloadCtx context.Context
+	pw          *PieceWriter                // set during Download for serving uploaded pieces
+	admit       chan<- *peer.PeerConnection // the running loop's; nil when idle
+	loopDone    <-chan struct{}
 	downloading bool
 
 	// Status output
@@ -105,9 +84,7 @@ func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager 
 		outputName:     tf.Name,
 		files:          tf.Files,
 		completed:      make([]bool, len(tf.PieceHashes)),
-		pieceResults:   make(chan PieceResult, 32),
 		bufs:           newBufList(int(tf.PieceLength), 16),
-		inProgress:     make(map[uint32]bool),
 		requestTimeout: defaultRequestTimeout,
 		webseedRetry:   time.Second,
 		logWriter:      os.Stderr,
@@ -131,25 +108,19 @@ func (m *Manager) watchPeer(p *peer.PeerConnection) {
 		// at most one block per disconnect, fine for tracker stats.
 		m.uploadedGone += p.UploadedBytes()
 		m.peers = slices.DeleteFunc(m.peers, func(q *peer.PeerConnection) bool { return q == p })
-		m.notifyPieceEventLocked() // its pieces may now be wanted from others
 	}()
 }
 
-// Download runs the full download pipeline:
-//  1. create the output file(s) and serve uploaded pieces from them
-//  2. launch one worker goroutine per connected peer
-//  3. each worker independently selects pieces via RarestPiece/FirstPiece
-//  4. workers request blocks, assemble pieces, verify SHA1 hashes
-//  5. collector writes verified pieces to the output file(s)
+// Download fetches every missing piece from the registered peers, peers
+// added later through AddPeers, and the webseeds, writing verified pieces
+// to outputPath. One loop goroutine drives it; see loop.
 //
-// When resume is true, the file writer preserves existing data and the
-// output is pre-allocated so WriteAt works at any offset. Already-completed
-// pieces (from m.completed) are skipped.
+// When resume is true, the file writer preserves existing data, and pieces
+// already marked completed are skipped. If EnablePeriodicSave was called,
+// progress is saved every saveInterval pieces and when Download returns
+// early.
 //
-// If EnablePeriodicSave was called before Download, the manager saves
-// progress periodically during the download.
-//
-// Blocks until all pieces are downloaded or an error occurs.
+// Blocks until all pieces are stored, ctx ends, or a write fails.
 func (m *Manager) Download(parent context.Context, outputPath string, resume bool) error {
 	if parent == nil {
 		parent = context.Background()
@@ -161,13 +132,11 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 			}
 		}
 	}()
-	// If all pieces already completed, nothing to do
 	if m.allCompleted() {
 		fmt.Fprintf(m.logWriter, "All %d pieces already completed\n", m.totalPieces)
 		return nil
 	}
 
-	// Create the piece writer for the output file(s)
 	tf := &torrent.TorrentFile{
 		PieceLength: int64(m.pieceLength),
 		Length:      int64(m.totalLength),
@@ -178,83 +147,28 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 	if err != nil {
 		return fmt.Errorf("creating piece writer: %w", err)
 	}
-	ctx, cancel := context.WithCancel(parent)
+	l := newLoop(m, pw)
 	m.mu.Lock()
 	m.pw = pw
-	m.downloadCtx = ctx
+	m.admit, m.loopDone = l.admit, l.stop
 	m.downloading = true
-	initialPeers := append([]*peer.PeerConnection(nil), m.peers...)
+	initial := slices.Clone(m.peers)
 	m.mu.Unlock()
 	defer func() {
-		cancel()
 		m.mu.Lock()
 		m.downloading = false
-		m.downloadCtx = nil
+		m.admit, m.loopDone = nil, nil
 		m.pw = nil
 		m.mu.Unlock()
 		pw.Close()
 	}()
 
-	// Keep the result channel open so peers discovered by periodic tracker
-	// announces can join the active download and submit verified pieces.
-	for _, p := range initialPeers {
-		m.initPeerUpload(p)
-		go m.worker(ctx, p)
+	if err := l.run(parent, initial); err != nil {
+		return err
 	}
-	for _, source := range m.webseeds {
-		go m.webseedWorker(ctx, source)
-	}
-
-	// Collector: read piece results, write to file, and track progress
-	completedPieces := CountCompleted(m.Completed())
-	lastSaveCount := completedPieces
-
-	for completedPieces < m.totalPieces {
-		var result PieceResult
-		select {
-		case result = <-m.pieceResults:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if result.Err != nil {
-			return result.Err
-		}
-		if result.Index >= uint32(len(m.completed)) || m.isCompleted(result.Index) {
-			m.bufs.put(result.Data)
-			continue
-		}
-
-		err := pw.WritePiece(result.Index, result.Data)
-		m.bufs.put(result.Data) // WritePiece copies to disk and keeps nothing
-		if err != nil {
-			return fmt.Errorf("writing piece %d: %w", result.Index, err)
-		}
-
-		m.markCompleted(result.Index)
-		m.sessionDownloaded.Add(m.sizeOfPiece(int(result.Index)))
-		completedPieces++
-
-		// Announce the new piece to all connected peers so they can request it.
-		m.announceHave(result.Index)
-
-		fmt.Fprintf(m.logWriter, "\rProgress %d/%d pieces (%.1f%%)  ",
-			completedPieces, m.totalPieces,
-			float64(completedPieces)/float64(m.totalPieces)*100)
-
-		// Periodic state save
-		if m.savePath != "" && completedPieces-lastSaveCount >= saveInterval {
-			if err := SaveResume(m.savePath, m.infoHash, m.Completed()); err != nil {
-				fmt.Fprintf(m.logWriter, "\nWarning: failed to save resume state: %v\n", err)
-			}
-			lastSaveCount = completedPieces
-		}
-	}
-
-	// Final newline so the shell prompt doesn't overwrite the progress line
 	if m.logWriter != nil {
-		fmt.Fprintln(m.logWriter)
+		fmt.Fprintln(m.logWriter) // end the progress line
 	}
-
 	return nil
 }
 
@@ -284,20 +198,6 @@ func (m *Manager) BitfieldMessage() *peer.Message {
 	return &peer.Message{ID: peer.MsgBitfield, Payload: peer.BuildBitfieldBytes(completed)}
 }
 
-// needsFrom reports whether p has at least one piece we have not verified,
-// which is when BEP 3 says we should be interested in it.
-func (m *Manager) needsFrom(p *peer.PeerConnection) bool {
-	bf := p.Bitfield()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i, has := range bf {
-		if has && i < len(m.completed) && !m.completed[i] {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Manager) readUploadBlock(work peer.PieceWork) ([]byte, bool) {
 	if !peer.ValidateRequest(work, m.totalPieces, int64(m.pieceLength), int64(m.totalLength)) {
 		return nil, false
@@ -314,319 +214,12 @@ func (m *Manager) readUploadBlock(work peer.PieceWork) ([]byte, bool) {
 	return data, err == nil && n == len(data)
 }
 
-// announceHave sends a Have message to all connected peers when we complete a piece.
-func (m *Manager) announceHave(index uint32) {
-	for _, p := range m.Peers() {
-		p.SendHave(index)
-	}
-}
-
-// nextPiece selects the best eligible piece for the given peer using a
-// two-tier strategy:
-//  1. RarestPiece
-//  2. FirstPiece
-//
-// Returns -1 if no eligible piece exists for this peer.
-func (m *Manager) nextPiece(p *peer.PeerConnection) int {
-	idx := m.RarestPiece(p)
-	if idx != -1 {
-		return idx
-	}
-	return m.FirstPiece(p)
-}
-
-// worker downloads pieces from one peer until the download ends or the peer
-// disconnects. Choke, snub and duplicate completion are normal events: the
-// worker releases its piece and picks again instead of exiting, so a peer that
-// unchokes late or re-chokes during rotation keeps contributing.
-func (m *Manager) worker(ctx context.Context, p *peer.PeerConnection) {
-	defer p.CancelPending()
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		events := m.pieceEventsChan() // before reading state, so no event is lost
-		want := m.needsFrom(p)
-		p.SetInterested(want)
-		if !want || p.PeerChoking() {
-			if !waitForChange(ctx, p, events) {
-				return
-			}
-			continue
-		}
-		idx := m.nextPiece(p)
-		if idx == -1 {
-			if !waitForChange(ctx, p, events) {
-				return
-			}
-			continue
-		}
-
-		m.markInProgress(uint32(idx))
-		pieceData := m.bufs.get(int(m.sizeOfPiece(idx)))
-		err := m.downloadPiece(ctx, p, idx, pieceData)
-		switch {
-		case err == nil:
-		case errors.Is(err, errChoked), errors.Is(err, errSnubbed), errors.Is(err, errPieceDone):
-			p.CancelPending()
-			m.markNotInProgress(uint32(idx))
-			m.bufs.put(pieceData)
-			continue
-		default: // peer closed or download cancelled
-			m.markNotInProgress(uint32(idx))
-			m.bufs.put(pieceData)
-			return
-		}
-
-		if !m.verifyPiece(uint32(idx), pieceData) {
-			m.markNotInProgress(uint32(idx))
-			m.bufs.put(pieceData)
-			continue
-		}
-
-		select {
-		case m.pieceResults <- PieceResult{Index: uint32(idx), Data: pieceData}:
-		case <-ctx.Done():
-			m.markNotInProgress(uint32(idx))
-			m.bufs.put(pieceData)
-			return
-		}
-	}
-}
-
-// waitForChange blocks until the peer's choke state or availability changes,
-// or a piece completes or is released elsewhere (which can change what we
-// need from this peer).
-// changes. It returns false when the peer or the download is gone.
-func waitForChange(ctx context.Context, p *peer.PeerConnection, events <-chan struct{}) bool {
-	select {
-	case <-p.StateChanged():
-		return true
-	case <-events:
-		return true
-	case <-p.Done():
-		return false
-	case <-ctx.Done():
-		return false
-	}
-}
-
-var (
-	errChoked     = errors.New("peer choked us")
-	errSnubbed    = errors.New("peer sent no requested data in time")
-	errPieceDone  = errors.New("piece completed by another source")
-	errPeerClosed = errors.New("peer connection closed")
-)
-
-// defaultRequestTimeout is how long a worker waits for any requested block
-// before treating the peer as snubbing it and releasing the piece.
-const defaultRequestTimeout = 60 * time.Second
-
-// downloadPiece fills pieceData with piece idx from p, keeping up to
-// peer.MaxPendingRequests block requests in flight.
-func (m *Manager) downloadPiece(ctx context.Context, p *peer.PeerConnection, idx int, pieceData []byte) error {
-	// Discard blocks left over from an abandoned piece before counting
-	// replies for this one.
-	for drained := false; !drained; {
-		select {
-		case <-p.Incoming():
-		default:
-			drained = true
-		}
-	}
-
-	// Any choke after this point discards requests sent for this piece, even
-	// if an unchoke follows before this worker wakes up.
-	chokes := p.ChokeCount()
-
-	numBlocks := (len(pieceData) + blockSize - 1) / blockSize
-	requested := make([]bool, numBlocks)
-	received := make([]bool, numBlocks)
-	next, outstanding, remaining := 0, 0, numBlocks
-
-	timer := time.NewTimer(m.requestTimeout)
-	defer timer.Stop()
-
-	// Another peer or a webseed may complete this piece while this peer is
-	// silent; the event wakes us so the duplicate requests are cancelled
-	// instead of waiting out the snub timeout.
-	events := m.pieceEventsChan()
-	if m.isCompleted(uint32(idx)) {
-		return errPieceDone
-	}
-
-	for remaining > 0 {
-		for ; next < numBlocks && outstanding < peer.MaxPendingRequests; next++ {
-			if received[next] {
-				continue
-			}
-			begin := next * blockSize
-			length := min(blockSize, len(pieceData)-begin)
-			if p.ChokeCount() != chokes {
-				return errChoked
-			}
-			if !p.Request(peer.PieceWork{Index: idx, Begin: begin, Length: length}) {
-				if p.PeerChoking() {
-					return errChoked
-				}
-				if !p.Active() {
-					return errPeerClosed
-				}
-				break // pending cap reached; wait for replies
-			}
-			requested[next] = true
-			outstanding++
-		}
-
-		select {
-		case msg := <-p.Incoming():
-			if len(msg.Payload) < 8 || binary.BigEndian.Uint32(msg.Payload[0:4]) != uint32(idx) {
-				continue // reply for a piece this worker gave up on
-			}
-			begin := int(binary.BigEndian.Uint32(msg.Payload[4:8]))
-			block := msg.Payload[8:]
-			b := begin / blockSize
-			if begin%blockSize != 0 || b >= numBlocks || received[b] ||
-				len(block) != min(blockSize, len(pieceData)-begin) {
-				continue
-			}
-			copy(pieceData[begin:], block)
-			received[b] = true
-			remaining--
-			if requested[b] {
-				outstanding--
-			}
-			m.transferred.Add(uint64(len(block)))
-			timer.Reset(m.requestTimeout) // Go 1.23+ timers need no drain before Reset
-			if remaining > 0 && m.isCompleted(uint32(idx)) {
-				return errPieceDone
-			}
-		case <-p.StateChanged():
-			if p.PeerChoking() || p.ChokeCount() != chokes {
-				return errChoked
-			}
-			if m.isCompleted(uint32(idx)) {
-				return errPieceDone
-			}
-		case <-events:
-			events = m.pieceEventsChan()
-			if m.isCompleted(uint32(idx)) {
-				return errPieceDone
-			}
-		case <-timer.C:
-			return errSnubbed
-		case <-p.Done():
-			return errPeerClosed
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
-}
-
-// maxWebseedRetry caps the webseed backoff.
-const maxWebseedRetry = time.Minute
-
-// webseedWorker fetches pieces from one webseed until the download ends or
-// the source is disabled. Fetch errors and corrupt pieces back off and
-// retry: a webseed may be the only source, so giving up would hang the
-// download.
-func (m *Manager) webseedWorker(ctx context.Context, source webseed.Source) {
-	backoff := m.webseedRetry
-	wait := func() bool {
-		timer := time.NewTimer(backoff)
-		defer timer.Stop()
-		backoff = min(2*backoff, maxWebseedRetry)
-		select {
-		case <-timer.C:
-			return true
-		case <-ctx.Done():
-			return false
-		}
-	}
-	for {
-		if ctx.Err() != nil || source.Snapshot().State == webseed.StateDisabled {
-			return
-		}
-		if !source.Available() { // in a server-requested backoff
-			if !wait() {
-				return
-			}
-			continue
-		}
-		events := m.pieceEventsChan() // taken first so a release in between still wakes us
-		idx := m.nextWebSeedPiece()
-		if idx == -1 {
-			// Every missing piece is held elsewhere, and its holder may drop
-			// it. Download cancels ctx once everything is stored.
-			select {
-			case <-events:
-				continue
-			case <-ctx.Done():
-				return
-			}
-		}
-
-		pieceSize := m.sizeOfPiece(idx)
-		data, err := source.FetchPiece(ctx, uint32(idx), int64(pieceSize))
-		if err != nil {
-			m.markNotInProgress(uint32(idx))
-			if !wait() {
-				return
-			}
-			continue
-		}
-		m.transferred.Add(uint64(len(data)))
-		if !m.verifyPiece(uint32(idx), data) {
-			m.markNotInProgress(uint32(idx))
-			if source.HashFailed() || !wait() {
-				return
-			}
-			continue
-		}
-		backoff = m.webseedRetry
-
-		select {
-		case m.pieceResults <- PieceResult{Index: uint32(idx), Data: data}:
-		case <-ctx.Done():
-			m.markNotInProgress(uint32(idx))
-			return
-		}
-	}
-}
-
 func (m *Manager) sizeOfPiece(idx int) uint64 {
 	pieceSize := m.pieceLength
 	if idx == m.totalPieces-1 {
 		pieceSize = m.totalLength - uint64(idx)*m.pieceLength
 	}
 	return pieceSize
-}
-
-// nextWebSeedPiece chooses the first piece in the largest contiguous missing
-// run. This keeps HTTP webseed reads more sequential than peer rarest-first.
-func (m *Manager) nextWebSeedPiece() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	bestStart, bestLen := -1, 0
-	for i := 0; i < m.totalPieces; {
-		for i < m.totalPieces && (m.completed[i] || m.inProgress[uint32(i)]) {
-			i++
-		}
-		start := i
-		for i < m.totalPieces && !m.completed[i] && !m.inProgress[uint32(i)] {
-			i++
-		}
-		if runLen := i - start; runLen > bestLen {
-			bestStart, bestLen = start, runLen
-		}
-	}
-	if bestStart == -1 {
-		return -1
-	}
-	m.inProgress[uint32(bestStart)] = true
-	return bestStart
 }
 
 // verifyPiece checks the assembled piece data against the expected SHA1 hash.
@@ -637,58 +230,10 @@ func (m *Manager) verifyPiece(index uint32, data []byte) bool {
 
 // Helpers
 
-func (m *Manager) isInProgress(index uint32) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.inProgress[index]
-	return ok
-}
-
-func (m *Manager) markInProgress(index uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.inProgress[index] = true
-}
-
-func (m *Manager) markNotInProgress(index uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.inProgress, index)
-	m.notifyPieceEventLocked()
-}
-
 func (m *Manager) markCompleted(index uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.completed[index] = true
-	m.notifyPieceEventLocked()
-}
-
-// pieceEventsChan returns a channel that is closed at the next piece
-// completion or release. Take it before checking manager state so an event
-// between the check and the wait is not missed.
-func (m *Manager) pieceEventsChan() <-chan struct{} {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.pieceEvents == nil {
-		m.pieceEvents = make(chan struct{})
-	}
-	return m.pieceEvents
-}
-
-// notifyPieceEventLocked wakes every waiter on pieceEventsChan. m.mu must be
-// held.
-func (m *Manager) notifyPieceEventLocked() {
-	if m.pieceEvents != nil {
-		close(m.pieceEvents)
-	}
-	m.pieceEvents = make(chan struct{})
-}
-
-func (m *Manager) isCompleted(index uint32) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return int(index) < len(m.completed) && m.completed[index]
 }
 
 // allCompleted returns true when every piece is marked done.
@@ -709,7 +254,6 @@ func (m *Manager) SetCompleted(completed []bool) {
 	defer m.mu.Unlock()
 	if len(completed) == len(m.completed) {
 		copy(m.completed, completed)
-		m.notifyPieceEventLocked()
 	}
 }
 
@@ -797,14 +341,17 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 	for _, p := range valid {
 		m.watchPeer(p)
 	}
-	ctx := m.downloadCtx
-	active := m.downloading && ctx != nil
+	admit, loopDone := m.admit, m.loopDone
 	m.mu.Unlock()
 
-	if active {
-		for _, p := range valid {
-			m.initPeerUpload(p)
-			go m.worker(ctx, p)
+	for _, p := range valid {
+		if admit == nil {
+			break // Download attaches registered peers when it starts
+		}
+		select {
+		case admit <- p:
+		case <-loopDone:
+			admit = nil
 		}
 	}
 	return len(valid)

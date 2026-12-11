@@ -206,3 +206,24 @@ func BenchmarkPickerNext16k(b *testing.B) {
 		pk.Release(k, pk.Next(k, 16))
 	}
 }
+
+func TestPickerWantsTracksNeededPieces(t *testing.T) {
+	const a = peerKey(1)
+	pk := newPicker(2*kib16, 4*kib16, []bool{true, false}, rand.New(rand.NewSource(1)))
+	if pk.Wants(a) {
+		t.Fatal("wants from a peer with nothing")
+	}
+	pk.PeerHas(a, 0) // already ours
+	if pk.Wants(a) {
+		t.Fatal("wants a piece we have")
+	}
+	pk.PeerHas(a, 1)
+	pk.PeerHas(a, 1) // duplicate Have
+	if !pk.Wants(a) {
+		t.Fatal("does not want a missing piece")
+	}
+	pk.PieceVerified(1)
+	if pk.Wants(a) {
+		t.Fatal("still wants after verifying the only needed piece")
+	}
+}

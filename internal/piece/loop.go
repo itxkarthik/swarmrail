@@ -1,0 +1,469 @@
+package piece
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math/rand"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/itxkarthik/swarmrail/internal/peer"
+	"github.com/itxkarthik/swarmrail/internal/webseed"
+)
+
+const (
+	// initialQueue is how many block requests a peer starts with. The target
+	// grows toward two seconds of its download rate, up to maxQueue.
+	initialQueue = 16
+	maxQueue     = 250
+	// tickEvery is how often rates are sampled and snubs checked.
+	tickEvery = time.Second
+	// defaultRequestTimeout is how long a peer may hold requests without
+	// sending any block before it counts as snubbing us.
+	defaultRequestTimeout = 60 * time.Second
+	// maxWebseedRetry caps the webseed backoff.
+	maxWebseedRetry = time.Minute
+)
+
+// loopPeer is the loop's view of one connection.
+type loopPeer struct {
+	pc          *peer.PeerConnection
+	key         peerKey
+	addr        netip.Addr
+	choked      bool      // peer_choking, as the loop has seen it
+	queue       int       // request target
+	lastBlock   time.Time // last accepted block, or when requests began
+	got         uint64    // bytes accepted since the last tick
+	rate        float64   // smoothed download bytes/s
+	connectedAt time.Time
+	snubbed     bool
+}
+
+type pieceDone struct {
+	index int
+	ok    bool  // hash matched
+	err   error // write failed; ends the download
+}
+
+type wsClaim struct {
+	key   peerKey
+	reply chan int // buffered; the loop never blocks on it
+}
+
+type wsResult struct {
+	key   peerKey
+	index int
+	data  []byte // nil when the fetch failed or did not verify
+}
+
+// loop is one download. run is the only goroutine that touches the picker,
+// the per-peer download state and the partly downloaded pieces, so none of
+// it needs a lock. Peers, webseeds and storage report to it on channels.
+type loop struct {
+	m  *Manager
+	pw *PieceWriter
+	pk *picker
+
+	events    chan peer.Event
+	admit     chan *peer.PeerConnection
+	stored    chan pieceDone
+	claims    chan wsClaim
+	wsResults chan wsResult
+	stop      chan struct{} // closed when run returns
+	storing   sync.WaitGroup
+
+	peers    map[*peer.PeerConnection]*loopPeer
+	byKey    map[peerKey]*loopPeer
+	nextKey  peerKey
+	partial  map[int][]byte // piece buffers with some blocks received
+	pending  []wsClaim      // webseeds waiting for an unclaimed piece
+	verified int
+	lastSave int
+}
+
+func newLoop(m *Manager, pw *PieceWriter) *loop {
+	return &loop{
+		m:         m,
+		pw:        pw,
+		pk:        newPicker(int64(m.pieceLength), int64(m.totalLength), m.Completed(), rand.New(rand.NewSource(time.Now().UnixNano()))),
+		events:    make(chan peer.Event, 64),
+		admit:     make(chan *peer.PeerConnection),
+		stored:    make(chan pieceDone),
+		claims:    make(chan wsClaim),
+		wsResults: make(chan wsResult),
+		stop:      make(chan struct{}),
+		peers:     map[*peer.PeerConnection]*loopPeer{},
+		byKey:     map[peerKey]*loopPeer{},
+		nextKey:   1,
+		partial:   map[int][]byte{},
+	}
+}
+
+// run downloads until every piece is stored, ctx ends, or a write fails.
+func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error {
+	ctx, cancel := context.WithCancel(parent)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		close(l.stop) // releases readers and storage goroutines
+		workers.Wait()
+		l.storing.Wait()
+	}()
+
+	l.verified = CountCompleted(l.m.Completed())
+	l.lastSave = l.verified
+	// Peers first, so pieces they can serve are claimed before webseeds ask.
+	for _, p := range initial {
+		l.attach(p)
+	}
+	for i, source := range l.m.webseeds {
+		key := peerKey(-1 - i)
+		workers.Go(func() { l.webseedWorker(ctx, source, key) })
+	}
+
+	every := min(tickEvery, l.m.requestTimeout/2)
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for l.verified < l.m.totalPieces {
+		select {
+		case ev := <-l.events:
+			l.handle(ev)
+		case p := <-l.admit:
+			l.attach(p)
+		case d := <-l.stored:
+			if err := l.finish(d); err != nil {
+				return err
+			}
+		case c := <-l.claims:
+			l.pending = append(l.pending, c)
+			l.serveClaims()
+		case r := <-l.wsResults:
+			l.webseedResult(r)
+		case now := <-tick.C:
+			l.tick(now, every)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// attach starts driving p. Its bitfield and choke state are read after
+// attaching, so a message that races the attach is applied twice at worst,
+// which is harmless.
+func (l *loop) attach(p *peer.PeerConnection) {
+	if _, ok := l.peers[p]; ok {
+		return
+	}
+	l.m.initPeerUpload(p)
+	if !p.AttachEvents(l.events, l.stop) {
+		return // already closed
+	}
+	now := time.Now()
+	lp := &loopPeer{
+		pc:          p,
+		key:         l.nextKey,
+		addr:        p.AddrPort().Addr(),
+		choked:      p.PeerChoking(),
+		queue:       initialQueue,
+		connectedAt: now,
+		lastBlock:   now,
+	}
+	l.nextKey++
+	l.peers[p] = lp
+	l.byKey[lp.key] = lp
+	for i, has := range p.Bitfield() {
+		if has {
+			l.pk.PeerHas(lp.key, i)
+		}
+	}
+	lp.pc.SetInterested(l.pk.Wants(lp.key))
+	l.fill(lp)
+}
+
+func (l *loop) handle(ev peer.Event) {
+	lp := l.peers[ev.Peer]
+	if lp == nil {
+		return
+	}
+	if ev.Msg == nil {
+		l.pk.PeerGone(lp.key)
+		delete(l.peers, lp.pc)
+		delete(l.byKey, lp.key)
+		l.refill()
+		return
+	}
+	switch ev.Msg.ID {
+	case peer.MsgChoke:
+		// BEP 3: a choke discards every outstanding request.
+		lp.choked = true
+		l.pk.Release(lp.key, l.pk.outstandingBlocks(lp.key))
+		l.refill()
+	case peer.MsgUnchoke:
+		lp.choked = false
+		l.fill(lp)
+	case peer.MsgHave:
+		l.pk.PeerHas(lp.key, int(binary.BigEndian.Uint32(ev.Msg.Payload)))
+		lp.pc.SetInterested(l.pk.Wants(lp.key))
+		l.fill(lp)
+	case peer.MsgBitfield:
+		for i, has := range peer.ParseBitfield(ev.Msg.Payload, l.m.totalPieces) {
+			if has {
+				l.pk.PeerHas(lp.key, i)
+			}
+		}
+		lp.pc.SetInterested(l.pk.Wants(lp.key))
+		l.fill(lp)
+	case peer.MsgPiece:
+		blk := Block{
+			Piece:  int(binary.BigEndian.Uint32(ev.Msg.Payload[0:4])),
+			Begin:  int(binary.BigEndian.Uint32(ev.Msg.Payload[4:8])),
+			Length: len(ev.Msg.Payload) - 8,
+		}
+		if l.accept(lp.key, blk, ev.Msg.Payload[8:]) {
+			lp.got += uint64(blk.Length)
+			lp.lastBlock = time.Now()
+			lp.snubbed = false
+		}
+		l.fill(lp)
+	}
+}
+
+// accept stores a block from key if key was asked for it. Anything else (a
+// late reply after a choke or cancel, a duplicate, junk) is ignored. It
+// cancels the block's duplicate requests and hands a finished piece to
+// storage.
+func (l *loop) accept(key peerKey, blk Block, data []byte) bool {
+	ok, others, done := l.pk.Received(key, blk)
+	if !ok {
+		return false
+	}
+	buf := l.partial[blk.Piece]
+	if buf == nil {
+		buf = l.m.bufs.get(int(l.m.sizeOfPiece(blk.Piece)))
+		l.partial[blk.Piece] = buf
+	}
+	copy(buf[blk.Begin:], data)
+	l.m.transferred.Add(uint64(blk.Length))
+	for _, k := range others {
+		if o := l.byKey[k]; o != nil {
+			o.pc.Send(cancelMessage(blk))
+			l.fill(o)
+		}
+	}
+	if done {
+		delete(l.partial, blk.Piece)
+		l.store(blk.Piece, buf)
+	}
+	return true
+}
+
+func cancelMessage(b Block) *peer.Message {
+	msg := peer.BuildRequest(b.Piece, b.Begin, b.Length)
+	msg.ID = peer.MsgCancel
+	return msg
+}
+
+// fill tops up lp's requests to its queue target.
+func (l *loop) fill(lp *loopPeer) {
+	if lp.choked {
+		return
+	}
+	outstanding := l.pk.outstandingCount(lp.key)
+	blocks := l.pk.Next(lp.key, lp.queue-outstanding)
+	for _, b := range blocks {
+		lp.pc.Send(peer.BuildRequest(b.Piece, b.Begin, b.Length))
+	}
+	if outstanding == 0 && len(blocks) > 0 {
+		lp.lastBlock = time.Now() // the snub clock starts with the first request
+	}
+}
+
+// refill offers released blocks to every peer, snubbed peers last, and to
+// waiting webseeds.
+func (l *loop) refill() {
+	for _, snubbed := range []bool{false, true} {
+		for _, lp := range l.peers {
+			if lp.snubbed == snubbed {
+				l.fill(lp)
+			}
+		}
+	}
+	l.serveClaims()
+}
+
+// store hashes and writes a finished piece off the loop.
+func (l *loop) store(i int, buf []byte) {
+	l.storing.Go(func() {
+		ok := l.m.verifyPiece(uint32(i), buf)
+		var err error
+		if ok {
+			err = l.pw.WritePiece(uint32(i), buf)
+		}
+		l.m.bufs.put(buf) // WritePiece copies to disk and keeps nothing
+		select {
+		case l.stored <- pieceDone{index: i, ok: ok, err: err}:
+		case <-l.stop:
+		}
+	})
+}
+
+func (l *loop) finish(d pieceDone) error {
+	if d.err != nil {
+		return d.err
+	}
+	if !d.ok {
+		l.pk.PieceFailed(d.index)
+		l.refill()
+		return nil
+	}
+	l.pk.PieceVerified(d.index)
+	l.m.markCompleted(uint32(d.index))
+	l.m.sessionDownloaded.Add(l.m.sizeOfPiece(d.index))
+	l.verified++
+	for _, lp := range l.peers {
+		lp.pc.SendHave(uint32(d.index))
+		lp.pc.SetInterested(l.pk.Wants(lp.key))
+	}
+	fmt.Fprintf(l.m.logWriter, "\rProgress %d/%d pieces (%.1f%%)  ",
+		l.verified, l.m.totalPieces, float64(l.verified)/float64(l.m.totalPieces)*100)
+	if l.m.savePath != "" && l.verified-l.lastSave >= saveInterval {
+		if err := SaveResume(l.m.savePath, l.m.infoHash, l.m.Completed()); err != nil {
+			fmt.Fprintf(l.m.logWriter, "\nWarning: failed to save resume state: %v\n", err)
+		}
+		l.lastSave = l.verified
+	}
+	return nil
+}
+
+// tick samples download rates, resizes request queues and releases the
+// requests of peers that have sent nothing for requestTimeout.
+func (l *loop) tick(now time.Time, every time.Duration) {
+	freed := false
+	for _, lp := range l.peers {
+		lp.rate = (lp.rate + float64(lp.got)/every.Seconds()) / 2
+		lp.got = 0
+		lp.queue = min(max(int(lp.rate*2/blockSize), initialQueue), maxQueue)
+		if l.pk.outstandingCount(lp.key) > 0 && now.Sub(lp.lastBlock) > l.m.requestTimeout {
+			blocks := l.pk.outstandingBlocks(lp.key)
+			l.pk.Release(lp.key, blocks)
+			for _, b := range blocks {
+				lp.pc.Send(cancelMessage(b))
+			}
+			lp.snubbed = true
+			lp.lastBlock = now
+			freed = true
+		}
+	}
+	if freed {
+		l.refill()
+	}
+}
+
+// serveClaims gives waiting webseeds the first piece of the longest run of
+// unclaimed missing pieces, which keeps HTTP reads sequential.
+func (l *loop) serveClaims() {
+	for len(l.pending) > 0 {
+		i := l.webseedPiece()
+		if i < 0 {
+			return
+		}
+		c := l.pending[0]
+		l.pending = l.pending[1:]
+		for _, b := range l.pk.blocks(i) {
+			l.pk.requestFor(c.key, b)
+		}
+		c.reply <- i
+	}
+}
+
+func (l *loop) webseedPiece() int {
+	free := func(i int) bool { return !l.pk.verifiedSet[i] && l.pk.pieces[i] == nil }
+	bestStart, bestLen := -1, 0
+	for i := 0; i < l.m.totalPieces; {
+		for i < l.m.totalPieces && !free(i) {
+			i++
+		}
+		start := i
+		for i < l.m.totalPieces && free(i) {
+			i++
+		}
+		if i-start > bestLen {
+			bestStart, bestLen = start, i-start
+		}
+	}
+	return bestStart
+}
+
+func (l *loop) webseedResult(r wsResult) {
+	blocks := l.pk.blocks(r.index)
+	if r.data == nil {
+		l.pk.Release(r.key, blocks)
+		l.refill()
+		return
+	}
+	for _, b := range blocks {
+		l.accept(r.key, b, r.data[b.Begin:b.Begin+b.Length])
+	}
+}
+
+// webseedWorker fetches pieces the loop assigns until the download ends or
+// the source is disabled. Fetch errors and corrupt pieces back off and
+// retry: a webseed may be the only source, so giving up would hang the
+// download.
+func (l *loop) webseedWorker(ctx context.Context, source webseed.Source, key peerKey) {
+	backoff := l.m.webseedRetry
+	wait := func() bool {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		backoff = min(2*backoff, maxWebseedRetry)
+		select {
+		case <-timer.C:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	for {
+		if ctx.Err() != nil || source.Snapshot().State == webseed.StateDisabled {
+			return
+		}
+		if !source.Available() { // in a server-requested backoff
+			if !wait() {
+				return
+			}
+			continue
+		}
+		// The loop answers when a piece is free, which may be after a peer
+		// drops one, so a webseed never quits while pieces are held elsewhere.
+		reply := make(chan int, 1)
+		var idx int
+		select {
+		case l.claims <- wsClaim{key: key, reply: reply}:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case idx = <-reply:
+		case <-ctx.Done():
+			return
+		}
+		data, err := source.FetchPiece(ctx, uint32(idx), int64(l.m.sizeOfPiece(idx)))
+		good := err == nil && l.m.verifyPiece(uint32(idx), data)
+		res := wsResult{key: key, index: idx}
+		if good {
+			res.data = data
+			backoff = l.m.webseedRetry
+		}
+		select {
+		case l.wsResults <- res:
+		case <-ctx.Done():
+			return
+		}
+		if !good && (err == nil && source.HashFailed() || !wait()) {
+			return
+		}
+	}
+}
