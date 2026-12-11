@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"time"
 )
@@ -50,7 +51,7 @@ type AnnounceRequest struct {
 }
 
 type AnnounceResponse struct {
-	Peers     []Peer
+	Peers     []netip.AddrPort
 	Interval  time.Duration
 	TrackerID string // "tracker id", to echo on later announces
 	Warning   string // "warning message", sanitised for display
@@ -59,20 +60,20 @@ type AnnounceResponse struct {
 // AnnounceResult records the outcome of one tracker announce.
 type AnnounceResult struct {
 	URL      string
-	Peers    []Peer
+	Peers    []netip.AddrPort
 	Interval time.Duration
 	Err      error
 }
 
 type DiscoveryResult struct {
-	Peers   []Peer
+	Peers   []netip.AddrPort
 	Results []AnnounceResult
 }
 
 // DiscoverPeers announces to all trackers concurrently and returns the unique
 // peers reported by every successful tracker. The caller controls the maximum
 // discovery duration through ctx.
-func DiscoverPeers(ctx context.Context, announceURLs []string, infoHash [20]byte, peerID [20]byte, port uint16, totalLength int64) ([]Peer, []AnnounceResult, error) {
+func DiscoverPeers(ctx context.Context, announceURLs []string, infoHash [20]byte, peerID [20]byte, port uint16, totalLength int64) ([]netip.AddrPort, []AnnounceResult, error) {
 	discovery, err := Discover(ctx, announceURLs, AnnounceRequest{
 		InfoHash: infoHash,
 		PeerID:   peerID,
@@ -110,8 +111,7 @@ func Discover(ctx context.Context, announceURLs []string, request AnnounceReques
 		results[result.index] = result.result
 	}
 
-	seen := make(map[string]struct{})
-	var peers []Peer
+	var peers []netip.AddrPort
 	var announceErrors []error
 	successes := 0
 	for _, result := range results {
@@ -120,14 +120,7 @@ func Discover(ctx context.Context, announceURLs []string, request AnnounceReques
 			continue
 		}
 		successes++
-		for _, peer := range result.Peers {
-			key := fmt.Sprintf("%s:%d", peer.IP.String(), peer.Port)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			peers = append(peers, peer)
-		}
+		peers = MergePeers(peers, result.Peers)
 	}
 
 	if successes == 0 {

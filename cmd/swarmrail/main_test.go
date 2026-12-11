@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os/exec"
 	"strings"
@@ -18,29 +18,29 @@ import (
 )
 
 func TestDiscoverPeerConnectionsRetriesAfterNoUsableConnections(t *testing.T) {
-	first := tracker.Peer{IP: net.IPv4(127, 0, 0, 1), Port: 6001}
-	second := tracker.Peer{IP: net.IPv4(127, 0, 0, 2), Port: 6002}
+	first := netip.MustParseAddrPort("127.0.0.1:6001")
+	second := netip.MustParseAddrPort("127.0.0.2:6002")
 	announceCalls := 0
 	connectCalls := 0
 
 	peers, connections, report, err := discoverPeerConnections(
 		context.Background(),
 		true,
-		func(ctx context.Context) ([]tracker.Peer, error) {
+		func(ctx context.Context) ([]netip.AddrPort, error) {
 			announceCalls++
 			remaining := time.Until(deadline(t, ctx))
 			if announceCalls == 1 {
 				if remaining > 4*time.Second {
 					t.Fatalf("first deadline = %s, want about 3s", remaining)
 				}
-				return []tracker.Peer{first}, nil
+				return []netip.AddrPort{first}, nil
 			}
 			if remaining < 8*time.Second {
 				t.Fatalf("fallback deadline = %s, want about 10s", remaining)
 			}
-			return []tracker.Peer{first, second}, nil
+			return []netip.AddrPort{first, second}, nil
 		},
-		func(discovered []tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+		func(discovered []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 			connectCalls++
 			if connectCalls == 1 {
 				return nil, peer.ConnectReport{Attempted: len(discovered)}
@@ -73,11 +73,11 @@ func TestDiscoverPeerConnectionsStopsAfterSuccessfulFirstPass(t *testing.T) {
 	_, connections, _, err := discoverPeerConnections(
 		context.Background(),
 		true,
-		func(context.Context) ([]tracker.Peer, error) {
+		func(context.Context) ([]netip.AddrPort, error) {
 			announceCalls++
-			return []tracker.Peer{{IP: net.IPv4(127, 0, 0, 1), Port: 6001}}, nil
+			return []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6001")}, nil
 		},
-		func([]tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+		func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 			connectCalls++
 			return []*peer.PeerConnection{{}}, peer.ConnectReport{Handshaken: 1}
 		},
@@ -98,11 +98,11 @@ func TestDiscoverPeerConnectionsSkipsFallbackWhenWebseedAvailable(t *testing.T) 
 	_, connections, _, _ := discoverPeerConnections(
 		context.Background(),
 		false,
-		func(context.Context) ([]tracker.Peer, error) {
+		func(context.Context) ([]netip.AddrPort, error) {
 			announceCalls++
 			return nil, nil
 		},
-		func([]tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+		func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 			t.Fatal("connect called without discovered peers")
 			return nil, peer.ConnectReport{}
 		},

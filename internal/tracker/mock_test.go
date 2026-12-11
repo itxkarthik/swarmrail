@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -13,7 +14,7 @@ import (
 // 	Conn *net.UDPConn
 // 	ConnectionCalls int
 // 	AnnounceCalls int
-// 	Peers []Peer
+// 	Peers []netip.AddrPort
 // 	Interval int
 // 	FailConnect bool
 // 	FailAnnounce bool
@@ -34,17 +35,17 @@ func TestAnnounceHTTP_MockTracker(t *testing.T) {
 	if len(peers) != 2 {
 		t.Fatalf("expected 2 peers, got %d", len(peers))
 	}
-	if peers[0].IP.String() != "127.0.0.1" {
-		t.Errorf("expected 127.0.0.1, got %s", peers[0].IP)
+	if peers[0].Addr().String() != "127.0.0.1" {
+		t.Errorf("expected 127.0.0.1, got %s", peers[0].Addr())
 	}
-	if peers[0].Port != 6881 {
-		t.Errorf("expected port 6881, got %d", peers[0].Port)
+	if peers[0].Port() != 6881 {
+		t.Errorf("expected port 6881, got %d", peers[0].Port())
 	}
-	if peers[1].IP.String() != "127.0.0.1" {
-		t.Errorf("expected 127.0.0.1, got %s", peers[1].IP)
+	if peers[1].Addr().String() != "127.0.0.1" {
+		t.Errorf("expected 127.0.0.1, got %s", peers[1].Addr())
 	}
-	if peers[1].Port != 6882 {
-		t.Errorf("expected port 6882, got %d", peers[1].Port)
+	if peers[1].Port() != 6882 {
+		t.Errorf("expected port 6882, got %d", peers[1].Port())
 	}
 
 	if mock.Calls != 1 {
@@ -95,7 +96,7 @@ func TestAnnounceHTTP_HTTP500(t *testing.T) {
 }
 
 // announceStarted sends a 'started' announce for a fresh download.
-func announceStarted(announceURL string, infoHash, peerID [20]byte, port uint16, totalLength int64) ([]Peer, error) {
+func announceStarted(announceURL string, infoHash, peerID [20]byte, port uint16, totalLength int64) ([]netip.AddrPort, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultAnnounceTimeout)
 	defer cancel()
 	response, err := announceHTTP(ctx, announceURL, AnnounceRequest{

@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
@@ -24,13 +25,13 @@ type Config struct {
 	PeerID         [20]byte
 	Port           uint16
 	Manager        *piece.Manager
-	InitialPeers   []tracker.Peer
+	InitialPeers   []netip.AddrPort
 	InitialResults []tracker.AnnounceResult
 	Announce       AnnounceFunc
 	Controller     *ReannounceController
 }
 
-type periodicConnectFunc func([]tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport)
+type periodicConnectFunc func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport)
 type reannounceWake uint8
 
 const (
@@ -44,7 +45,7 @@ type reannounceWaitFunc func(context.Context, time.Duration, <-chan struct{}) re
 func RunPeriodicReannounce(ctx context.Context, config Config) {
 	runPeriodicReannounceWith(
 		ctx, config,
-		func(peers []tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+		func(peers []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 			return peer.ConnectToPeersWithContext(ctx, config.Torrent, peers, config.PeerID, config.Manager.BitfieldMessage)
 		},
 		waitForReannounce,
@@ -57,7 +58,7 @@ func runPeriodicReannounceWith(
 	connect periodicConnectFunc,
 	wait reannounceWaitFunc,
 ) {
-	known := make(map[string]struct{}, len(config.InitialPeers))
+	known := make(map[netip.AddrPort]struct{}, len(config.InitialPeers))
 	markKnownPeers(known, config.InitialPeers)
 	interval := reannounceInterval(config.InitialResults)
 
@@ -154,10 +155,10 @@ func MergeAnnounceResults(existing, latest []tracker.AnnounceResult) []tracker.A
 	return merged
 }
 
-func filterNewPeers(known map[string]struct{}, candidates []tracker.Peer) []tracker.Peer {
-	newPeers := make([]tracker.Peer, 0, len(candidates))
+func filterNewPeers(known map[netip.AddrPort]struct{}, candidates []netip.AddrPort) []netip.AddrPort {
+	newPeers := make([]netip.AddrPort, 0, len(candidates))
 	for _, candidate := range candidates {
-		key := trackerPeerKey(candidate)
+		key := candidate
 		if _, seen := known[key]; seen {
 			continue
 		}
@@ -167,12 +168,8 @@ func filterNewPeers(known map[string]struct{}, candidates []tracker.Peer) []trac
 	return newPeers
 }
 
-func markKnownPeers(known map[string]struct{}, peers []tracker.Peer) {
+func markKnownPeers(known map[netip.AddrPort]struct{}, peers []netip.AddrPort) {
 	for _, candidate := range peers {
-		known[trackerPeerKey(candidate)] = struct{}{}
+		known[candidate] = struct{}{}
 	}
-}
-
-func trackerPeerKey(candidate tracker.Peer) string {
-	return fmt.Sprintf("%s:%d", candidate.IP.String(), candidate.Port)
 }

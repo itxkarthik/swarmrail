@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +15,7 @@ import (
 // fakeUDPTracker is a scriptable BEP 15 tracker on a loopback socket.
 type fakeUDPTracker struct {
 	conn          *net.UDPConn
-	peers         []Peer // encoded as 6- or 18-byte entries by address family
+	peers         []netip.AddrPort // encoded as 6- or 18-byte entries by address family
 	ipv6          bool
 	dropFirst     atomic.Int32 // datagrams to ignore before answering
 	strayFirst    bool         // send a reply with a wrong transaction ID first
@@ -92,12 +93,13 @@ func (f *fakeUDPTracker) serve() {
 			binary.BigEndian.PutUint32(resp[4:8], txID)
 			binary.BigEndian.PutUint32(resp[8:12], 1800)
 			for _, p := range f.peers {
-				ip := p.IP.To4()
+				ip := p.Addr().AsSlice()
 				if f.ipv6 {
-					ip = p.IP.To16()
+					a := p.Addr().As16()
+					ip = a[:]
 				}
 				resp = append(resp, ip...)
-				resp = binary.BigEndian.AppendUint16(resp, p.Port)
+				resp = binary.BigEndian.AppendUint16(resp, p.Port())
 			}
 		default:
 			continue
@@ -125,7 +127,7 @@ func udpAnnounce(t *testing.T, f *fakeUDPTracker, baseTimeout time.Duration) (An
 
 func TestUDPAnnounceParsesIPv4Peers(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp4", "127.0.0.1:0", func(g *fakeUDPTracker) {
-		g.peers = []Peer{{IP: net.IPv4(127, 0, 0, 1), Port: 6881}, {IP: net.IPv4(10, 0, 0, 2), Port: 6882}}
+		g.peers = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6881"), netip.MustParseAddrPort("10.0.0.2:6882")}
 	})
 
 	resp, err := udpAnnounce(t, f, time.Second)
@@ -135,7 +137,7 @@ func TestUDPAnnounceParsesIPv4Peers(t *testing.T) {
 	if resp.Interval != 30*time.Minute {
 		t.Fatalf("interval = %s, want 30m", resp.Interval)
 	}
-	if len(resp.Peers) != 2 || resp.Peers[1].IP.String() != "10.0.0.2" || resp.Peers[1].Port != 6882 {
+	if len(resp.Peers) != 2 || resp.Peers[1].Addr().String() != "10.0.0.2" || resp.Peers[1].Port() != 6882 {
 		t.Fatalf("peers = %v", resp.Peers)
 	}
 	if f.lastKey.Load() != sessionKey {
@@ -147,14 +149,14 @@ func TestUDPAnnounceParsesIPv4Peers(t *testing.T) {
 // previously decoded as three garbage IPv4 peers each.
 func TestUDPAnnounceParsesIPv6Peers(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp6", "[::1]:0", func(g *fakeUDPTracker) {
-		g.peers = []Peer{{IP: net.ParseIP("2001:db8::1"), Port: 51413}}
+		g.peers = []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1"), 51413)}
 	})
 
 	resp, err := udpAnnounce(t, f, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Peers) != 1 || resp.Peers[0].IP.String() != "2001:db8::1" || resp.Peers[0].Port != 51413 {
+	if len(resp.Peers) != 1 || resp.Peers[0].Addr().String() != "2001:db8::1" || resp.Peers[0].Port() != 51413 {
 		t.Fatalf("peers = %v, want [2001:db8::1]:51413", resp.Peers)
 	}
 }
@@ -162,7 +164,7 @@ func TestUDPAnnounceParsesIPv6Peers(t *testing.T) {
 func TestUDPAnnounceRetransmitsLostPackets(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp4", "127.0.0.1:0", func(g *fakeUDPTracker) {
 		g.dropFirst.Store(2) // lose the first connect and the first announce
-		g.peers = []Peer{{IP: net.IPv4(127, 0, 0, 1), Port: 6881}}
+		g.peers = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6881")}
 	})
 
 	resp, err := udpAnnounce(t, f, 50*time.Millisecond)
@@ -177,7 +179,7 @@ func TestUDPAnnounceRetransmitsLostPackets(t *testing.T) {
 func TestUDPAnnounceIgnoresStrayDatagrams(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp4", "127.0.0.1:0", func(g *fakeUDPTracker) {
 		g.strayFirst = true
-		g.peers = []Peer{{IP: net.IPv4(127, 0, 0, 1), Port: 6881}}
+		g.peers = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6881")}
 	})
 
 	if _, err := udpAnnounce(t, f, time.Second); err != nil {
@@ -205,7 +207,7 @@ func TestUDPConnectReportsTrackerErrorMessage(t *testing.T) {
 func TestUDPAnnounceAcceptsLargeReplies(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp4", "127.0.0.1:0", func(g *fakeUDPTracker) {
 		for i := range 300 { // more than fits in a 1500-byte buffer
-			g.peers = append(g.peers, Peer{IP: net.IPv4(10, 0, byte(i>>8), byte(i)), Port: 6881})
+			g.peers = append(g.peers, netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 6881))
 		}
 	})
 
@@ -234,7 +236,7 @@ func TestUDPAnnounceGivesUpAfterRetries(t *testing.T) {
 
 func TestUDPAnnounceViaDiscover(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp4", "127.0.0.1:0", func(g *fakeUDPTracker) {
-		g.peers = []Peer{{IP: net.IPv4(127, 0, 0, 1), Port: 6881}}
+		g.peers = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6881")}
 	})
 
 	result, err := Discover(context.Background(), []string{"udp://" + f.hostPort() + "/announce"}, AnnounceRequest{Port: 6881})

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -28,8 +29,8 @@ const (
 	trackerEventTimeout = 2 * time.Second
 )
 
-type announcePeersFunc func(context.Context) ([]tracker.Peer, error)
-type connectPeersFunc func([]tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport)
+type announcePeersFunc func(context.Context) ([]netip.AddrPort, error)
+type connectPeersFunc func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport)
 
 // announceToTracker announces to every tracker concurrently and combines their peers.
 // When quiet is true, per-tracker diagnostics are not printed to stderr.
@@ -83,8 +84,8 @@ func discoverPeerConnections(
 	announce announcePeersFunc,
 	connect connectPeersFunc,
 	setStatus func(string),
-) ([]tracker.Peer, []*peer.PeerConnection, peer.ConnectReport, error) {
-	announceAttempt := func(timeout time.Duration) ([]tracker.Peer, error) {
+) ([]netip.AddrPort, []*peer.PeerConnection, peer.ConnectReport, error) {
+	announceAttempt := func(timeout time.Duration) ([]netip.AddrPort, error) {
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		return announce(ctx)
@@ -99,7 +100,7 @@ func discoverPeerConnections(
 
 	setStatus("Retrying trackers with extended timeout...")
 	retryPeers, retryErr := announceAttempt(trackerFallbackTimeout)
-	peers = mergeTrackerPeers(peers, retryPeers)
+	peers = tracker.MergePeers(peers, retryPeers)
 	connections, retryReport := connectDiscoveredPeers(peers, connect, setStatus)
 	report = mergeConnectReports(report, retryReport)
 	if len(peers) > 0 {
@@ -108,28 +109,12 @@ func discoverPeerConnections(
 	return peers, connections, report, errors.Join(firstErr, retryErr)
 }
 
-func connectDiscoveredPeers(peers []tracker.Peer, connect connectPeersFunc, setStatus func(string)) ([]*peer.PeerConnection, peer.ConnectReport) {
+func connectDiscoveredPeers(peers []netip.AddrPort, connect connectPeersFunc, setStatus func(string)) ([]*peer.PeerConnection, peer.ConnectReport) {
 	if len(peers) == 0 {
 		return nil, peer.ConnectReport{}
 	}
 	setStatus(fmt.Sprintf("Connecting to %d peers...", len(peers)))
 	return connect(peers)
-}
-
-func mergeTrackerPeers(groups ...[]tracker.Peer) []tracker.Peer {
-	seen := make(map[string]struct{})
-	var merged []tracker.Peer
-	for _, peers := range groups {
-		for _, candidate := range peers {
-			key := fmt.Sprintf("%s:%d", candidate.IP.String(), candidate.Port)
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
-			merged = append(merged, candidate)
-		}
-	}
-	return merged
 }
 
 func mergeConnectReports(reports ...peer.ConnectReport) peer.ConnectReport {
@@ -225,7 +210,7 @@ func run() error {
 	}
 
 	var (
-		peers           []tracker.Peer
+		peers           []netip.AddrPort
 		connections     []*peer.PeerConnection
 		connectReport   peer.ConnectReport
 		announceResults []tracker.AnnounceResult
@@ -236,7 +221,7 @@ func run() error {
 		peers, connections, connectReport, err = discoverPeerConnections(
 			ctx,
 			len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0,
-			func(ctx context.Context) ([]tracker.Peer, error) {
+			func(ctx context.Context) ([]netip.AddrPort, error) {
 				completed := m.CompletedBytes()
 				discovery, announceErr := announceToTracker(ctx, tf.AnnounceList, tracker.AnnounceRequest{
 					InfoHash:   tf.InfoHash,
@@ -251,7 +236,7 @@ func run() error {
 				announceResults = session.MergeAnnounceResults(announceResults, discovery.Results)
 				return discovery.Peers, announceErr
 			},
-			func(discovered []tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+			func(discovered []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 				return peer.ConnectToPeersWithContext(ctx, tf, discovered, peerID, m.BitfieldMessage)
 			},
 			func(status string) { fmt.Println(status) },
@@ -341,7 +326,7 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 		var downloadErr error
 		defer func() { workerResult <- downloadErr }()
 		var (
-			peers           []tracker.Peer
+			peers           []netip.AddrPort
 			connections     []*peer.PeerConnection
 			connectReport   peer.ConnectReport
 			announceErr     error
@@ -352,7 +337,7 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 			peers, connections, connectReport, announceErr = discoverPeerConnections(
 				ctx,
 				len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0,
-				func(ctx context.Context) ([]tracker.Peer, error) {
+				func(ctx context.Context) ([]netip.AddrPort, error) {
 					controller.MarkAttempt()
 					defer controller.FinishAttempt()
 					completed := m.CompletedBytes()
@@ -369,7 +354,7 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 					announceResults = session.MergeAnnounceResults(announceResults, discovery.Results)
 					return discovery.Peers, err
 				},
-				func(discovered []tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+				func(discovered []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 					return peer.ConnectToPeersWithContext(ctx, tf, discovered, peerID, m.BitfieldMessage)
 				},
 				m.SetStatus,
