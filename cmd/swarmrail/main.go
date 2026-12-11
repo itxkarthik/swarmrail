@@ -99,9 +99,12 @@ func discoverPeers(parent context.Context, allowFallback bool, announce announce
 }
 
 // startSwarm runs a dial loop for m until the returned stop is called; stop
-// waits for in-flight dials.
+// waits for in-flight dials. Peers m bans for bad pieces are never dialled
+// again.
 func startSwarm(ctx context.Context, tf *torrent.TorrentFile, m *piece.Manager, peerID [20]byte) (*session.Swarm, func()) {
-	swarm := session.NewSwarm(session.NewAddrBook(time.Now), m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
+	book := session.NewAddrBook(time.Now)
+	m.SetBanHook(book.BanIP)
+	swarm := session.NewSwarm(book, m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
 		return peer.Dial(ctx, tf, ap, peerID, m.BitfieldMessage)
 	})
 	ctx, cancel := context.WithCancel(ctx)

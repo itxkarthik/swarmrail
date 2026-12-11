@@ -43,6 +43,7 @@ type AddrBook struct {
 	now     func() time.Time
 	mu      sync.Mutex
 	entries map[netip.AddrPort]*addrEntry
+	banned  map[netip.Addr]bool // whole IPs, from BanIP
 }
 
 // NewAddrBook returns an empty book that reads time from now.
@@ -61,6 +62,9 @@ func (b *AddrBook) Add(addrs []netip.AddrPort) int {
 			continue
 		}
 		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		if b.banned[ap.Addr()] {
+			continue
+		}
 		if _, known := b.entries[ap]; known {
 			continue
 		}
@@ -152,6 +156,23 @@ func (b *AddrBook) Ban(ap netip.AddrPort) {
 	defer b.mu.Unlock()
 	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	b.entries[ap] = &addrEntry{state: stateBanned}
+}
+
+// BanIP stops every port of ip from being dialled, now and when it is
+// announced again: a peer that keeps sending bad pieces.
+func (b *AddrBook) BanIP(ip netip.Addr) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ip = ip.Unmap()
+	if b.banned == nil {
+		b.banned = map[netip.Addr]bool{}
+	}
+	b.banned[ip] = true
+	for ap, e := range b.entries {
+		if ap.Addr() == ip {
+			e.state = stateBanned
+		}
+	}
 }
 
 // Len returns how many addresses the book holds, banned ones included.

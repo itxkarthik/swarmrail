@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,6 +30,36 @@ type scriptedPeer struct {
 func newScriptedPeer(t *testing.T, tf *torrent.TorrentFile) (*peer.PeerConnection, *scriptedPeer) {
 	t.Helper()
 	client, server := net.Pipe()
+	return newScriptedPeerOn(t, tf, client, server)
+}
+
+// newTCPScriptedPeer is newScriptedPeer over loopback TCP, so the connection
+// has a real address (127.0.0.1) for bans.
+func newTCPScriptedPeer(t *testing.T, tf *torrent.TorrentFile) (*peer.PeerConnection, *scriptedPeer) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := <-accepted
+	if server == nil {
+		t.Fatal("accept failed")
+	}
+	return newScriptedPeerOn(t, tf, client, server)
+}
+
+func newScriptedPeerOn(t *testing.T, tf *torrent.TorrentFile, client, server net.Conn) (*peer.PeerConnection, *scriptedPeer) {
+	t.Helper()
 	pc := peer.NewPeerConnection(client, [20]byte{9})
 	pc.ConfigureTorrent(len(tf.PieceHashes), tf.PieceLength, tf.Length)
 	pc.SetBitfield(make([]bool, len(tf.PieceHashes)))
@@ -581,5 +612,80 @@ func TestChokeSentOnlyOnChange(t *testing.T) {
 	unchoked, n := chokeStates(sps, 300*time.Millisecond)
 	if !unchoked[0] || n[0] != 1 {
 		t.Fatalf("unchoked=%v after %d Unchokes, want one Unchoke across ~15 rounds", unchoked[0], n[0])
+	}
+}
+
+var loopback = netip.MustParseAddr("127.0.0.1")
+
+// bannedIPs records what the manager reports through its ban hook.
+func bannedIPs(m *Manager) <-chan netip.Addr {
+	ch := make(chan netip.Addr, 8)
+	m.SetBanHook(func(ip netip.Addr) { ch <- ip })
+	return ch
+}
+
+// serveGarbage answers the next n requests with wrong bytes.
+func serveGarbage(sp *scriptedPeer, n int) {
+	for range n {
+		work, ok := sp.nextRequest(2 * time.Second)
+		if !ok {
+			sp.t.Fatal("no request to answer with garbage")
+		}
+		sp.send(peer.BuildPiece(uint32(work.Index), uint32(work.Begin), make([]byte, work.Length)))
+	}
+}
+
+func TestPeerBannedAfterThreeBadPieces(t *testing.T) {
+	tf, _ := oneBlockPieces(1)
+	pc, remote := newTCPScriptedPeer(t, tf)
+	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+	remote.send(&peer.Message{ID: peer.MsgUnchoke})
+	m := NewManager(tf, []*peer.PeerConnection{pc})
+	bans := bannedIPs(m)
+	startDownload(t, m)
+
+	serveGarbage(remote, 3) // the same piece fails three times
+	select {
+	case ip := <-bans:
+		if ip != loopback {
+			t.Fatalf("banned %v, want %v", ip, loopback)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer not banned after three bad pieces")
+	}
+	select {
+	case <-pc.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("banned peer still connected")
+	}
+	again, _ := newTCPScriptedPeer(t, tf)
+	if n := m.AddPeers([]*peer.PeerConnection{again}); n != 0 {
+		t.Fatal("a new connection from the banned address was accepted")
+	}
+}
+
+// A peer that sends a bad piece and leaves still gets the failure, so
+// reconnecting does not reset its count.
+func TestBanCountsContributorAfterDisconnect(t *testing.T) {
+	tf, _ := oneBlockPieces(1)
+	m := NewManager(tf, nil)
+	bans := bannedIPs(m)
+	startDownload(t, m)
+	waitFor(t, time.Second, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.downloading })
+	for range 3 {
+		pc, remote := newTCPScriptedPeer(t, tf)
+		remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+		remote.send(&peer.Message{ID: peer.MsgUnchoke})
+		if m.AddPeers([]*peer.PeerConnection{pc}) != 1 {
+			t.Fatal("connection rejected before the ban")
+		}
+		serveGarbage(remote, 1)
+		remote.conn.Close() // leaves, maybe before the hash check
+		<-pc.Done()
+	}
+	select {
+	case <-bans:
+	case <-time.After(2 * time.Second):
+		t.Fatal("contributor that disconnected was never banned")
 	}
 }
