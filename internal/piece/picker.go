@@ -20,10 +20,9 @@ const randomFirstPieces = 4
 
 // pieceState tracks the blocks of a piece that has been started.
 type pieceState struct {
-	requesters   [][]peerKey // per block: who it is requested from
-	received     []bool
-	nReceived    int
-	contributors []peerKey
+	requesters [][]peerKey // per block: who it is requested from
+	received   []bool
+	nReceived  int
 }
 
 // picker decides which blocks to request from which peer. It is not safe for
@@ -262,9 +261,6 @@ func (pk *picker) Received(key peerKey, blk Block) (accepted bool, others []peer
 	ps.requesters[b] = nil
 	ps.received[b] = true
 	ps.nReceived++
-	if !slices.Contains(ps.contributors, key) {
-		ps.contributors = append(ps.contributors, key)
-	}
 	return true, others, ps.nReceived == len(ps.received)
 }
 
@@ -307,14 +303,6 @@ func (pk *picker) unclaimed(i int) []Block {
 		}
 	}
 	return out
-}
-
-// Contributors returns the peers that supplied blocks of piece i.
-func (pk *picker) Contributors(i int) []peerKey {
-	if ps := pk.pieces[i]; ps != nil {
-		return slices.Clone(ps.contributors)
-	}
-	return nil
 }
 
 // PieceVerified marks piece i complete.

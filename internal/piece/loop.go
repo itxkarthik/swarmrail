@@ -2,6 +2,7 @@ package piece
 
 import (
 	"context"
+	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -47,9 +48,19 @@ type loopPeer struct {
 }
 
 type pieceDone struct {
-	index int
-	ok    bool  // hash matched
-	err   error // write failed; ends the download
+	index  int
+	ok     bool       // hash matched
+	err    error      // write failed; ends the download
+	blocks [][20]byte // per-block hashes, when the smart ban needs them
+}
+
+// suspect is a block of a failed piece that several peers supplied. Who
+// sent bad data is known only once the piece verifies: then each suspect
+// block is compared with the good one.
+type suspect struct {
+	block int
+	key   peerKey
+	hash  [20]byte
 }
 
 type wsClaim struct {
@@ -83,6 +94,8 @@ type loop struct {
 	peers    map[*peer.PeerConnection]*loopPeer
 	byKey    map[peerKey]*loopPeer
 	addrs    map[peerKey]netip.Addr // every peer ever attached, for bans after it leaves
+	senders  map[int][]peerKey      // per started piece: who supplied each block
+	suspects map[int][][]suspect    // per failed shared piece, one entry per failure, until it verifies
 	failures failureLedger
 	nextKey  peerKey
 	partial  map[int][]byte // piece buffers with some blocks received
@@ -107,6 +120,8 @@ func newLoop(m *Manager, pw *PieceWriter) *loop {
 		peers:     map[*peer.PeerConnection]*loopPeer{},
 		byKey:     map[peerKey]*loopPeer{},
 		addrs:     map[peerKey]netip.Addr{},
+		senders:   map[int][]peerKey{},
+		suspects:  map[int][][]suspect{},
 		nextKey:   1,
 		partial:   map[int][]byte{},
 	}
@@ -266,6 +281,10 @@ func (l *loop) accept(key peerKey, blk Block, data []byte) bool {
 		l.partial[blk.Piece] = buf
 	}
 	copy(buf[blk.Begin:], data)
+	if l.senders[blk.Piece] == nil {
+		l.senders[blk.Piece] = make([]peerKey, l.pk.numBlocks(blk.Piece))
+	}
+	l.senders[blk.Piece][blk.Begin/blockSize] = key
 	l.m.transferred.Add(uint64(blk.Length))
 	for _, k := range others {
 		if o := l.byKey[k]; o != nil {
@@ -318,17 +337,23 @@ func (l *loop) refill() {
 	}
 }
 
-// store hashes and writes a finished piece off the loop.
+// store hashes and writes a finished piece off the loop. Block hashes are
+// added when the piece fails, or verifies with suspects to judge.
 func (l *loop) store(i int, buf []byte) {
+	judging := len(l.suspects[i]) > 0
 	l.storing.Go(func() {
-		ok := l.m.verifyPiece(uint32(i), buf)
-		var err error
-		if ok {
-			err = l.pw.WritePiece(uint32(i), buf)
+		d := pieceDone{index: i, ok: l.m.verifyPiece(uint32(i), buf)}
+		if !d.ok || judging {
+			for begin := 0; begin < len(buf); begin += blockSize {
+				d.blocks = append(d.blocks, sha1.Sum(buf[begin:min(begin+blockSize, len(buf))]))
+			}
+		}
+		if d.ok {
+			d.err = l.pw.WritePiece(uint32(i), buf)
 		}
 		l.m.bufs.put(buf) // WritePiece copies to disk and keeps nothing
 		select {
-		case l.stored <- pieceDone{index: i, ok: ok, err: err}:
+		case l.stored <- d:
 		case <-l.stop:
 		}
 	})
@@ -338,29 +363,35 @@ func (l *loop) finish(d pieceDone) error {
 	if d.err != nil {
 		return d.err
 	}
+	senders := l.senders[d.index]
+	delete(l.senders, d.index)
 	if !d.ok {
-		// Every contributor gets a failure, connected or not; webseed keys
-		// have no address and are skipped.
-		var ips []netip.Addr
-		for _, k := range l.pk.Contributors(d.index) {
-			if ip, ok := l.addrs[k]; ok {
-				ips = append(ips, ip)
+		// A sole sender sent the bad data. With several, record who sent
+		// what and judge once the piece verifies (smart ban), so an honest
+		// peer sharing a piece with an attacker is not blamed.
+		if keys := slices.Compact(slices.Sorted(slices.Values(senders))); len(keys) == 1 {
+			l.strike(keys)
+		} else {
+			round := make([]suspect, 0, len(senders))
+			for b, k := range senders {
+				round = append(round, suspect{block: b, key: k, hash: d.blocks[b]})
 			}
-		}
-		slices.SortFunc(ips, netip.Addr.Compare)
-		for _, ip := range l.failures.Failed(slices.Compact(ips)) {
-			fmt.Fprintf(l.m.logWriter, "\nBanning %v: %d bad pieces\n", ip, banAfterFailures)
-			l.m.ban(ip)
-			for _, lp := range l.peers {
-				if lp.addr == ip {
-					lp.pc.Close() // its close event cleans up
-				}
-			}
+			l.suspects[d.index] = append(l.suspects[d.index], round)
 		}
 		l.pk.PieceFailed(d.index)
 		l.refill()
 		return nil
 	}
+	for _, round := range l.suspects[d.index] { // each failure counts once
+		var guilty []peerKey
+		for _, s := range round {
+			if s.hash != d.blocks[s.block] {
+				guilty = append(guilty, s.key)
+			}
+		}
+		l.strike(guilty)
+	}
+	delete(l.suspects, d.index)
 	l.pk.PieceVerified(d.index)
 	l.m.markCompleted(uint32(d.index))
 	l.m.sessionDownloaded.Add(l.m.sizeOfPiece(d.index))
@@ -378,6 +409,27 @@ func (l *loop) finish(d pieceDone) error {
 		l.lastSave = l.verified
 	}
 	return nil
+}
+
+// strike records one failure per IP among keys and bans IPs that reach
+// banAfterFailures. Webseed keys have no address and are skipped.
+func (l *loop) strike(keys []peerKey) {
+	var ips []netip.Addr
+	for _, k := range keys {
+		if ip, ok := l.addrs[k]; ok {
+			ips = append(ips, ip)
+		}
+	}
+	slices.SortFunc(ips, netip.Addr.Compare)
+	for _, ip := range l.failures.Failed(slices.Compact(ips)) {
+		fmt.Fprintf(l.m.logWriter, "\nBanning %v: %d bad pieces\n", ip, banAfterFailures)
+		l.m.ban(ip)
+		for _, lp := range l.peers {
+			if lp.addr == ip {
+				lp.pc.Close() // its close event cleans up
+			}
+		}
+	}
 }
 
 // tick samples download rates, resizes request queues and releases the
