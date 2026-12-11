@@ -1,7 +1,6 @@
 package session
 
 import (
-	"cmp"
 	"net/netip"
 	"slices"
 	"sync"
@@ -15,6 +14,9 @@ const (
 	disconnectRetry = 30 * time.Second
 	firstFailRetry  = 30 * time.Second
 	maxRetry        = 30 * time.Minute
+	// stableConnection is how long a connection must last before its drop
+	// counts as a normal disconnect rather than a failure.
+	stableConnection = time.Minute
 )
 
 type addrState uint8
@@ -31,6 +33,7 @@ type addrEntry struct {
 	failures int
 	due      time.Time // earliest next dial while idle
 	lastTry  time.Time // zero if never dialled
+	since    time.Time // when the current connection started
 }
 
 // AddrBook remembers every peer address we have heard of and decides which
@@ -82,7 +85,7 @@ func (b *AddrBook) Candidates(limit int) []netip.AddrPort {
 		if c := b.entries[x].lastTry.Compare(b.entries[y].lastTry); c != 0 {
 			return c
 		}
-		return cmp.Compare(x.String(), y.String()) // stable order for equal times
+		return x.Compare(y) // stable order for equal times
 	})
 	if len(due) > limit {
 		due = due[:limit]
@@ -97,16 +100,22 @@ func (b *AddrBook) Candidates(limit int) []netip.AddrPort {
 
 // Connected records a successful dial.
 func (b *AddrBook) Connected(ap netip.AddrPort) {
-	b.update(ap, func(e *addrEntry, _ time.Time) {
+	b.update(ap, func(e *addrEntry, now time.Time) {
 		e.state = stateConnected
-		e.failures = 0
+		e.since = now
 	})
 }
 
-// Disconnected records that a connection ended; it is retried after
-// disconnectRetry.
+// Disconnected records that a connection ended. One that lasted
+// stableConnection is retried after disconnectRetry; a shorter one (a full
+// peer hanging up on us) backs off like a failed dial.
 func (b *AddrBook) Disconnected(ap netip.AddrPort) {
 	b.update(ap, func(e *addrEntry, now time.Time) {
+		if now.Sub(e.since) < stableConnection {
+			e.backOff(now)
+			return
+		}
+		e.failures = 0
 		e.state = stateIdle
 		e.due = now.Add(disconnectRetry)
 	})
@@ -114,15 +123,17 @@ func (b *AddrBook) Disconnected(ap netip.AddrPort) {
 
 // Failed records a failed dial and backs the address off.
 func (b *AddrBook) Failed(ap netip.AddrPort) {
-	b.update(ap, func(e *addrEntry, now time.Time) {
-		e.failures++
-		wait := maxRetry
-		if shift := e.failures - 1; shift < 16 { // 30 s << 16 is far past the cap
-			wait = min(firstFailRetry<<shift, maxRetry)
-		}
-		e.state = stateIdle
-		e.due = now.Add(wait)
-	})
+	b.update(ap, (*addrEntry).backOff)
+}
+
+func (e *addrEntry) backOff(now time.Time) {
+	e.failures++
+	wait := maxRetry
+	if shift := e.failures - 1; shift < 16 { // 30 s << 16 is far past the cap
+		wait = min(firstFailRetry<<shift, maxRetry)
+	}
+	e.state = stateIdle
+	e.due = now.Add(wait)
 }
 
 // Ban stops an address from ever being dialled again, e.g. our own.

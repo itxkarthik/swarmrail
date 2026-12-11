@@ -103,6 +103,7 @@ func TestAddrBookConnectionResetsFailures(t *testing.T) {
 	}
 	book.Candidates(1)
 	book.Connected(addrA)
+	clock.advance(stableConnection)
 	book.Disconnected(addrA)
 	clock.advance(30 * time.Second)
 	book.Candidates(1)
@@ -159,5 +160,19 @@ func TestAddrBookCandidatesLeastRecentlyTriedFirst(t *testing.T) {
 	clock.advance(time.Hour)
 	if got := book.Candidates(2); !slices.Equal(got, []netip.AddrPort{b, addrA}) {
 		t.Fatalf("Candidates = %v, want [B A] (never-tried first)", got)
+	}
+}
+
+// A peer that accepts us and then hangs up (often because it is full) must
+// back off like a failed dial, not be retried every 30 s forever.
+func TestAddrBookShortConnectionBacksOff(t *testing.T) {
+	book, clock := newTestBook()
+	book.Add([]netip.AddrPort{addrA})
+	book.Candidates(1)
+	for _, wait := range []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second} {
+		book.Connected(addrA)
+		clock.advance(time.Second)
+		book.Disconnected(addrA)
+		dueAfter(t, book, clock, wait)
 	}
 }

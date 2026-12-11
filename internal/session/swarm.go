@@ -40,7 +40,7 @@ type Swarm struct {
 
 // NewSwarm returns a Swarm that is idle until Run.
 func NewSwarm(book *AddrBook, m *piece.Manager, dial DialFunc) *Swarm {
-	return &Swarm{book: book, m: m, dial: dial, tick: 15 * time.Second, wake: make(chan struct{}, 1)}
+	return &Swarm{book: book, m: m, dial: dial, tick: 5 * time.Second, wake: make(chan struct{}, 1)}
 }
 
 // Add records addresses (from a tracker reply, say) and wakes the loop.
