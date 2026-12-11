@@ -425,7 +425,7 @@ func TestConnectToPeersRejectsSelfConnection(t *testing.T) {
 	if len(connections) != 0 {
 		t.Fatal("connection to ourselves was accepted")
 	}
-	if len(report.Failures) != 1 || !errors.Is(report.Failures[0].Err, errSelfConnection) {
+	if len(report.Failures) != 1 || !errors.Is(report.Failures[0].Err, ErrSelfConnection) {
 		t.Fatalf("failures = %+v, want one self-connection failure", report.Failures)
 	}
 }
