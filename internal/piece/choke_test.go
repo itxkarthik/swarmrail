@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -725,50 +726,75 @@ func TestBannedPeerNotAttached(t *testing.T) {
 	}
 }
 
-// An attacker that slips bad blocks into pieces an honest peer also served
-// must be the only one banned (#27 smart ban). Each round the attacker wins
-// block 0 with zeros and the honest peer supplies block 1, so the piece
-// fails three times; then the honest peer serves it all and it verifies.
+// An attacker that spoils a block of every piece it shares with an honest
+// peer must be the only one banned (#27 smart ban), and must not stall the
+// download: after a shared failure a piece goes to one source at a time, so
+// either the honest peer completes it (and the attacker is judged) or the
+// attacker fails it alone.
 func TestSmartBanBlamesOnlyTheBadBlockSender(t *testing.T) {
-	tf, payload := twoBlockTorrent()
+	payload := patterned(banAfterFailures * 2 * blockSize)
+	hashes := make([][20]byte, banAfterFailures)
+	for i := range hashes {
+		hashes[i] = sha1.Sum(payload[i*2*blockSize : (i+1)*2*blockSize])
+	}
+	tf := &torrent.TorrentFile{Name: "ban.bin", Length: int64(len(payload)), PieceLength: 2 * blockSize, PieceHashes: hashes}
 	pcA, honest := newTCPScriptedPeerFrom(t, tf, "127.0.0.1")
 	pcB, attacker := newTCPScriptedPeerFrom(t, tf, "127.0.0.2")
 	for _, sp := range []*scriptedPeer{honest, attacker} {
-		sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+		sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0xE0}})
 		sp.send(&peer.Message{ID: peer.MsgUnchoke})
 	}
 	m := NewManager(tf, []*peer.PeerConnection{pcA, pcB})
+	m.requestTimeout = 100 * time.Millisecond
 	bans := bannedIPs(m)
-	dir, done := startDownload(t, m)
-
-	block0 := peer.PieceWork{Index: 0, Begin: 0, Length: blockSize}
-	block1 := peer.PieceWork{Index: 0, Begin: blockSize, Length: blockSize}
-	drain := func() { // endgame: both peers are asked for both blocks
-		for _, sp := range []*scriptedPeer{honest, attacker} {
-			for range 2 {
-				if _, ok := sp.nextRequest(2 * time.Second); !ok {
-					t.Fatal("missing request")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	t.Cleanup(func() { close(stop); wg.Wait() })
+	respond := func(sp *scriptedPeer, answer func(peer.PieceWork) (data []byte, delay time.Duration, ok bool)) {
+		var mu sync.Mutex
+		write := func(w peer.PieceWork, data []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			_ = peer.WriteMessage(sp.conn, peer.BuildPiece(uint32(w.Index), uint32(w.Begin), data)) // conn may be closed
+		}
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case w := <-sp.requests:
+					if data, delay, ok := answer(w); ok {
+						wg.Go(func() {
+							select {
+							case <-time.After(delay):
+								write(w, data)
+							case <-stop:
+							}
+						})
+					}
 				}
 			}
+		})
+	}
+	respond(honest, func(w peer.PieceWork) ([]byte, time.Duration, bool) {
+		delay := time.Duration(0)
+		if w.Begin == 0 {
+			delay = 30 * time.Millisecond // loses block 0 to the attacker when both are asked
 		}
-	}
-	for range 3 {
-		drain()
-		attacker.send(peer.BuildPiece(0, 0, make([]byte, blockSize)))
-		<-honest.cancels // block 0 was taken from the attacker
-		honest.serve(block1, payload)
-	}
-	drain()
-	honest.serve(block0, payload)
-	honest.serve(block1, payload)
+		off := w.Index*2*blockSize + w.Begin
+		return payload[off : off+w.Length], delay, true
+	})
+	respond(attacker, func(w peer.PieceWork) ([]byte, time.Duration, bool) {
+		return make([]byte, w.Length), 0, w.Begin == 0 // spoils block 0, ignores block 1
+	})
+	dir, done := startDownload(t, m)
 	waitDownload(t, done, dir, tf, payload)
-
 	select {
 	case ip := <-bans:
 		if ip != netip.MustParseAddr("127.0.0.2") {
 			t.Fatalf("banned %v, want only the attacker 127.0.0.2", ip)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Second):
 		t.Fatal("attacker not banned")
 	}
 	select {
