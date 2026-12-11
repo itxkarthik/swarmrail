@@ -827,3 +827,33 @@ func TestUploadQueueToleratesDeepPipelines(t *testing.T) {
 		t.Fatal("peer with 500 outstanding requests was disconnected")
 	}
 }
+
+// Upload traffic is the connection's own business; the owner only hears
+// about what it acts on, so a request flood cannot clog its channel.
+func TestEventsSkipUploadTraffic(t *testing.T) {
+	pc, server := startUploader(t, func(PieceWork) ([]byte, bool) { return []byte("data"), true })
+	events := make(chan Event, 16)
+	if !pc.AttachEvents(events, make(chan struct{})) {
+		t.Fatal("attach refused")
+	}
+	go func() {
+		for {
+			if _, err := ReadMessage(server); err != nil {
+				return
+			}
+		}
+	}()
+	for _, msg := range []*Message{BuildRequest(0, 0, 4), buildCancel(0, 0, 4), {ID: 20, Payload: []byte{0}}, BuildHave(1)} {
+		if err := WriteMessage(server, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case ev := <-events:
+		if ev.Msg == nil || ev.Msg.ID != MsgHave {
+			t.Fatalf("first event = %+v, want the Have", ev.Msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no event")
+	}
+}
