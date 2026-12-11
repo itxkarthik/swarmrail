@@ -202,7 +202,8 @@ func TestAddPeersRejectsDuplicatePeerID(t *testing.T) {
 	if added := m.AddPeers([]*peer.PeerConnection{first, second}); added != 1 {
 		t.Fatalf("AddPeers() = %d, want one unique peer", added)
 	}
-	defer first.Close()
+	first.Close()
+	second.Close()
 }
 
 func TestAddPeersRejectsDuplicateEndpoint(t *testing.T) {
@@ -217,8 +218,9 @@ func TestAddPeersRejectsDuplicateEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { conn.Close() })
-		return peer.NewPeerConnection(conn, [20]byte{id})
+		pc := peer.NewPeerConnection(conn, [20]byte{id})
+		t.Cleanup(pc.Close)
+		return pc
 	}
 	first, second := dial(1), dial(2)
 	m := NewManager(&torrent.TorrentFile{Name: "dupe", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
@@ -615,8 +617,9 @@ func TestWebseedWorkerWaitsWhilePiecesInProgress(t *testing.T) {
 func pipePeer(t *testing.T, id [20]byte) *peer.PeerConnection {
 	t.Helper()
 	client, server := net.Pipe()
-	t.Cleanup(func() { client.Close(); server.Close() })
-	return peer.NewPeerConnection(client, id)
+	pc := peer.NewPeerConnection(client, id)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	return pc
 }
 
 func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
