@@ -58,13 +58,69 @@ func countSetBits(bits []bool) int {
 	return n
 }
 
-// ConnectToPeersWithContext cancels outstanding dials and handshakes when ctx
-// ends, which is required for periodic discovery shutdown.
-//
-// localBitfield, if not nil, is called once per connection right after the
-// handshake; a non-nil result is written as the first message (BEP 3).
-// Interested is not sent here: the download worker sends it once the remote
-// shows a piece we lack.
+// DialError reports which stage of an outbound connection failed.
+type DialError struct {
+	Stage string // "dial", "handshake" or "initial message"
+	Err   error
+}
+
+func (e *DialError) Error() string { return e.Stage + ": " + e.Err.Error() }
+func (e *DialError) Unwrap() error { return e.Err }
+
+// Dial connects to one peer, performs the handshake, sends localBitfield's
+// message first when it returns one (BEP 3), and waits briefly for the
+// peer's bitfield or Have. Failures are *DialError; a peer that answers with
+// our own ID fails with ErrSelfConnection. Dial cancels promptly with ctx.
+func Dial(ctx context.Context, tf *torrent.TorrentFile, ap netip.AddrPort, localPeerID [20]byte, localBitfield func() *Message) (*PeerConnection, error) {
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", ap.String())
+	if err != nil {
+		return nil, &DialError{"dial", err}
+	}
+
+	stopCancel := context.AfterFunc(ctx, func() { conn.Close() })
+	remoteID, err := Handshake(conn, tf.InfoHash, localPeerID)
+	cancelStopped := stopCancel()
+	if err != nil {
+		conn.Close()
+		return nil, &DialError{"handshake", err}
+	}
+	if !cancelStopped && ctx.Err() != nil {
+		conn.Close()
+		return nil, &DialError{"handshake", ctx.Err()}
+	}
+	if remoteID == localPeerID {
+		conn.Close()
+		return nil, &DialError{"handshake", ErrSelfConnection}
+	}
+
+	// Configure before starting so the remote's bitfield cannot race with
+	// initialisation.
+	pc := NewPeerConnection(conn, remoteID)
+	pc.ConfigureTorrent(len(tf.PieceHashes), tf.PieceLength, tf.Length)
+	pc.SetBitfield(make([]bool, len(tf.PieceHashes)))
+	var first *Message
+	if localBitfield != nil {
+		first = localBitfield()
+	}
+	pc.Start(first)
+
+	// BEP 3 peers with no pieces may send neither bitfield nor Have, so a
+	// timeout is not an error: availability is learned from later Haves.
+	select {
+	case <-pc.StateChanged():
+	case <-time.After(10 * time.Second):
+	case <-pc.Done():
+		return nil, &DialError{"initial message", fmt.Errorf("connection closed")}
+	case <-ctx.Done():
+		pc.Close()
+		return nil, &DialError{"initial message", ctx.Err()}
+	}
+	return pc, nil
+}
+
+// ConnectToPeersWithContext dials every peer concurrently with Dial and
+// returns the connections that succeeded once all attempts have finished.
 func ConnectToPeersWithContext(ctx context.Context, tf *torrent.TorrentFile, peers []netip.AddrPort, localPeerID [20]byte, localBitfield func() *Message) ([]*PeerConnection, ConnectReport) {
 	var (
 		mu          sync.Mutex
@@ -72,83 +128,27 @@ func ConnectToPeersWithContext(ctx context.Context, tf *torrent.TorrentFile, pee
 		wg          sync.WaitGroup
 		report      = ConnectReport{Attempted: len(peers)}
 	)
-	recordFailure := func(address, stage string, err error) {
-		mu.Lock()
-		report.Failures = append(report.Failures, ConnectFailure{Address: address, Stage: stage, Err: err})
-		mu.Unlock()
-	}
-
 	for _, p := range peers {
 		wg.Go(func() {
-			// TCP connect with timeout
-			addr := p.String()
-			dialer := net.Dialer{Timeout: 10 * time.Second}
-			conn, err := dialer.DialContext(ctx, "tcp", addr)
-			if err != nil {
-				recordFailure(addr, "dial", err)
+			pc, err := Dial(ctx, tf, p, localPeerID, localBitfield)
+			mu.Lock()
+			defer mu.Unlock()
+			var dialErr *DialError
+			if errors.As(err, &dialErr) {
+				if dialErr.Stage != "dial" {
+					report.Dialed++
+				}
+				if dialErr.Stage == "initial message" {
+					report.Handshaken++
+				}
+				report.Failures = append(report.Failures, ConnectFailure{Address: p.String(), Stage: dialErr.Stage, Err: dialErr.Err})
 				return
 			}
-			mu.Lock()
 			report.Dialed++
-			mu.Unlock()
-
-			// BitTorrent handshake
-			stopCancel := context.AfterFunc(ctx, func() { conn.Close() })
-			remoteID, err := Handshake(conn, tf.InfoHash, localPeerID)
-			cancelStopped := stopCancel()
-			if err != nil {
-				conn.Close()
-				recordFailure(addr, "handshake", err)
-				return
-			}
-			if !cancelStopped && ctx.Err() != nil {
-				conn.Close()
-				recordFailure(addr, "handshake", ctx.Err())
-				return
-			}
-			mu.Lock()
 			report.Handshaken++
-			mu.Unlock()
-
-			if remoteID == localPeerID {
-				conn.Close()
-				recordFailure(addr, "handshake", ErrSelfConnection)
-				return
-			}
-
-			// Configure before starting so the remote's bitfield cannot race
-			// with initialisation.
-			pc := NewPeerConnection(conn, remoteID)
-			pc.ConfigureTorrent(len(tf.PieceHashes), tf.PieceLength, tf.Length)
-			pc.SetBitfield(make([]bool, len(tf.PieceHashes)))
-			var first *Message
-			if localBitfield != nil {
-				first = localBitfield()
-			}
-			pc.Start(first)
-
-			// Wait briefly for the peer's initial bitfield or Have. BEP 3 peers
-			// with no pieces may send neither, so a timeout is not an error.
-			select {
-			case <-pc.StateChanged():
-			case <-time.After(10 * time.Second):
-				// No bitfield is valid; continue and learn availability from Have.
-			case <-pc.Done():
-				recordFailure(addr, "initial message", fmt.Errorf("connection closed"))
-				return
-			case <-ctx.Done():
-				pc.Close()
-				recordFailure(addr, "initial message", ctx.Err())
-				return
-			}
-
-			// Add to connections (thread-safe)
-			mu.Lock()
 			connections = append(connections, pc)
-			mu.Unlock()
 		})
 	}
-
 	wg.Wait()
 	return connections, report
 }
