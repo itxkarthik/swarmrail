@@ -51,18 +51,21 @@ type AnnounceRequest struct {
 }
 
 type AnnounceResponse struct {
-	Peers     []netip.AddrPort
-	Interval  time.Duration
-	TrackerID string // "tracker id", to echo on later announces
-	Warning   string // "warning message", sanitised for display
+	Peers    []netip.AddrPort
+	Interval time.Duration
+	// MinInterval is the tracker's "min interval": never announce sooner.
+	MinInterval time.Duration
+	TrackerID   string // "tracker id", to echo on later announces
+	Warning     string // "warning message", sanitised for display
 }
 
 // AnnounceResult records the outcome of one tracker announce.
 type AnnounceResult struct {
-	URL      string
-	Peers    []netip.AddrPort
-	Interval time.Duration
-	Err      error
+	URL         string
+	Peers       []netip.AddrPort
+	Interval    time.Duration
+	MinInterval time.Duration
+	Err         error
 }
 
 type DiscoveryResult struct {
@@ -100,7 +103,7 @@ func Discover(ctx context.Context, announceURLs []string, request AnnounceReques
 			response, err := announceOne(ctx, announceURL, request)
 			resultsCh <- indexedResult{
 				index:  i,
-				result: AnnounceResult{URL: announceURL, Peers: response.Peers, Interval: response.Interval, Err: err},
+				result: AnnounceResult{URL: announceURL, Peers: response.Peers, Interval: response.Interval, MinInterval: response.MinInterval, Err: err},
 			}
 		}()
 	}

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
@@ -230,5 +231,17 @@ func TestParseHTTPResponseUnmapsIPv4InIPv6(t *testing.T) {
 	want := []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:6881")}
 	if !slices.Equal(resp.Peers, want) {
 		t.Fatalf("peers = %v, want %v", resp.Peers, want)
+	}
+}
+
+// "min interval" is kept on its own so callers that announce early (e.g.
+// with no peers) can still respect the tracker's floor.
+func TestParseHTTPResponseKeepsMinInterval(t *testing.T) {
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{"interval": int64(1800), "min interval": int64(900), "peers": ""}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Interval != 30*time.Minute || resp.MinInterval != 15*time.Minute {
+		t.Fatalf("Interval = %s, MinInterval = %s; want 30m, 15m", resp.Interval, resp.MinInterval)
 	}
 }
