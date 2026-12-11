@@ -130,7 +130,7 @@ func (l *PeerListener) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if remoteID == l.peerID {
-		l.reject(conn, errors.New("self connection"))
+		l.reject(conn, peer.ErrSelfConnection)
 		return
 	}
 	connection := peer.NewInboundPeerConnection(conn, remoteID)

@@ -15,7 +15,8 @@ import (
 
 const peerIDPrefix = "-SR0001-"
 
-var errSelfConnection = errors.New("connected to ourselves")
+// ErrSelfConnection means the remote peer sent our own peer ID.
+var ErrSelfConnection = errors.New("connected to ourselves")
 
 // ConnectFailure records where an outbound peer connection failed.
 type ConnectFailure struct {
@@ -111,7 +112,7 @@ func ConnectToPeersWithContext(ctx context.Context, tf *torrent.TorrentFile, pee
 
 			if remoteID == localPeerID {
 				conn.Close()
-				recordFailure(addr, "handshake", errSelfConnection)
+				recordFailure(addr, "handshake", ErrSelfConnection)
 				return
 			}
 
