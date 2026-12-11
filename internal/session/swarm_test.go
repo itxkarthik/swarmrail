@@ -237,3 +237,27 @@ func TestSwarmBacksOffDuplicatePeer(t *testing.T) {
 		t.Fatalf("dials = %d after 62 s, want 2 (second retry waits 60 s)", n)
 	}
 }
+
+// A dial that completes just as inbound peers fill the cap is not the
+// peer's fault: it is retried as soon as there is room, without backoff.
+func TestSwarmRetriesAtCapWithoutBackoff(t *testing.T) {
+	a := addrN(1)
+	var dials atomic.Int32
+	var fillers []*peer.PeerConnection
+	var m *piece.Manager
+	s, m, _ := newTestSwarm(t, func(_ context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
+		if dials.Add(1) == 1 { // inbound peers fill the cap during our dial
+			for i := range maxPeers {
+				fillers = append(fillers, pipeConn(t, addrN(1000+i)))
+			}
+			m.AddPeers(fillers)
+		}
+		return pipeConn(t, ap), nil
+	})
+	s.Add([]netip.AddrPort{a})
+	runSwarm(t, s)
+	eventually(t, "the rejected first dial", func() bool { return dials.Load() == 1 && m.PeerCount() == maxPeers })
+	time.Sleep(50 * time.Millisecond)
+	fillers[0].Close() // room again; the clock does not move
+	eventually(t, "a redial without backoff", func() bool { return dials.Load() == 2 })
+}
