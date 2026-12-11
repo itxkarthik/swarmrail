@@ -30,7 +30,6 @@ const (
 )
 
 type announcePeersFunc func(context.Context) ([]netip.AddrPort, error)
-type connectPeersFunc func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport)
 
 // announceToTracker announces to every tracker concurrently and combines their peers.
 // When quiet is true, per-tracker diagnostics are not printed to stderr.
@@ -76,15 +75,10 @@ func isComplete(m *piece.Manager) bool {
 	return piece.CountCompleted(m.Completed()) == m.TotalPieces()
 }
 
-// discoverPeerConnections performs a fast discovery pass and, when requested,
-// one slower fallback pass if none of the first peers can be connected.
-func discoverPeerConnections(
-	parent context.Context,
-	allowFallback bool,
-	announce announcePeersFunc,
-	connect connectPeersFunc,
-	setStatus func(string),
-) ([]netip.AddrPort, []*peer.PeerConnection, peer.ConnectReport, error) {
+// discoverPeers performs a fast announce and, when allowFallback is set and
+// it found no peers, one slower retry. Dials stream through the swarm, so
+// "no peers at all" is the only failure the retry can still fix.
+func discoverPeers(parent context.Context, allowFallback bool, announce announcePeersFunc, setStatus func(string)) ([]netip.AddrPort, error) {
 	announceAttempt := func(timeout time.Duration) ([]netip.AddrPort, error) {
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
@@ -93,39 +87,27 @@ func discoverPeerConnections(
 
 	setStatus("Connecting trackers...")
 	peers, firstErr := announceAttempt(trackerDiscoveryTimeout)
-	connections, report := connectDiscoveredPeers(peers, connect, setStatus)
-	if len(connections) > 0 || !allowFallback {
-		return peers, connections, report, firstErr
+	if len(peers) > 0 || !allowFallback {
+		return peers, firstErr
 	}
-
 	setStatus("Retrying trackers with extended timeout...")
-	retryPeers, retryErr := announceAttempt(trackerFallbackTimeout)
-	peers = tracker.MergePeers(peers, retryPeers)
-	connections, retryReport := connectDiscoveredPeers(peers, connect, setStatus)
-	report = mergeConnectReports(report, retryReport)
+	peers, retryErr := announceAttempt(trackerFallbackTimeout)
 	if len(peers) > 0 {
-		return peers, connections, report, nil
+		return peers, nil
 	}
-	return peers, connections, report, errors.Join(firstErr, retryErr)
+	return peers, errors.Join(firstErr, retryErr)
 }
 
-func connectDiscoveredPeers(peers []netip.AddrPort, connect connectPeersFunc, setStatus func(string)) ([]*peer.PeerConnection, peer.ConnectReport) {
-	if len(peers) == 0 {
-		return nil, peer.ConnectReport{}
-	}
-	setStatus(fmt.Sprintf("Connecting to %d peers...", len(peers)))
-	return connect(peers)
-}
-
-func mergeConnectReports(reports ...peer.ConnectReport) peer.ConnectReport {
-	var merged peer.ConnectReport
-	for _, report := range reports {
-		merged.Attempted += report.Attempted
-		merged.Dialed += report.Dialed
-		merged.Handshaken += report.Handshaken
-		merged.Failures = append(merged.Failures, report.Failures...)
-	}
-	return merged
+// startSwarm runs a dial loop for m until the returned stop is called; stop
+// waits for in-flight dials.
+func startSwarm(ctx context.Context, tf *torrent.TorrentFile, m *piece.Manager, peerID [20]byte) (*session.Swarm, func()) {
+	swarm := session.NewSwarm(session.NewAddrBook(time.Now), m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
+		return peer.Dial(ctx, tf, ap, peerID, m.BitfieldMessage)
+	})
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { swarm.Run(ctx); close(done) }()
+	return swarm, func() { cancel(); <-done }
 }
 
 func run() error {
@@ -209,16 +191,21 @@ func run() error {
 		return runTUIFlow(ctx, m, statePath, outputPath, tf, peerID, announcePort, peerListener)
 	}
 
-	var (
-		peers           []netip.AddrPort
-		connections     []*peer.PeerConnection
-		connectReport   peer.ConnectReport
-		announceResults []tracker.AnnounceResult
-	)
+	if len(tf.AnnounceList) == 0 && len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 {
+		return fmt.Errorf("torrent has no tracker announce URL or webseed URL")
+	}
+	// Deferred cleanup runs in reverse: stop reannouncing, stop dialling,
+	// close peers, then (BEP 3) tell trackers we are leaving.
+	defer sendTrackerEvent(ctx, tf, m, peerID, announcePort, tracker.EventStopped, false)
+	defer closePeerConnections(m.Peers)
+	swarm, stopSwarm := startSwarm(ctx, tf, m, peerID)
+	defer stopSwarm()
+
+	var announceResults []tracker.AnnounceResult
 	if len(tf.AnnounceList) > 0 {
 		fmt.Fprintf(os.Stderr, "  primary: %s\n", tf.Announce)
 		announceEvent := tracker.EventStarted
-		peers, connections, connectReport, err = discoverPeerConnections(
+		peers, err := discoverPeers(
 			ctx,
 			len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0,
 			func(ctx context.Context) ([]netip.AddrPort, error) {
@@ -236,9 +223,6 @@ func run() error {
 				announceResults = session.MergeAnnounceResults(announceResults, discovery.Results)
 				return discovery.Peers, announceErr
 			},
-			func(discovered []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
-				return peer.ConnectToPeersWithContext(ctx, tf, discovered, peerID, m.BitfieldMessage)
-			},
 			func(status string) { fmt.Println(status) },
 		)
 		if err != nil && len(peers) == 0 {
@@ -248,22 +232,9 @@ func run() error {
 				fmt.Fprintf(os.Stderr, "Warning: tracker announce failed; falling back to webseeds: %v\n", err)
 			}
 		}
-	} else if len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 {
-		return fmt.Errorf("torrent has no tracker announce URL or webseed URL")
+		fmt.Printf("Got %d peers from tracker\n", len(peers))
+		swarm.Add(peers)
 	}
-	// BEP 3: tell trackers we are leaving so they stop handing out our
-	// address. Deferred before the reannounce loop's cleanup so that loop
-	// has stopped by the time this runs.
-	defer sendTrackerEvent(ctx, tf, m, peerID, announcePort, tracker.EventStopped, false)
-	fmt.Printf("Got %d peers from tracker\n", len(peers))
-
-	fmt.Printf("Connected to %d peers\n", len(connections))
-	if len(connections) == 0 && len(peers) > 0 {
-		fmt.Fprintf(os.Stderr, "Peer connection summary: %d dialed, %d handshaken, %d usable\n",
-			connectReport.Dialed, connectReport.Handshaken, len(connections))
-	}
-	m.AddPeers(connections)
-	defer closePeerConnections(m.Peers)
 
 	var cancelReannounce context.CancelFunc
 	var reannounceDone chan struct{}
@@ -278,11 +249,11 @@ func run() error {
 				PeerID:         peerID,
 				Port:           announcePort,
 				Manager:        m,
-				InitialPeers:   peers,
 				InitialResults: announceResults,
 				Announce: func(ctx context.Context, request tracker.AnnounceRequest) (tracker.DiscoveryResult, error) {
 					return announceToTracker(ctx, tf.AnnounceList, request, false)
 				},
+				AddPeers: swarm.Add,
 			})
 		}()
 		defer func() {
@@ -325,16 +296,19 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 		// the process cannot exit before shutdown finishes.
 		var downloadErr error
 		defer func() { workerResult <- downloadErr }()
+		defer sendTrackerEvent(ctx, tf, m, peerID, port, tracker.EventStopped, true)
+		defer closePeerConnections(m.Peers)
+		swarm, stopSwarm := startSwarm(ctx, tf, m, peerID)
+		defer stopSwarm()
+
 		var (
 			peers           []netip.AddrPort
-			connections     []*peer.PeerConnection
-			connectReport   peer.ConnectReport
 			announceErr     error
 			announceResults []tracker.AnnounceResult
 		)
 		if len(tf.AnnounceList) > 0 {
 			announceEvent := tracker.EventStarted
-			peers, connections, connectReport, announceErr = discoverPeerConnections(
+			peers, announceErr = discoverPeers(
 				ctx,
 				len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0,
 				func(ctx context.Context) ([]netip.AddrPort, error) {
@@ -354,29 +328,21 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 					announceResults = session.MergeAnnounceResults(announceResults, discovery.Results)
 					return discovery.Peers, err
 				},
-				func(discovered []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
-					return peer.ConnectToPeersWithContext(ctx, tf, discovered, peerID, m.BitfieldMessage)
-				},
 				m.SetStatus,
 			)
+			swarm.Add(peers)
 		}
 
-		if len(peers) == 0 && len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 && announceErr != nil {
-			m.SetStatus("Tracker discovery failed; waiting for inbound peers")
-		}
-
-		defer sendTrackerEvent(ctx, tf, m, peerID, port, tracker.EventStopped, true)
-		m.AddPeers(connections)
-		defer closePeerConnections(m.Peers)
-
-		if len(connections) == 0 && len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 {
-			m.SetStatus(fmt.Sprintf("Waiting for inbound peers (%d candidates, %d handshakes)", len(peers), connectReport.Handshaken))
-		}
-
-		if len(connections) == 0 {
+		hasWebseeds := len(tf.URLList) > 0 || len(tf.HTTPSeeds) > 0
+		switch {
+		case len(peers) > 0:
+			m.SetStatus(fmt.Sprintf("Connecting to %d peer(s)", len(peers)))
+		case hasWebseeds:
 			m.SetStatus(fmt.Sprintf("Downloading with %d webseed(s)", len(tf.URLList)+len(tf.HTTPSeeds)))
-		} else {
-			m.SetStatus(fmt.Sprintf("Downloading with %d peer(s)", len(connections)))
+		case announceErr != nil:
+			m.SetStatus("Tracker discovery failed; waiting for inbound peers")
+		default:
+			m.SetStatus("Waiting for inbound peers")
 		}
 
 		var cancelReannounce context.CancelFunc
@@ -392,12 +358,12 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 					PeerID:         peerID,
 					Port:           port,
 					Manager:        m,
-					InitialPeers:   peers,
 					InitialResults: announceResults,
 					Announce: func(ctx context.Context, request tracker.AnnounceRequest) (tracker.DiscoveryResult, error) {
 						return announceToTracker(ctx, tf.AnnounceList, request, true)
 					},
 					Controller: controller,
+					AddPeers:   swarm.Add,
 				})
 			}()
 			defer func() {

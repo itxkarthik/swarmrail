@@ -227,16 +227,11 @@ func TestConnectToPeersWithIDUsesAnnouncedPeerID(t *testing.T) {
 		Name:        "test.torrent",
 	}
 	addr := listener.Addr().(*net.TCPAddr)
-	connections, report := ConnectToPeersWithContext(context.Background(), tf, []netip.AddrPort{addr.AddrPort()}, announcedPeerID, nil)
-	defer func() {
-		for _, connection := range connections {
-			connection.Close()
-		}
-	}()
-
-	if len(connections) != 1 || report.Handshaken != 1 {
-		t.Fatalf("connections = %d, handshaken = %d; want 1, 1", len(connections), report.Handshaken)
+	pc, err := Dial(context.Background(), tf, addr.AddrPort(), announcedPeerID, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
+	defer pc.Close()
 	if got := <-receivedPeerID; got != announcedPeerID {
 		t.Fatalf("handshake peer ID = %q, want announced ID %q", got, announcedPeerID)
 	}
@@ -386,9 +381,8 @@ func TestConnectToPeersSendsBitfieldFirstAndNoInterested(t *testing.T) {
 	bitfield := func() *Message { return &Message{ID: MsgBitfield, Payload: []byte{0x80}} }
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	connections, _ := ConnectToPeersWithContext(ctx, tf, []netip.AddrPort{addr.AddrPort()}, [20]byte{8}, bitfield)
-	for _, c := range connections {
-		defer c.Close()
+	if pc, err := Dial(ctx, tf, addr.AddrPort(), [20]byte{8}, bitfield); err == nil {
+		defer pc.Close()
 	}
 
 	select {
@@ -421,12 +415,9 @@ func TestConnectToPeersRejectsSelfConnection(t *testing.T) {
 
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 1, Length: 1}
 	addr := listener.Addr().(*net.TCPAddr)
-	connections, report := ConnectToPeersWithContext(context.Background(), tf, []netip.AddrPort{addr.AddrPort()}, localID, nil)
-	if len(connections) != 0 {
-		t.Fatal("connection to ourselves was accepted")
-	}
-	if len(report.Failures) != 1 || !errors.Is(report.Failures[0].Err, ErrSelfConnection) {
-		t.Fatalf("failures = %+v, want one self-connection failure", report.Failures)
+	pc, err := Dial(context.Background(), tf, addr.AddrPort(), localID, nil)
+	if pc != nil || !errors.Is(err, ErrSelfConnection) {
+		t.Fatalf("Dial = %v, %v; want nil, ErrSelfConnection", pc, err)
 	}
 }
 
@@ -453,6 +444,11 @@ func TestGeneratePeerIDAlphabetUniform(t *testing.T) {
 
 // connectAll dials peers with a fresh peer ID and no bitfield.
 func connectAll(tf *torrent.TorrentFile, peers []netip.AddrPort) []*PeerConnection {
-	connections, _ := ConnectToPeersWithContext(context.Background(), tf, peers, GeneratePeerID(), nil)
+	var connections []*PeerConnection
+	for _, ap := range peers {
+		if pc, err := Dial(context.Background(), tf, ap, GeneratePeerID(), nil); err == nil {
+			connections = append(connections, pc)
+		}
+	}
 	return connections
 }

@@ -3,10 +3,10 @@ package session
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
@@ -30,60 +30,50 @@ func TestReannounceIntervalAppliesSafetyFloor(t *testing.T) {
 	}
 }
 
-func TestPeriodicReannounceAddsOnlyNewPeersAndUsesCurrentProgress(t *testing.T) {
+// Every reply goes to the swarm; the address book decides what is new, so
+// an address that dropped earlier can be dialled again.
+func TestReannounceFeedsEveryReplyToSwarm(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "test", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
 	m := piece.NewManager(tf, nil)
-	known := netip.MustParseAddrPort("127.0.0.1:6001")
-	newPeer := netip.MustParseAddrPort("127.0.0.2:6002")
+	a := netip.MustParseAddrPort("10.0.0.1:6881")
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	waits := 0
-	announceCalls := 0
-	connectCalls := 0
+	var fed [][]netip.AddrPort
 	config := Config{
 		Torrent:        tf,
 		Port:           6881,
 		Manager:        m,
-		InitialPeers:   []netip.AddrPort{known},
 		InitialResults: []tracker.AnnounceResult{{URL: "udp://tracker", Interval: time.Minute}},
 		Announce: func(_ context.Context, request tracker.AnnounceRequest) (tracker.DiscoveryResult, error) {
-			announceCalls++
 			if request.Event != tracker.EventNone || request.Downloaded != 0 || request.Left != 100 {
 				t.Fatalf("announce request = %#v", request)
 			}
 			return tracker.DiscoveryResult{
-				Peers:   []netip.AddrPort{known, newPeer},
+				Peers:   []netip.AddrPort{a},
 				Results: []tracker.AnnounceResult{{URL: "udp://tracker", Interval: 2 * time.Minute}},
 			}, nil
 		},
+		AddPeers: func(addrs []netip.AddrPort) { fed = append(fed, addrs) },
 	}
-	runPeriodicReannounceWith(
-		ctx, config,
-		func(candidates []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
-			connectCalls++
-			if len(candidates) != 1 || candidates[0] != newPeer {
-				t.Fatalf("connection candidates = %#v, want only new peer", candidates)
-			}
-			return []*peer.PeerConnection{}, peer.ConnectReport{Attempted: 1}
-		},
-		func(_ context.Context, interval time.Duration, _ <-chan struct{}) reannounceWake {
-			waits++
-			if waits == 1 {
-				if interval != time.Minute {
-					t.Fatalf("first interval = %s, want 1m", interval)
-				}
-				return wakePeriodic
-			}
-			if interval != 2*time.Minute {
-				t.Fatalf("next interval = %s, want 2m", interval)
-			}
-			cancel()
+	runPeriodicReannounceWith(ctx, config, func(_ context.Context, interval time.Duration, _ <-chan struct{}) reannounceWake {
+		waits++
+		want := 2 * time.Minute
+		if waits == 1 {
+			want = time.Minute
+		}
+		if interval != want {
+			t.Fatalf("wait %d interval = %s, want %s", waits, interval, want)
+		}
+		if waits == 3 {
 			return wakeStopped
-		},
-	)
+		}
+		return wakePeriodic
+	})
 
-	if announceCalls != 1 || connectCalls != 1 {
-		t.Fatalf("announce calls = %d, connect calls = %d; want 1, 1", announceCalls, connectCalls)
+	if !slices.EqualFunc(fed, [][]netip.AddrPort{{a}, {a}}, slices.Equal) {
+		t.Fatalf("AddPeers calls = %v, want [[%v] [%v]]", fed, a, a)
 	}
 }
 
@@ -101,8 +91,6 @@ func TestManualReannounceWakesPeriodicLoopImmediately(t *testing.T) {
 			announceCalls++
 			return tracker.DiscoveryResult{}, nil
 		},
-	}, func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
-		return nil, peer.ConnectReport{}
 	}, func(_ context.Context, interval time.Duration, requests <-chan struct{}) reannounceWake {
 		waits++
 		if waits == 1 {

@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
@@ -25,13 +24,13 @@ type Config struct {
 	PeerID         [20]byte
 	Port           uint16
 	Manager        *piece.Manager
-	InitialPeers   []netip.AddrPort
 	InitialResults []tracker.AnnounceResult
 	Announce       AnnounceFunc
 	Controller     *ReannounceController
+	// AddPeers receives every reannounce's peers, usually Swarm.Add.
+	AddPeers func([]netip.AddrPort)
 }
 
-type periodicConnectFunc func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport)
 type reannounceWake uint8
 
 const (
@@ -43,23 +42,10 @@ const (
 type reannounceWaitFunc func(context.Context, time.Duration, <-chan struct{}) reannounceWake
 
 func RunPeriodicReannounce(ctx context.Context, config Config) {
-	runPeriodicReannounceWith(
-		ctx, config,
-		func(peers []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
-			return peer.ConnectToPeersWithContext(ctx, config.Torrent, peers, config.PeerID, config.Manager.BitfieldMessage)
-		},
-		waitForReannounce,
-	)
+	runPeriodicReannounceWith(ctx, config, waitForReannounce)
 }
 
-func runPeriodicReannounceWith(
-	ctx context.Context,
-	config Config,
-	connect periodicConnectFunc,
-	wait reannounceWaitFunc,
-) {
-	known := make(map[netip.AddrPort]struct{}, len(config.InitialPeers))
-	markKnownPeers(known, config.InitialPeers)
+func runPeriodicReannounceWith(ctx context.Context, config Config, wait reannounceWaitFunc) {
 	interval := reannounceInterval(config.InitialResults)
 
 	for {
@@ -98,11 +84,8 @@ func runPeriodicReannounceWith(
 			interval = failedReannounceInterval
 		} else {
 			interval = reannounceInterval(discovery.Results)
-			newPeers := filterNewPeers(known, discovery.Peers)
-			if len(newPeers) > 0 {
-				config.Manager.SetStatus(fmt.Sprintf("Connecting to %d new peer(s)...", len(newPeers)))
-				connections, _ := connect(newPeers)
-				config.Manager.AddPeers(connections)
+			if config.AddPeers != nil && len(discovery.Peers) > 0 {
+				config.AddPeers(discovery.Peers)
 			}
 			if peerCount := len(config.Manager.Peers()); peerCount > 0 {
 				config.Manager.SetStatus(fmt.Sprintf("Downloading with %d peer(s)", peerCount))
@@ -153,23 +136,4 @@ func MergeAnnounceResults(existing, latest []tracker.AnnounceResult) []tracker.A
 		merged = append(merged, byURL[url])
 	}
 	return merged
-}
-
-func filterNewPeers(known map[netip.AddrPort]struct{}, candidates []netip.AddrPort) []netip.AddrPort {
-	newPeers := make([]netip.AddrPort, 0, len(candidates))
-	for _, candidate := range candidates {
-		key := candidate
-		if _, seen := known[key]; seen {
-			continue
-		}
-		known[key] = struct{}{}
-		newPeers = append(newPeers, candidate)
-	}
-	return newPeers
-}
-
-func markKnownPeers(known map[netip.AddrPort]struct{}, peers []netip.AddrPort) {
-	for _, candidate := range peers {
-		known[candidate] = struct{}{}
-	}
 }
