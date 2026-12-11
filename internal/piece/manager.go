@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -92,7 +93,7 @@ type Manager struct {
 
 // NewManager creates a Manager ready to start downloading.
 func NewManager(torrent *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager {
-	return &Manager{
+	m := &Manager{
 		totalPieces:    len(torrent.PieceHashes),
 		pieceLength:    uint64(torrent.PieceLength),
 		totalLength:    uint64(torrent.Length),
@@ -108,6 +109,24 @@ func NewManager(torrent *torrent.TorrentFile, peers []*peer.PeerConnection) *Man
 		webseedRetry:   time.Second,
 		logWriter:      os.Stderr,
 	}
+	for _, p := range peers {
+		if p != nil {
+			m.watchPeer(p)
+		}
+	}
+	return m
+}
+
+// watchPeer unregisters p once its connection closes, so the same peer can
+// reconnect and closed peers stop counting toward limits.
+func (m *Manager) watchPeer(p *peer.PeerConnection) {
+	go func() {
+		<-p.Done()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.peers = slices.DeleteFunc(m.peers, func(q *peer.PeerConnection) bool { return q == p })
+		m.notifyPieceEventLocked() // its pieces may now be wanted from others
+	}()
 }
 
 // Download runs the full download pipeline:
@@ -713,11 +732,11 @@ func (m *Manager) Status() string {
 	return m.status
 }
 
-// SetPeers replaces the active peer list.
-func (m *Manager) SetPeers(peers []*peer.PeerConnection) {
+// PeerCount returns how many open peer connections are registered.
+func (m *Manager) PeerCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.peers = peers
+	return len(m.peers)
 }
 
 // AddPeers appends newly discovered connections and starts workers immediately
@@ -763,6 +782,9 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 		return 0
 	}
 	m.peers = append(m.peers, valid...)
+	for _, p := range valid {
+		m.watchPeer(p)
+	}
 	ctx := m.downloadCtx
 	active := m.downloading && ctx != nil
 	m.mu.Unlock()

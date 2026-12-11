@@ -611,3 +611,50 @@ func TestWebseedWorkerWaitsWhilePiecesInProgress(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func pipePeer(t *testing.T, id [20]byte) *peer.PeerConnection {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close(); server.Close() })
+	return peer.NewPeerConnection(client, id)
+}
+
+func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func oneByteTorrent() *torrent.TorrentFile {
+	return &torrent.TorrentFile{Name: "x", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{{}}}
+}
+
+// A peer that drops and reconnects with the same peer ID must be accepted.
+func TestAddPeersAcceptsReconnectAfterClose(t *testing.T) {
+	m := NewManager(oneByteTorrent(), nil)
+	id := [20]byte{7}
+	first := pipePeer(t, id)
+	if m.AddPeers([]*peer.PeerConnection{first}) != 1 {
+		t.Fatal("first add rejected")
+	}
+	first.Close()
+	waitFor(t, time.Second, func() bool { return m.PeerCount() == 0 })
+	if got := m.AddPeers([]*peer.PeerConnection{pipePeer(t, id)}); got != 1 {
+		t.Fatalf("reconnect with same peer ID accepted %d, want 1", got)
+	}
+}
+
+func TestPeersOmitsClosedConnections(t *testing.T) {
+	m := NewManager(oneByteTorrent(), nil)
+	a, b := pipePeer(t, [20]byte{1}), pipePeer(t, [20]byte{2})
+	if m.AddPeers([]*peer.PeerConnection{a, b}) != 2 {
+		t.Fatal("adds rejected")
+	}
+	a.Close()
+	waitFor(t, time.Second, func() bool { return len(m.Peers()) == 1 })
+}
