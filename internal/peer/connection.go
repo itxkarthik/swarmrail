@@ -141,8 +141,9 @@ type Event struct {
 	Msg  *Message
 }
 
-// AttachEvents makes the connection forward every message the remote sends
-// (keep-alives excluded) to events after applying it, then one close event
+// AttachEvents makes the connection forward the messages the remote sends
+// to events after applying it (keep-alives, Request, Cancel and extension
+// messages excluded, as the connection handles them itself), then one close event
 // when the reader stops. Forwarding stops when done is closed, so an owner
 // that exits never strands the reader. Messages that arrived before the call
 // are not replayed: read Bitfield and PeerChoking afterwards. It returns
@@ -257,7 +258,11 @@ func (pc *PeerConnection) reader() {
 		case MsgHave:
 			pc.MarkPieceAvailable(binary.BigEndian.Uint32(msg.Payload))
 		}
-		// Unsupported extension messages need no action.
+		// Upload traffic (Request, Cancel) and extension messages stay here:
+		// a request flood must not clog the owner's shared channel.
+		if msg.ID == MsgRequest || msg.ID == MsgCancel || msg.ID > MsgCancel {
+			continue
+		}
 		if events, done := pc.owner(); events != nil {
 			select {
 			case events <- Event{Peer: pc, Msg: msg}:
