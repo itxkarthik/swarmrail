@@ -30,25 +30,17 @@ const (
 // us and is disconnected.
 const maxUploadQueue = 250
 
-// MaxPendingRequests caps the block requests a download worker keeps
-// outstanding on one connection. It also sizes the incoming channel, so the
-// reader can always hand over a requested block without blocking.
-const MaxPendingRequests = 32
-
 // PeerConnection manages a single peer's TCP connection with a reader/writer
 // goroutine pair. Supports both downloading (requesting blocks) and uploading
 // (responding to peer requests).
 type PeerConnection struct {
 	conn         net.Conn
 	peerID       [20]byte
-	peerChoking  atomic.Bool   // BEP 3 peer_choking: the remote is choking us
-	chokes       atomic.Uint64 // number of Choke messages received
-	amInterested atomic.Bool   // BEP 3 am_interested: we told the remote we want data
-	amChoking    atomic.Bool   // BEP 3 am_choking: we refuse the remote's requests
-	peerInterest atomic.Bool   // BEP 3 peer_interested: the remote wants our data
-	events       chan<- Event  // owner's events channel, or nil
-	bitfield     []bool        // pieces the remote has
-	incoming     chan *Message // reader -> download worker (requested blocks only)
+	peerChoking  atomic.Bool // BEP 3 peer_choking: the remote is choking us
+	amInterested atomic.Bool // BEP 3 am_interested: we told the remote we want data
+	amChoking    atomic.Bool // BEP 3 am_choking: we refuse the remote's requests
+	peerInterest atomic.Bool // BEP 3 peer_interested: the remote wants our data
+	bitfield     []bool      // pieces the remote has
 	// sendQueue holds messages for the writer in order. It is unbounded so
 	// Send never blocks the caller; only our own control messages and
 	// requests go here, which the owner already bounds. sendReady has a
@@ -79,10 +71,12 @@ type PeerConnection struct {
 	// nil. It is set before the goroutines start and never changes.
 	advertised []byte
 
-	// pending holds block requests sent to the remote and not yet answered.
-	// The reader forwards a Piece message only when it matches one of them.
-	pendingMu sync.Mutex
-	pending   map[PieceWork]struct{}
+	// eventsMu guards the owner attachment. readerDone is set when the
+	// reader exits, after which no owner can attach.
+	eventsMu   sync.Mutex
+	events     chan<- Event
+	ownerDone  <-chan struct{}
+	readerDone bool
 
 	// uploads holds the remote's requests that we have not served yet. The
 	// reader appends and Cancel removes; the uploader pops. uploadReady has a
@@ -122,7 +116,6 @@ func newPeerConnection(conn net.Conn, peerID [20]byte, direction Direction) *Pee
 	pc := &PeerConnection{
 		conn:         conn,
 		peerID:       peerID,
-		incoming:     make(chan *Message, MaxPendingRequests),
 		uploadReady:  make(chan struct{}, 1),
 		sendReady:    make(chan struct{}, 1),
 		pieces:       make(chan *Message, 4),
@@ -130,7 +123,6 @@ func newPeerConnection(conn net.Conn, peerID [20]byte, direction Direction) *Pee
 		cancel:       cancel,
 		direction:    direction,
 		stateChanged: make(chan struct{}, 1),
-		pending:      make(map[PieceWork]struct{}),
 
 		keepAliveInterval: keepAliveInterval,
 		idleTimeout:       idleTimeout,
@@ -148,13 +140,26 @@ type Event struct {
 	Msg  *Message
 }
 
-// StartWithEvents is Start, and also forwards every message the remote sends
-// (keep-alives excluded) to events after the connection has applied it. The
-// owner must keep draining events until it has received the close event of
-// every connection it started.
-func (pc *PeerConnection) StartWithEvents(first *Message, events chan<- Event) {
-	pc.events = events
-	pc.Start(first)
+// AttachEvents makes the connection forward every message the remote sends
+// (keep-alives excluded) to events after applying it, then one close event
+// when the reader stops. Forwarding stops when done is closed, so an owner
+// that exits never strands the reader. Messages that arrived before the call
+// are not replayed: read Bitfield and PeerChoking afterwards. It returns
+// false if the reader has already stopped. Call it after Start.
+func (pc *PeerConnection) AttachEvents(events chan<- Event, done <-chan struct{}) bool {
+	pc.eventsMu.Lock()
+	defer pc.eventsMu.Unlock()
+	if pc.readerDone {
+		return false
+	}
+	pc.events, pc.ownerDone = events, done
+	return true
+}
+
+func (pc *PeerConnection) owner() (chan<- Event, <-chan struct{}) {
+	pc.eventsMu.Lock()
+	defer pc.eventsMu.Unlock()
+	return pc.events, pc.ownerDone
 }
 
 // Start launches the reader and writer goroutines. If first is not nil it is
@@ -173,8 +178,15 @@ func (pc *PeerConnection) Start(first *Message) {
 func (pc *PeerConnection) reader() {
 	defer func() {
 		pc.Close()
-		if pc.events != nil {
-			pc.events <- Event{Peer: pc} // the owner drains until it sees this
+		pc.eventsMu.Lock()
+		pc.readerDone = true
+		events, done := pc.events, pc.ownerDone
+		pc.eventsMu.Unlock()
+		if events != nil {
+			select {
+			case events <- Event{Peer: pc}:
+			case <-done:
+			}
 		}
 	}()
 	seenMessage := false
@@ -211,8 +223,6 @@ func (pc *PeerConnection) reader() {
 		case MsgChoke:
 			// BEP 3: a choking peer discards our outstanding requests.
 			pc.peerChoking.Store(true)
-			pc.chokes.Add(1)
-			pc.clearPending()
 			pc.signalStateChange()
 		case MsgUnchoke:
 			pc.peerChoking.Store(false)
@@ -247,42 +257,16 @@ func (pc *PeerConnection) reader() {
 			pc.signalStateChange()
 		case MsgHave:
 			pc.MarkPieceAvailable(binary.BigEndian.Uint32(msg.Payload))
-		case MsgPiece:
-			pc.deliverBlock(msg)
 		}
 		// Unsupported extension messages need no action.
-		if pc.events != nil {
+		if events, done := pc.owner(); events != nil {
 			select {
-			case pc.events <- Event{Peer: pc, Msg: msg}:
+			case events <- Event{Peer: pc, Msg: msg}:
+			case <-done:
 			case <-pc.ctx.Done():
 				return
 			}
 		}
-	}
-}
-
-// deliverBlock hands a Piece message to the download worker if it answers a
-// request we sent. Unrequested blocks (late replies after a choke or cancel,
-// or junk) are dropped. Because only pending requests are forwarded and
-// pending is capped at MaxPendingRequests, the send never has to block.
-func (pc *PeerConnection) deliverBlock(msg *Message) {
-	work := PieceWork{
-		Index:  int(binary.BigEndian.Uint32(msg.Payload[0:4])),
-		Begin:  int(binary.BigEndian.Uint32(msg.Payload[4:8])),
-		Length: len(msg.Payload) - 8,
-	}
-	pc.pendingMu.Lock()
-	_, requested := pc.pending[work]
-	delete(pc.pending, work)
-	pc.pendingMu.Unlock()
-	if !requested {
-		return
-	}
-	select {
-	case pc.incoming <- msg:
-	default:
-		// Unreachable while the pending cap holds; dropping is safe because
-		// the worker re-requests blocks that never arrive.
 	}
 }
 
@@ -378,53 +362,6 @@ func (pc *PeerConnection) uploader() {
 
 // PeerChoking reports whether the remote is currently choking us.
 func (pc *PeerConnection) PeerChoking() bool { return pc.peerChoking.Load() }
-
-// ChokeCount returns how many times the remote has choked us. A worker
-// compares it before and after waiting: a choke followed quickly by an
-// unchoke leaves PeerChoking false, but every request sent before the choke
-// was still discarded.
-func (pc *PeerConnection) ChokeCount() uint64 { return pc.chokes.Load() }
-
-// Request sends a block request to the remote. It returns false without
-// sending anything when the remote is choking us, MaxPendingRequests are
-// already outstanding, or the connection is closed. Requests are tracked so
-// the matching Piece reply can be delivered on Incoming.
-func (pc *PeerConnection) Request(work PieceWork) bool {
-	if pc.peerChoking.Load() {
-		return false
-	}
-	pc.pendingMu.Lock()
-	if len(pc.pending) >= MaxPendingRequests {
-		pc.pendingMu.Unlock()
-		return false
-	}
-	pc.pending[work] = struct{}{}
-	pc.pendingMu.Unlock()
-
-	pc.Send(BuildRequest(work.Index, work.Begin, work.Length))
-	return pc.Active()
-}
-
-// CancelPending sends Cancel for every outstanding request and forgets them,
-// so late replies are dropped. Workers call it when they abandon a piece.
-func (pc *PeerConnection) CancelPending() {
-	for _, work := range pc.clearPending() {
-		msg := BuildRequest(work.Index, work.Begin, work.Length)
-		msg.ID = MsgCancel
-		pc.Send(msg)
-	}
-}
-
-func (pc *PeerConnection) clearPending() []PieceWork {
-	pc.pendingMu.Lock()
-	defer pc.pendingMu.Unlock()
-	out := make([]PieceWork, 0, len(pc.pending))
-	for work := range pc.pending {
-		out = append(out, work)
-	}
-	clear(pc.pending)
-	return out
-}
 
 // SetPieceDataHandler registers a callback that the writer uses to look up
 // piece data when serving upload requests from the remote peer.
@@ -641,12 +578,6 @@ func (pc *PeerConnection) Direction() Direction  { return pc.direction }
 func (pc *PeerConnection) PeerID() [20]byte      { return pc.peerID }
 func (pc *PeerConnection) UploadedBytes() uint64 { return pc.uploaded.Load() }
 func (pc *PeerConnection) Active() bool          { return pc.ctx.Err() == nil }
-
-// Incoming returns the Piece messages that answer this connection's pending
-// requests. Each delivered block was requested and has the requested length.
-func (pc *PeerConnection) Incoming() <-chan *Message {
-	return pc.incoming
-}
 
 // Done returns a channel that's closed when the peer connection is closed.
 // Workers can select on this alongside Incoming() to detect disconnection.

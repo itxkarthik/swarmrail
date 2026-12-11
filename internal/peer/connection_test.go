@@ -95,11 +95,6 @@ func TestPeerConnection_ReaderReceivesMessage(t *testing.T) {
 	if !pc.Bitfield()[42] {
 		t.Fatal("Have did not mark piece 42 as available")
 	}
-	select {
-	case got := <-pc.Incoming():
-		t.Fatalf("Have was forwarded to Incoming: %+v", got)
-	default:
-	}
 }
 
 func TestPeerConnection_ReaderHandlesChoke(t *testing.T) {
@@ -207,49 +202,6 @@ func TestPeerConnection_ReaderKeepalive(t *testing.T) {
 	case <-pc.StateChanged():
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout — reader likely stalled after keep-alive")
-	}
-}
-
-func TestPeerConnection_RequestWhenChoked(t *testing.T) {
-	conn1, conn2 := net.Pipe()
-	defer conn1.Close()
-	defer conn2.Close()
-
-	var peerID [20]byte
-	copy(peerID[:], []byte("testpeerid12345678"))
-
-	pc := NewPeerConnection(conn1, peerID)
-	pc.Start(nil)
-	defer pc.Close()
-
-	// Should not send requests while choked
-	if pc.Request(PieceWork{Index: 5, Begin: 0, Length: 16384}) {
-		t.Fatal("Request should return false when choked")
-	}
-}
-
-func TestPeerConnection_RequestWhenUnchoked(t *testing.T) {
-	conn1, conn2 := net.Pipe()
-	defer conn1.Close()
-	defer conn2.Close()
-
-	var peerID [20]byte
-	copy(peerID[:], []byte("testpeerid12345678"))
-
-	pc := NewPeerConnection(conn1, peerID)
-	pc.Start(nil)
-	defer pc.Close()
-
-	// Send unchoke
-	if err := WriteMessage(conn2, &Message{ID: MsgUnchoke}); err != nil {
-		t.Fatalf("WriteMessage error: %v", err)
-	}
-	time.Sleep(100 * time.Millisecond)
-
-	// Should send requests now
-	go func() { _, _ = ReadMessage(conn2) }()
-	if !pc.Request(PieceWork{Index: 5, Begin: 0, Length: 16384}) {
-		t.Fatal("Request should return true when unchoked")
 	}
 }
 
@@ -743,7 +695,10 @@ func TestEventsForwardEveryMessageThenClose(t *testing.T) {
 	pc := NewPeerConnection(client, [20]byte{1})
 	pc.ConfigureTorrent(8, 4, 32)
 	events := make(chan Event, 16)
-	pc.StartWithEvents(nil, events)
+	pc.Start(nil)
+	if !pc.AttachEvents(events, make(chan struct{})) {
+		t.Fatal("AttachEvents refused a running connection")
+	}
 	t.Cleanup(func() { pc.Close(); server.Close() })
 	go func() { // drain what we write so the writer never blocks the test
 		for {
@@ -824,4 +779,34 @@ func TestPeerInterestedTracksRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUntil(t, "peer not interested", func() bool { return !pc.PeerInterested() })
+}
+
+// An owner that stops draining must not stall the reader.
+func TestAttachedReaderKeepsGoingAfterOwnerDone(t *testing.T) {
+	client, server := net.Pipe()
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.ConfigureTorrent(8, 4, 32)
+	pc.SetBitfield(make([]bool, 8))
+	pc.Start(nil)
+	t.Cleanup(func() { pc.Close(); server.Close() })
+	done := make(chan struct{})
+	if !pc.AttachEvents(make(chan Event), done) { // unbuffered, never read
+		t.Fatal("attach refused")
+	}
+	close(done)
+	for i := range uint32(4) {
+		if err := WriteMessage(server, BuildHave(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, "Haves applied", func() bool { return pc.Bitfield()[3] })
+}
+
+func TestAttachEventsRefusedAfterReaderStops(t *testing.T) {
+	client, server := net.Pipe()
+	pc := NewPeerConnection(client, [20]byte{1})
+	pc.Start(nil)
+	server.Close()
+	<-pc.Done()
+	waitUntil(t, "attach refused", func() bool { return !pc.AttachEvents(make(chan Event, 1), nil) })
 }
