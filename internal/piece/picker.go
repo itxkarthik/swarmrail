@@ -1,0 +1,306 @@
+package piece
+
+import (
+	"cmp"
+	"math/rand"
+	"slices"
+)
+
+// peerKey identifies a download source to the picker. The owner hands them
+// out; the picker never looks inside.
+type peerKey int
+
+// Block is one request-sized part of a piece.
+type Block struct{ Piece, Begin, Length int }
+
+// randomFirstPieces is how many pieces are picked at random before
+// rarest-first starts: a new peer needs something to trade quickly, and the
+// rarest piece is often slow to get.
+const randomFirstPieces = 4
+
+// pieceState tracks the blocks of a piece that has been started.
+type pieceState struct {
+	requesters   [][]peerKey // per block: who it is requested from
+	received     []bool
+	nReceived    int
+	contributors []peerKey
+}
+
+// picker decides which blocks to request from which peer. It is not safe for
+// concurrent use: one owner goroutine calls it.
+//
+// Order: a random piece while fewer than randomFirstPieces are verified,
+// then blocks of pieces already started, then the rarest piece the peer has.
+// Outside endgame a block is requested from one peer at a time. Endgame
+// starts when every missing block is requested; then a peer may be given
+// blocks already requested from others, and Received names those others so
+// the caller can cancel.
+type picker struct {
+	pieceLength, totalLength int64
+	numPieces                int
+	verifiedSet              []bool
+	verified                 int
+	avail                    []int
+	has                      map[peerKey][]bool
+	outstanding              map[peerKey]map[Block]struct{}
+	pieces                   map[int]*pieceState
+	active                   []int // started pieces in start order
+	unrequested              int   // missing blocks with no requester
+	rng                      *rand.Rand
+}
+
+func newPicker(pieceLength, totalLength int64, completed []bool, rng *rand.Rand) *picker {
+	pk := &picker{
+		pieceLength: pieceLength,
+		totalLength: totalLength,
+		numPieces:   len(completed),
+		verifiedSet: slices.Clone(completed),
+		avail:       make([]int, len(completed)),
+		has:         map[peerKey][]bool{},
+		outstanding: map[peerKey]map[Block]struct{}{},
+		pieces:      map[int]*pieceState{},
+		rng:         rng,
+	}
+	for i, done := range completed {
+		if done {
+			pk.verified++
+		} else {
+			pk.unrequested += pk.numBlocks(i)
+		}
+	}
+	return pk
+}
+
+func (pk *picker) pieceSize(i int) int {
+	return int(min(pk.pieceLength, pk.totalLength-int64(i)*pk.pieceLength))
+}
+
+func (pk *picker) numBlocks(i int) int { return (pk.pieceSize(i) + blockSize - 1) / blockSize }
+
+func (pk *picker) block(i, b int) Block {
+	begin := b * blockSize
+	return Block{i, begin, min(blockSize, pk.pieceSize(i)-begin)}
+}
+
+// blocks returns every block of piece i in order.
+func (pk *picker) blocks(i int) []Block {
+	out := make([]Block, pk.numBlocks(i))
+	for b := range out {
+		out[b] = pk.block(i, b)
+	}
+	return out
+}
+
+// PeerHas records that key has piece i, from a Have or a Bitfield bit.
+func (pk *picker) PeerHas(key peerKey, i int) {
+	if i < 0 || i >= pk.numPieces {
+		return
+	}
+	has := pk.has[key]
+	if has == nil {
+		has = make([]bool, pk.numPieces)
+		pk.has[key] = has
+	}
+	if !has[i] {
+		has[i] = true
+		pk.avail[i]++
+	}
+}
+
+// PeerGone forgets key, and returns and releases its outstanding requests.
+func (pk *picker) PeerGone(key peerKey) []Block {
+	for i, h := range pk.has[key] {
+		if h {
+			pk.avail[i]--
+		}
+	}
+	delete(pk.has, key)
+	out := make([]Block, 0, len(pk.outstanding[key]))
+	for b := range pk.outstanding[key] {
+		out = append(out, b)
+	}
+	slices.SortFunc(out, func(x, y Block) int { return cmp.Or(x.Piece-y.Piece, x.Begin-y.Begin) })
+	pk.Release(key, out)
+	delete(pk.outstanding, key)
+	return out
+}
+
+// Endgame reports whether every missing block is requested.
+func (pk *picker) Endgame() bool { return pk.unrequested == 0 && pk.verified < pk.numPieces }
+
+// Next returns up to n blocks for key and records them as requested from it.
+func (pk *picker) Next(key peerKey, n int) []Block {
+	has := pk.has[key]
+	if has == nil || n <= 0 {
+		return nil
+	}
+	var out []Block
+	take := func(i int, endgame bool) {
+		ps := pk.pieces[i]
+		for b := 0; b < pk.numBlocks(i) && len(out) < n; b++ {
+			if ps != nil && ps.received[b] {
+				continue
+			}
+			if ps != nil && len(ps.requesters[b]) > 0 && (!endgame || slices.Contains(ps.requesters[b], key)) {
+				continue
+			}
+			blk := pk.block(i, b)
+			pk.requestFor(key, blk)
+			ps = pk.pieces[i]
+			out = append(out, blk)
+		}
+	}
+	for _, i := range slices.Clone(pk.active) {
+		if has[i] && len(out) < n {
+			take(i, false)
+		}
+	}
+	for len(out) < n {
+		i := pk.pickNew(has)
+		if i < 0 {
+			break
+		}
+		take(i, false)
+	}
+	if len(out) < n && pk.Endgame() {
+		for _, i := range slices.Clone(pk.active) {
+			if has[i] && len(out) < n {
+				take(i, true)
+			}
+		}
+	}
+	return out
+}
+
+// pickNew returns a piece key has that is neither verified nor started, or
+// -1: random while fewer than randomFirstPieces are verified, else rarest
+// with random tie-breaks.
+func (pk *picker) pickNew(has []bool) int {
+	eligible := func(i int) bool { return has[i] && !pk.verifiedSet[i] && pk.pieces[i] == nil }
+	start := pk.rng.Intn(pk.numPieces)
+	if pk.verified < randomFirstPieces {
+		for k := range pk.numPieces {
+			if i := (start + k) % pk.numPieces; eligible(i) {
+				return i
+			}
+		}
+		return -1
+	}
+	best := -1
+	for k := range pk.numPieces {
+		i := (start + k) % pk.numPieces
+		if eligible(i) && (best < 0 || pk.avail[i] < pk.avail[best]) {
+			best = i
+			if pk.avail[i] == 1 {
+				break // nothing is rarer than one holder
+			}
+		}
+	}
+	return best
+}
+
+// requestFor records blk as requested from key, starting its piece if needed.
+func (pk *picker) requestFor(key peerKey, blk Block) {
+	ps := pk.pieces[blk.Piece]
+	if ps == nil {
+		nb := pk.numBlocks(blk.Piece)
+		ps = &pieceState{requesters: make([][]peerKey, nb), received: make([]bool, nb)}
+		pk.pieces[blk.Piece] = ps
+		pk.active = append(pk.active, blk.Piece)
+	}
+	b := blk.Begin / blockSize
+	if slices.Contains(ps.requesters[b], key) {
+		return
+	}
+	if len(ps.requesters[b]) == 0 && !ps.received[b] {
+		pk.unrequested--
+	}
+	ps.requesters[b] = append(ps.requesters[b], key)
+	if pk.outstanding[key] == nil {
+		pk.outstanding[key] = map[Block]struct{}{}
+	}
+	pk.outstanding[key][blk] = struct{}{}
+}
+
+// Received records blk as arriving from key. A block key was not asked for,
+// or one already received, is not accepted. others are the peers blk was
+// also requested from, which the caller should send Cancel. pieceDone is
+// true when this was the piece's last missing block.
+func (pk *picker) Received(key peerKey, blk Block) (accepted bool, others []peerKey, pieceDone bool) {
+	if _, ok := pk.outstanding[key][blk]; !ok {
+		return false, nil, false
+	}
+	ps := pk.pieces[blk.Piece]
+	b := blk.Begin / blockSize
+	for _, k := range ps.requesters[b] {
+		delete(pk.outstanding[k], blk)
+		if k != key {
+			others = append(others, k)
+		}
+	}
+	ps.requesters[b] = nil
+	ps.received[b] = true
+	ps.nReceived++
+	if !slices.Contains(ps.contributors, key) {
+		ps.contributors = append(ps.contributors, key)
+	}
+	return true, others, ps.nReceived == len(ps.received)
+}
+
+// Release returns blocks requested from key to the pool, on a choke, a snub
+// or a disconnect.
+func (pk *picker) Release(key peerKey, blocks []Block) {
+	for _, blk := range blocks {
+		if _, ok := pk.outstanding[key][blk]; !ok {
+			continue
+		}
+		delete(pk.outstanding[key], blk)
+		ps := pk.pieces[blk.Piece]
+		b := blk.Begin / blockSize
+		ps.requesters[b] = slices.DeleteFunc(ps.requesters[b], func(k peerKey) bool { return k == key })
+		if len(ps.requesters[b]) == 0 && !ps.received[b] {
+			pk.unrequested++
+		}
+		if ps.nReceived == 0 && !slices.ContainsFunc(ps.requesters, func(r []peerKey) bool { return len(r) > 0 }) {
+			pk.forget(blk.Piece) // nothing started after all
+		}
+	}
+}
+
+func (pk *picker) forget(i int) {
+	delete(pk.pieces, i)
+	pk.active = slices.DeleteFunc(pk.active, func(x int) bool { return x == i })
+}
+
+// Contributors returns the peers that supplied blocks of piece i.
+func (pk *picker) Contributors(i int) []peerKey {
+	if ps := pk.pieces[i]; ps != nil {
+		return slices.Clone(ps.contributors)
+	}
+	return nil
+}
+
+// PieceVerified marks piece i complete.
+func (pk *picker) PieceVerified(i int) {
+	if pk.verifiedSet[i] {
+		return
+	}
+	pk.verifiedSet[i] = true
+	pk.verified++
+	pk.forget(i)
+}
+
+// PieceFailed makes piece i fully missing again after a hash failure.
+func (pk *picker) PieceFailed(i int) {
+	if ps := pk.pieces[i]; ps != nil {
+		for b, reqs := range ps.requesters {
+			for _, k := range reqs {
+				delete(pk.outstanding[k], pk.block(i, b))
+			}
+			if ps.received[b] || len(reqs) > 0 {
+				pk.unrequested++
+			}
+		}
+	}
+	pk.forget(i)
+}
