@@ -293,6 +293,22 @@ func (pk *picker) forget(i int) {
 	pk.active = slices.DeleteFunc(pk.active, func(x int) bool { return x == i })
 }
 
+// unclaimed returns the blocks of piece i that are neither received nor
+// requested from anyone: all of them for a piece nobody started.
+func (pk *picker) unclaimed(i int) []Block {
+	ps := pk.pieces[i]
+	if ps == nil {
+		return pk.blocks(i)
+	}
+	var out []Block
+	for b := range ps.received {
+		if !ps.received[b] && len(ps.requesters[b]) == 0 {
+			out = append(out, pk.block(i, b))
+		}
+	}
+	return out
+}
+
 // Contributors returns the peers that supplied blocks of piece i.
 func (pk *picker) Contributors(i int) []peerKey {
 	if ps := pk.pieces[i]; ps != nil {

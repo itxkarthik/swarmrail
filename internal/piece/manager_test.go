@@ -520,3 +520,23 @@ func TestWebseedTakesPieceDroppedByPeer(t *testing.T) {
 	pc.Close() // leaves without answering
 	waitDownload(t, done, dir, tf, payload)
 }
+
+// A peer that leaves mid-piece must not strand the half-finished piece: the
+// webseed has to be able to finish it.
+func TestWebseedFinishesPieceAPeerLeftHalfDone(t *testing.T) {
+	tf, payload := twoBlockTorrent()
+	pc, remote := newScriptedPeer(t, tf)
+	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+	remote.send(&peer.Message{ID: peer.MsgUnchoke})
+	m := NewManager(tf, []*peer.PeerConnection{pc})
+	m.webseeds = []webseed.Source{&fakeWebSeed{pieces: map[uint32][]byte{0: payload}}}
+	dir, done := startDownload(t, m)
+	work, ok := remote.nextRequest(2 * time.Second)
+	if !ok {
+		t.Fatal("the peer did not claim the piece first")
+	}
+	remote.serve(work, payload) // one of two blocks
+	waitFor(t, time.Second, func() bool { return m.TransferredBytes() == blockSize })
+	pc.Close()
+	waitDownload(t, done, dir, tf, payload)
+}
