@@ -60,6 +60,7 @@ type Manager struct {
 	webseeds     []webseed.Source
 	completed    []bool
 	pieceResults chan PieceResult    // workers -> manager collector
+	bufs         *bufList            // recycled piece buffers
 	outputName   string              // torrent name for output files
 	files        []torrent.FileEntry // multi-file entries (nil for single-file)
 
@@ -104,6 +105,7 @@ func NewManager(torrent *torrent.TorrentFile, peers []*peer.PeerConnection) *Man
 		files:          torrent.Files,
 		completed:      make([]bool, len(torrent.PieceHashes)),
 		pieceResults:   make(chan PieceResult, 32),
+		bufs:           newBufList(int(torrent.PieceLength), 16),
 		inProgress:     make(map[uint32]bool),
 		requestTimeout: defaultRequestTimeout,
 		webseedRetry:   time.Second,
@@ -222,10 +224,13 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 			return result.Err
 		}
 		if result.Index >= uint32(len(m.completed)) || m.isCompleted(result.Index) {
+			m.bufs.put(result.Data)
 			continue
 		}
 
-		if err := pw.WritePiece(result.Index, result.Data); err != nil {
+		err := pw.WritePiece(result.Index, result.Data)
+		m.bufs.put(result.Data) // WritePiece copies to disk and keeps nothing
+		if err != nil {
 			return fmt.Errorf("writing piece %d: %w", result.Index, err)
 		}
 
@@ -362,21 +367,24 @@ func (m *Manager) worker(ctx context.Context, p *peer.PeerConnection) {
 		}
 
 		m.markInProgress(uint32(idx))
-		pieceData := make([]byte, m.sizeOfPiece(idx))
+		pieceData := m.bufs.get(int(m.sizeOfPiece(idx)))
 		err := m.downloadPiece(ctx, p, idx, pieceData)
 		switch {
 		case err == nil:
 		case errors.Is(err, errChoked), errors.Is(err, errSnubbed), errors.Is(err, errPieceDone):
 			p.CancelPending()
 			m.markNotInProgress(uint32(idx))
+			m.bufs.put(pieceData)
 			continue
 		default: // peer closed or download cancelled
 			m.markNotInProgress(uint32(idx))
+			m.bufs.put(pieceData)
 			return
 		}
 
 		if !m.verifyPiece(uint32(idx), pieceData) {
 			m.markNotInProgress(uint32(idx))
+			m.bufs.put(pieceData)
 			continue
 		}
 
@@ -384,6 +392,7 @@ func (m *Manager) worker(ctx context.Context, p *peer.PeerConnection) {
 		case m.pieceResults <- PieceResult{Index: uint32(idx), Data: pieceData}:
 		case <-ctx.Done():
 			m.markNotInProgress(uint32(idx))
+			m.bufs.put(pieceData)
 			return
 		}
 	}
