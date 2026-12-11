@@ -748,6 +748,9 @@ func (m *Manager) PeerCount() int {
 	return len(m.peers)
 }
 
+// MaxPeers caps open peer connections, inbound and outbound together (#19).
+const MaxPeers = 60
+
 // AddPeers appends newly discovered connections and starts workers immediately
 // when a download is active. It returns the number of accepted connections.
 func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
@@ -783,6 +786,10 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 				continue
 			}
 			seenEndpoints[endpoint] = struct{}{}
+		}
+		if len(m.peers)+len(valid) >= MaxPeers {
+			candidate.Close()
+			continue
 		}
 		valid = append(valid, candidate)
 	}

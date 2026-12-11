@@ -661,3 +661,23 @@ func TestPeersOmitsClosedConnections(t *testing.T) {
 	a.Close()
 	waitFor(t, time.Second, func() bool { return len(m.Peers()) == 1 })
 }
+
+// The cap holds in the manager itself, so inbound and outbound adds racing
+// past their own checks still cannot exceed it.
+func TestAddPeersCapsAtMaxPeers(t *testing.T) {
+	m := NewManager(oneByteTorrent(), nil)
+	for i := range MaxPeers {
+		if m.AddPeers([]*peer.PeerConnection{pipePeer(t, [20]byte{1, byte(i)})}) != 1 {
+			t.Fatalf("peer %d rejected below the cap", i)
+		}
+	}
+	extra := pipePeer(t, [20]byte{2})
+	if n := m.AddPeers([]*peer.PeerConnection{extra}); n != 0 || m.PeerCount() != MaxPeers {
+		t.Fatalf("AddPeers over the cap = %d, PeerCount = %d; want 0, %d", n, m.PeerCount(), MaxPeers)
+	}
+	select {
+	case <-extra.Done():
+	default:
+		t.Fatal("rejected peer left open")
+	}
+}
