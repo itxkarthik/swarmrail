@@ -128,7 +128,7 @@ func (pk *picker) PeerGone(key peerKey) []Block {
 		out = append(out, b)
 	}
 	slices.SortFunc(out, func(x, y Block) int { return cmp.Or(x.Piece-y.Piece, x.Begin-y.Begin) })
-	pk.Release(key, out)
+	pk.PeerChoked(key) // releases out and restarts the paroled pieces key owns
 	delete(pk.outstanding, key)
 	return out
 }
@@ -353,4 +353,16 @@ func (pk *picker) PieceFailed(i int) {
 		}
 	}
 	pk.forget(i)
+}
+
+// PeerChoked releases key's requests, as BEP 3 says a choke discards them,
+// and restarts the paroled pieces key owns: no other source may fetch them,
+// so they would freeze while key keeps us choked.
+func (pk *picker) PeerChoked(key peerKey) {
+	pk.Release(key, pk.outstandingBlocks(key))
+	for i := range pk.paroled {
+		if ps := pk.pieces[i]; ps != nil && ps.owner == key {
+			pk.PieceFailed(i)
+		}
+	}
 }

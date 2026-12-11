@@ -261,3 +261,29 @@ func TestPickerParoledPieceResetsWhenOwnerLeaves(t *testing.T) {
 		t.Fatalf("new owner got %v, want both blocks", got)
 	}
 }
+
+// An owner holding part of a paroled piece with nothing of it outstanding
+// (its slots went to other pieces) must not freeze the piece when it leaves
+// or chokes us: nobody else may fetch a paroled piece's blocks.
+func TestPickerParoledPieceResetsWhenIdleOwnerLeavesOrChokes(t *testing.T) {
+	for name, letGo := range map[string]func(*picker, peerKey){
+		"gone":   func(pk *picker, k peerKey) { pk.PeerGone(k) },
+		"choked": func(pk *picker, k peerKey) { pk.PeerChoked(k) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			const a, b = peerKey(1), peerKey(2)
+			pk := newPicker(4*kib16, 4*kib16, make([]bool, 1), rand.New(rand.NewSource(1)))
+			pk.PeerHas(a, 0)
+			pk.PeerHas(b, 0)
+			pk.Parole(0)
+			got := pk.Next(a, 1)
+			if ok, _, _ := pk.Received(a, got[0]); !ok {
+				t.Fatal("block not accepted")
+			}
+			letGo(pk, a)
+			if got := pk.Next(b, 4); len(got) != 4 {
+				t.Fatalf("next source got %v, want all 4 blocks", got)
+			}
+		})
+	}
+}
