@@ -803,3 +803,51 @@ func TestSmartBanBlamesOnlyTheBadBlockSender(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+// A disk slower than the network must not let finished pieces pile up in
+// memory: while maxStoring pieces wait to be written, no new blocks are
+// requested, and requests resume as writes finish. Nothing reads l.stored
+// here, so every finished piece stays waiting, like a stalled disk.
+func TestSlowDiskPausesRequests(t *testing.T) {
+	tf, payload := oneBlockPieces(40)
+	pc, sp := newScriptedPeer(t, tf)
+	sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0xff, 0xff, 0xff, 0xff, 0xff}})
+	sp.send(&peer.Message{ID: peer.MsgUnchoke})
+	waitFor(t, time.Second, func() bool { return !pc.PeerChoking() })
+	m := NewManager(tf, nil)
+	m.SetLogWriter(io.Discard)
+	pw, err := NewPieceWriter(t.TempDir(), tf, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := newLoop(m, pw)
+	t.Cleanup(func() { close(l.stop); l.storing.Wait(); pw.Close() })
+	l.attach(pc)
+	serve := func() int { // answers every request until none come
+		n := 0
+		for {
+			w, ok := sp.nextRequest(100 * time.Millisecond)
+			if !ok {
+				return n
+			}
+			off := w.Index * blockSize
+			l.handle(peer.Event{Peer: pc, Msg: peer.BuildPiece(uint32(w.Index), uint32(w.Begin), payload[off:off+w.Length])})
+			n++
+		}
+	}
+	// Each piece finished before storage fills frees a request slot.
+	if limit := initialQueue + maxStoring - 1; serve() > limit {
+		t.Fatalf("more than %d blocks requested while the disk is stalled", limit)
+	}
+	for l.inStore >= maxStoring { // writes land until storage has room
+		if n := serve(); n != 0 {
+			t.Fatalf("%d blocks requested while storage is still full", n)
+		}
+		if err := l.finish(<-l.stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := serve(); n == 0 {
+		t.Fatal("requests did not resume once storage had room")
+	}
+}
