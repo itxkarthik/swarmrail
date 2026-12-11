@@ -15,7 +15,8 @@ const (
 	firstFailRetry  = 30 * time.Second
 	maxRetry        = 30 * time.Minute
 	// stableConnection is how long a connection must last before its drop
-	// counts as a normal disconnect rather than a failure.
+	// counts as a normal disconnect rather than a failure. It cannot tell
+	// who closed the connection, so our own early closes count too.
 	stableConnection = time.Minute
 )
 
@@ -118,6 +119,15 @@ func (b *AddrBook) Disconnected(ap netip.AddrPort) {
 		e.failures = 0
 		e.state = stateIdle
 		e.due = now.Add(disconnectRetry)
+	})
+}
+
+// Release returns a dialled address to the pool, due at once and without a
+// failure, for a rejection that was not the peer's fault.
+func (b *AddrBook) Release(ap netip.AddrPort) {
+	b.update(ap, func(e *addrEntry, now time.Time) {
+		e.state = stateIdle
+		e.due = now
 	})
 }
 

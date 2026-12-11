@@ -110,7 +110,9 @@ func (s *Swarm) dialOne(ctx context.Context, ap netip.AddrPort) {
 	case s.m.AddPeers([]*peer.PeerConnection{pc}) == 1:
 		s.book.Connected(ap)
 		go s.watch(ctx, ap, pc)
-	default: // already connected another way, or at the cap: back off
+	case s.m.PeerCount() >= maxPeers: // the cap filled during our dial
+		s.book.Release(ap)
+	default: // already connected another way: back off
 		s.book.Failed(ap)
 	}
 }
