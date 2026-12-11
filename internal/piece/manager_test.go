@@ -699,3 +699,27 @@ func TestDownloadKeepsCallerStatusWithNoPeersYet(t *testing.T) {
 		t.Fatalf("status = %q, want the caller's status kept", got)
 	}
 }
+
+// Bytes uploaded to a peer still count after it disconnects and is pruned.
+func TestUploadedBytesSurvivePeerDisconnect(t *testing.T) {
+	m := NewManager(oneByteTorrent(), nil)
+	client, server := net.Pipe()
+	defer server.Close()
+	pc := peer.NewInboundPeerConnection(client, [20]byte{1})
+	pc.ConfigureTorrent(1, 4, 4)
+	pc.SetPieceDataHandler(func(peer.PieceWork) ([]byte, bool) { return []byte("data"), true })
+	pc.Start(nil)
+	m.AddPeers([]*peer.PeerConnection{pc})
+	if err := peer.WriteMessage(server, peer.BuildRequest(0, 0, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.ReadMessage(server); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, func() bool { return m.UploadedBytes() == 4 })
+	pc.Close()
+	waitFor(t, time.Second, func() bool { return m.PeerCount() == 0 })
+	if got := m.UploadedBytes(); got != 4 {
+		t.Fatalf("UploadedBytes after disconnect = %d, want 4", got)
+	}
+}

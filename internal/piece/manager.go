@@ -57,6 +57,7 @@ type Manager struct {
 	totalLength  uint64
 	pieceHashes  [][20]byte
 	peers        []*peer.PeerConnection
+	uploadedGone uint64 // bytes uploaded to peers since pruned; guarded by mu
 	webseeds     []webseed.Source
 	completed    []bool
 	pieceResults chan PieceResult    // workers -> manager collector
@@ -126,6 +127,9 @@ func (m *Manager) watchPeer(p *peer.PeerConnection) {
 		<-p.Done()
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		// shortcut: a block whose write finishes after Done is not counted;
+		// at most one block per disconnect, fine for tracker stats.
+		m.uploadedGone += p.UploadedBytes()
 		m.peers = slices.DeleteFunc(m.peers, func(q *peer.PeerConnection) bool { return q == p })
 		m.notifyPieceEventLocked() // its pieces may now be wanted from others
 	}()
@@ -890,8 +894,10 @@ func (m *Manager) SessionDownloadedBytes() uint64 { return m.sessionDownloaded.L
 
 // UploadedBytes returns payload bytes successfully written to remote peers.
 func (m *Manager) UploadedBytes() uint64 {
-	var total uint64
-	for _, connection := range m.Peers() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := m.uploadedGone
+	for _, connection := range m.peers {
 		if connection != nil {
 			total += connection.UploadedBytes()
 		}

@@ -49,6 +49,11 @@ func runPeriodicReannounceWith(ctx context.Context, config Config, wait reannoun
 	interval := reannounceInterval(config.InitialResults)
 
 	for {
+		// Starved (e.g. a slow tracker missed the first announce and the
+		// fast one gave dead peers): ask again soon, not after 30 minutes.
+		if config.Manager.PeerCount() == 0 && config.Manager.WebSeedCount() == 0 {
+			interval = min(interval, minimumReannounceInterval)
+		}
 		var requests <-chan struct{}
 		if config.Controller != nil {
 			requests = config.Controller.Requests()
