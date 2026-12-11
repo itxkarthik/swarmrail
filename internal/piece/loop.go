@@ -514,7 +514,7 @@ func (l *loop) chokeRound(now time.Time) {
 // untouched missing pieces, which keeps HTTP reads sequential, and claims
 // for them the blocks nobody else is fetching.
 func (l *loop) serveClaims() {
-	for len(l.pending) > 0 {
+	for len(l.pending) > 0 && l.inStore < maxStoring { // storage full: claims wait
 		i := l.webseedPiece()
 		if i < 0 {
 			return

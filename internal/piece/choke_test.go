@@ -851,3 +851,33 @@ func TestSlowDiskPausesRequests(t *testing.T) {
 		t.Fatal("requests did not resume once storage had room")
 	}
 }
+
+// Webseeds obey the same pause: a fast mirror must not pile pieces up in
+// memory behind a slow disk. A waiting claim is served once a write lands.
+func TestSlowDiskPausesWebseedClaims(t *testing.T) {
+	tf, _ := oneBlockPieces(maxStoring + 2)
+	m := NewManager(tf, nil)
+	m.SetLogWriter(io.Discard)
+	pw, err := NewPieceWriter(t.TempDir(), tf, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := newLoop(m, pw)
+	t.Cleanup(func() { close(l.stop); l.storing.Wait(); pw.Close() })
+	l.inStore = maxStoring // storage is full
+	reply := make(chan int, 1)
+	l.pending = append(l.pending, wsClaim{key: -1, reply: reply})
+	l.serveClaims()
+	select {
+	case i := <-reply:
+		t.Fatalf("webseed given piece %d while storage is full", i)
+	default:
+	}
+	l.inStore = maxStoring - 1
+	l.refill() // what finish does when a write lands
+	select {
+	case <-reply:
+	default:
+		t.Fatal("waiting webseed not served once storage had room")
+	}
+}
