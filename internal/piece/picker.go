@@ -361,7 +361,8 @@ func (pk *picker) PieceFailed(i int) {
 func (pk *picker) PeerChoked(key peerKey) {
 	pk.Release(key, pk.outstandingBlocks(key))
 	for i := range pk.paroled {
-		if ps := pk.pieces[i]; ps != nil && ps.owner == key {
+		// A piece with every block in is being stored; its result decides.
+		if ps := pk.pieces[i]; ps != nil && ps.owner == key && ps.nReceived < len(ps.received) {
 			pk.PieceFailed(i)
 		}
 	}

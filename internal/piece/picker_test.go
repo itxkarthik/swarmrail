@@ -287,3 +287,23 @@ func TestPickerParoledPieceResetsWhenIdleOwnerLeavesOrChokes(t *testing.T) {
 		})
 	}
 }
+
+// A paroled piece whose blocks have all arrived is being hashed and
+// written; its owner choking us or leaving then must not restart it, or a
+// second source's requests would outlive the piece once the write lands.
+func TestPickerCompleteParoledPieceSurvivesOwnerLeaving(t *testing.T) {
+	const a, b = peerKey(1), peerKey(2)
+	pk := fullPicker(1, 1, a, b)
+	pk.Parole(0)
+	for _, blk := range pk.Next(a, 2) {
+		pk.Received(a, blk)
+	}
+	pk.PeerGone(a) // while the piece is being stored
+	if got := pk.Next(b, 2); len(got) != 0 {
+		t.Fatalf("a piece being stored was handed to %v again: %v", b, got)
+	}
+	pk.PieceVerified(0)
+	if pk.outstandingCount(b) != 0 {
+		t.Fatal("requests outlived the verified piece")
+	}
+}
