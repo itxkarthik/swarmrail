@@ -2,7 +2,7 @@ package session
 
 import (
 	"context"
-	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -33,8 +33,8 @@ func TestReannounceIntervalAppliesSafetyFloor(t *testing.T) {
 func TestPeriodicReannounceAddsOnlyNewPeersAndUsesCurrentProgress(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "test", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
 	m := piece.NewManager(tf, nil)
-	known := tracker.Peer{IP: net.IPv4(127, 0, 0, 1), Port: 6001}
-	newPeer := tracker.Peer{IP: net.IPv4(127, 0, 0, 2), Port: 6002}
+	known := netip.MustParseAddrPort("127.0.0.1:6001")
+	newPeer := netip.MustParseAddrPort("127.0.0.2:6002")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	waits := 0
@@ -44,7 +44,7 @@ func TestPeriodicReannounceAddsOnlyNewPeersAndUsesCurrentProgress(t *testing.T) 
 		Torrent:        tf,
 		Port:           6881,
 		Manager:        m,
-		InitialPeers:   []tracker.Peer{known},
+		InitialPeers:   []netip.AddrPort{known},
 		InitialResults: []tracker.AnnounceResult{{URL: "udp://tracker", Interval: time.Minute}},
 		Announce: func(_ context.Context, request tracker.AnnounceRequest) (tracker.DiscoveryResult, error) {
 			announceCalls++
@@ -52,16 +52,16 @@ func TestPeriodicReannounceAddsOnlyNewPeersAndUsesCurrentProgress(t *testing.T) 
 				t.Fatalf("announce request = %#v", request)
 			}
 			return tracker.DiscoveryResult{
-				Peers:   []tracker.Peer{known, newPeer},
+				Peers:   []netip.AddrPort{known, newPeer},
 				Results: []tracker.AnnounceResult{{URL: "udp://tracker", Interval: 2 * time.Minute}},
 			}, nil
 		},
 	}
 	runPeriodicReannounceWith(
 		ctx, config,
-		func(candidates []tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+		func(candidates []netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 			connectCalls++
-			if len(candidates) != 1 || trackerPeerKey(candidates[0]) != trackerPeerKey(newPeer) {
+			if len(candidates) != 1 || candidates[0] != newPeer {
 				t.Fatalf("connection candidates = %#v, want only new peer", candidates)
 			}
 			return []*peer.PeerConnection{}, peer.ConnectReport{Attempted: 1}
@@ -101,7 +101,7 @@ func TestManualReannounceWakesPeriodicLoopImmediately(t *testing.T) {
 			announceCalls++
 			return tracker.DiscoveryResult{}, nil
 		},
-	}, func([]tracker.Peer) ([]*peer.PeerConnection, peer.ConnectReport) {
+	}, func([]netip.AddrPort) ([]*peer.PeerConnection, peer.ConnectReport) {
 		return nil, peer.ConnectReport{}
 	}, func(_ context.Context, interval time.Duration, requests <-chan struct{}) reannounceWake {
 		waits++

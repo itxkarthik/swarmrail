@@ -3,9 +3,9 @@ package tracker
 import (
 	"context"
 	"encoding/binary"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -23,16 +23,16 @@ func TestDiscoverPeersAnnouncesConcurrentlyAndDeduplicates(t *testing.T) {
 		}
 	})
 
-	serverOne := newDiscoveryTracker(t, started, release, []Peer{
-		{IP: net.IPv4(127, 0, 0, 1), Port: 6881},
+	serverOne := newDiscoveryTracker(t, started, release, []netip.AddrPort{
+		netip.MustParseAddrPort("127.0.0.1:6881"),
 	})
-	serverTwo := newDiscoveryTracker(t, started, release, []Peer{
-		{IP: net.IPv4(127, 0, 0, 1), Port: 6881},
-		{IP: net.IPv4(127, 0, 0, 2), Port: 6882},
+	serverTwo := newDiscoveryTracker(t, started, release, []netip.AddrPort{
+		netip.MustParseAddrPort("127.0.0.1:6881"),
+		netip.MustParseAddrPort("127.0.0.2:6882"),
 	})
 
 	type discoveryResult struct {
-		peers   []Peer
+		peers   []netip.AddrPort
 		results []AnnounceResult
 		err     error
 	}
@@ -89,7 +89,7 @@ func TestDiscoverPeersHonorsDeadline(t *testing.T) {
 	}
 }
 
-func newDiscoveryTracker(t *testing.T, started chan<- struct{}, release <-chan struct{}, peers []Peer) *httptest.Server {
+func newDiscoveryTracker(t *testing.T, started chan<- struct{}, release <-chan struct{}, peers []netip.AddrPort) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
@@ -97,8 +97,8 @@ func newDiscoveryTracker(t *testing.T, started chan<- struct{}, release <-chan s
 
 		compact := make([]byte, len(peers)*6)
 		for i, peer := range peers {
-			copy(compact[i*6:i*6+4], peer.IP.To4())
-			binary.BigEndian.PutUint16(compact[i*6+4:i*6+6], peer.Port)
+			copy(compact[i*6:i*6+4], peer.Addr().AsSlice())
+			binary.BigEndian.PutUint16(compact[i*6+4:i*6+6], peer.Port())
 		}
 		body, err := bencode.Marshal(map[string]any{"peers": compact})
 		if err != nil {

@@ -5,7 +5,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -136,7 +138,7 @@ func TestParseHTTPResponsePeers6Only(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Peers) != 1 || !resp.Peers[0].IP.Equal(net.ParseIP("2001:db8::1")) || resp.Peers[0].Port != 6881 {
+	if len(resp.Peers) != 1 || resp.Peers[0].Addr() != netip.MustParseAddr("2001:db8::1") || resp.Peers[0].Port() != 6881 {
 		t.Fatalf("peers = %v", resp.Peers)
 	}
 }
@@ -182,7 +184,7 @@ func TestParseHTTPResponseRejectsBadPeerEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Peers) != 1 || !resp.Peers[0].IP.Equal(net.ParseIP("10.0.0.3")) {
+	if len(resp.Peers) != 1 || resp.Peers[0].Addr() != netip.MustParseAddr("10.0.0.3") {
 		t.Fatalf("peers = %v, want only 10.0.0.3:6881", resp.Peers)
 	}
 }
@@ -214,5 +216,19 @@ func TestAnnounceHTTPSendsNumwantAndUserAgent(t *testing.T) {
 	defer server.Close()
 	if _, err := announceHTTP(context.Background(), server.URL, AnnounceRequest{Port: 6881}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// An IPv4 peer listed again in peers6 as ::ffff:a.b.c.d is one peer.
+func TestParseHTTPResponseUnmapsIPv4InIPv6(t *testing.T) {
+	v4 := string([]byte{10, 0, 0, 1, 0x1A, 0xE1})
+	v6 := string(append(net.ParseIP("::ffff:10.0.0.1").To16(), 0x1A, 0xE1))
+	resp, err := parseHTTPResponse(trackerReply(t, map[string]any{"peers": v4, "peers6": v6}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:6881")}
+	if !slices.Equal(resp.Peers, want) {
+		t.Fatalf("peers = %v, want %v", resp.Peers, want)
 	}
 }

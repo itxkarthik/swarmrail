@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/torrent"
-	"github.com/itxkarthik/swarmrail/internal/tracker"
 )
 
 func TestGeneratePeerID_Length(t *testing.T) {
@@ -149,8 +149,8 @@ func TestConnectToPeers_SinglePeer(t *testing.T) {
 		Name:        "test.torrent",
 	}
 
-	peers := []tracker.Peer{
-		{IP: net.ParseIP("127.0.0.1"), Port: uint16(addr.(*net.TCPAddr).Port)},
+	peers := []netip.AddrPort{
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(addr.(*net.TCPAddr).Port)),
 	}
 
 	results := connectAll(torrentFile, peers)
@@ -227,7 +227,7 @@ func TestConnectToPeersWithIDUsesAnnouncedPeerID(t *testing.T) {
 		Name:        "test.torrent",
 	}
 	addr := listener.Addr().(*net.TCPAddr)
-	connections, report := ConnectToPeersWithContext(context.Background(), tf, []tracker.Peer{{IP: addr.IP, Port: uint16(addr.Port)}}, announcedPeerID, nil)
+	connections, report := ConnectToPeersWithContext(context.Background(), tf, []netip.AddrPort{addr.AddrPort()}, announcedPeerID, nil)
 	defer func() {
 		for _, connection := range connections {
 			connection.Close()
@@ -252,8 +252,8 @@ func TestConnectToPeers_SkipUnreachable(t *testing.T) {
 	}
 
 	// Peer on a port nothing is listening on
-	peers := []tracker.Peer{
-		{IP: net.ParseIP("127.0.0.1"), Port: 1},
+	peers := []netip.AddrPort{
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 1),
 	}
 
 	results := connectAll(torrentFile, peers)
@@ -282,9 +282,9 @@ func TestConnectToPeers_MultiplePeers(t *testing.T) {
 		Name:        "test.torrent",
 	}
 
-	peers := []tracker.Peer{
-		{IP: net.ParseIP("127.0.0.1"), Port: uint16(addr1.(*net.TCPAddr).Port)},
-		{IP: net.ParseIP("127.0.0.1"), Port: uint16(addr2.(*net.TCPAddr).Port)},
+	peers := []netip.AddrPort{
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(addr1.(*net.TCPAddr).Port)),
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(addr2.(*net.TCPAddr).Port)),
 	}
 
 	results := connectAll(torrentFile, peers)
@@ -317,10 +317,10 @@ func TestConnectToPeers_MixedReachability(t *testing.T) {
 	}
 
 	// One reachable, one unreachable
-	peers := []tracker.Peer{
-		{IP: net.ParseIP("127.0.0.1"), Port: uint16(addr.(*net.TCPAddr).Port)},
-		{IP: net.ParseIP("127.0.0.1"), Port: 1},
-		{IP: net.ParseIP("127.0.0.1"), Port: 2},
+	peers := []netip.AddrPort{
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(addr.(*net.TCPAddr).Port)),
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 1),
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 2),
 	}
 
 	results := connectAll(torrentFile, peers)
@@ -342,7 +342,7 @@ func TestConnectToPeers_EmptyPeers(t *testing.T) {
 		Name:        "test.torrent",
 	}
 
-	results := connectAll(torrentFile, []tracker.Peer{})
+	results := connectAll(torrentFile, []netip.AddrPort{})
 	if len(results) != 0 {
 		t.Fatalf("expected 0 connections for empty peers, got %d", len(results))
 	}
@@ -386,7 +386,7 @@ func TestConnectToPeersSendsBitfieldFirstAndNoInterested(t *testing.T) {
 	bitfield := func() *Message { return &Message{ID: MsgBitfield, Payload: []byte{0x80}} }
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	connections, _ := ConnectToPeersWithContext(ctx, tf, []tracker.Peer{{IP: addr.IP, Port: uint16(addr.Port)}}, [20]byte{8}, bitfield)
+	connections, _ := ConnectToPeersWithContext(ctx, tf, []netip.AddrPort{addr.AddrPort()}, [20]byte{8}, bitfield)
 	for _, c := range connections {
 		defer c.Close()
 	}
@@ -421,7 +421,7 @@ func TestConnectToPeersRejectsSelfConnection(t *testing.T) {
 
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 1, Length: 1}
 	addr := listener.Addr().(*net.TCPAddr)
-	connections, report := ConnectToPeersWithContext(context.Background(), tf, []tracker.Peer{{IP: addr.IP, Port: uint16(addr.Port)}}, localID, nil)
+	connections, report := ConnectToPeersWithContext(context.Background(), tf, []netip.AddrPort{addr.AddrPort()}, localID, nil)
 	if len(connections) != 0 {
 		t.Fatal("connection to ourselves was accepted")
 	}
@@ -452,7 +452,7 @@ func TestGeneratePeerIDAlphabetUniform(t *testing.T) {
 }
 
 // connectAll dials peers with a fresh peer ID and no bitfield.
-func connectAll(tf *torrent.TorrentFile, peers []tracker.Peer) []*PeerConnection {
+func connectAll(tf *torrent.TorrentFile, peers []netip.AddrPort) []*PeerConnection {
 	connections, _ := ConnectToPeersWithContext(context.Background(), tf, peers, GeneratePeerID(), nil)
 	return connections
 }

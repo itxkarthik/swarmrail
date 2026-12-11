@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,9 +29,22 @@ const userAgent = "SwarmRail/0001"
 // bounds each request.
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
-type Peer struct {
-	IP   net.IP
-	Port uint16
+// MergePeers concatenates peer lists, dropping repeats and keeping first-seen
+// order. Addresses are compared after IPv4-in-IPv6 unmapping.
+func MergePeers(groups ...[]netip.AddrPort) []netip.AddrPort {
+	var merged []netip.AddrPort
+	seen := make(map[netip.AddrPort]struct{})
+	for _, group := range groups {
+		for _, ap := range group {
+			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+			if _, dup := seen[ap]; dup {
+				continue
+			}
+			seen[ap] = struct{}{}
+			merged = append(merged, ap)
+		}
+	}
+	return merged
 }
 
 func announceHTTP(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
@@ -192,7 +206,7 @@ func parseHTTPResponse(body []byte) (AnnounceResponse, error) {
 		return AnnounceResponse{}, fmt.Errorf("invalid tracker response: missing peers")
 	}
 	if hasPeers {
-		var parsed []Peer
+		var parsed []netip.AddrPort
 		switch peers := peersVal.(type) {
 		case string:
 			parsed, err = parseCompactPeers([]byte(peers), net.IPv4len)
@@ -211,34 +225,33 @@ func parseHTTPResponse(body []byte) (AnnounceResponse, error) {
 		if err != nil {
 			return AnnounceResponse{}, err
 		}
-		response.Peers = append(response.Peers, parsed...)
+		response.Peers = MergePeers(response.Peers, parsed)
 	}
 	return response, nil
 }
 
 // parseCompactPeers parses compact peers: ipLen address bytes then a
 // 2-byte port each (BEP 23, BEP 7). Entries with port 0 are skipped.
-func parseCompactPeers(b []byte, ipLen int) ([]Peer, error) {
+func parseCompactPeers(b []byte, ipLen int) ([]netip.AddrPort, error) {
 	size := ipLen + 2
 	if len(b)%size != 0 {
 		return nil, fmt.Errorf("received malformed peers: %d bytes is not a multiple of %d", len(b), size)
 	}
-	peers := make([]Peer, 0, len(b)/size)
+	peers := make([]netip.AddrPort, 0, len(b)/size)
 	for off := 0; off < len(b); off += size {
 		port := binary.BigEndian.Uint16(b[off+ipLen : off+size])
 		if port == 0 {
 			continue
 		}
-		ip := make(net.IP, ipLen) // copy: b may alias a reused read buffer
-		copy(ip, b[off:off+ipLen])
-		peers = append(peers, Peer{IP: ip, Port: port})
+		addr, _ := netip.AddrFromSlice(b[off : off+ipLen]) // copies; ipLen is 4 or 16
+		peers = append(peers, netip.AddrPortFrom(addr.Unmap(), port))
 	}
 	return peers, nil
 }
 
 // unmarshalPeerList parses a non-compact peers list from a tracker response.
-func unmarshalPeerList(peersList []any) ([]Peer, error) {
-	peers := make([]Peer, 0, len(peersList))
+func unmarshalPeerList(peersList []any) ([]netip.AddrPort, error) {
+	peers := make([]netip.AddrPort, 0, len(peersList))
 	for _, entry := range peersList {
 		peerMap, ok := entry.(map[string]any)
 		if !ok {
@@ -252,11 +265,11 @@ func unmarshalPeerList(peersList []any) ([]Peer, error) {
 		if !ok {
 			return nil, fmt.Errorf("invalid peers entry: missing port")
 		}
-		ip := net.ParseIP(ipStr)
-		if ip == nil || portVal < 1 || portVal > 65535 {
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil || portVal < 1 || portVal > 65535 {
 			continue // skip entries that would dial nowhere
 		}
-		peers = append(peers, Peer{IP: ip, Port: uint16(portVal)})
+		peers = append(peers, netip.AddrPortFrom(addr.Unmap(), uint16(portVal)))
 	}
 	return peers, nil
 }

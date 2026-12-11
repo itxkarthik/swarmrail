@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -724,13 +725,15 @@ func (m *Manager) SetPeers(peers []*peer.PeerConnection) {
 func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 	m.mu.Lock()
 	seenIDs := make(map[[20]byte]struct{}, len(m.peers)+len(peers))
-	seenEndpoints := make(map[string]struct{}, len(m.peers)+len(peers))
+	seenEndpoints := make(map[netip.AddrPort]struct{}, len(m.peers)+len(peers))
 	for _, existing := range m.peers {
 		if existing != nil {
 			if existing.PeerID() != ([20]byte{}) {
 				seenIDs[existing.PeerID()] = struct{}{}
 			}
-			seenEndpoints[existing.RemoteAddr()] = struct{}{}
+			if ap := existing.AddrPort(); ap.IsValid() {
+				seenEndpoints[ap] = struct{}{}
+			}
 		}
 	}
 	valid := make([]*peer.PeerConnection, 0, len(peers))
@@ -746,12 +749,13 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 			}
 			seenIDs[id] = struct{}{}
 		}
-		endpoint := candidate.RemoteAddr()
-		if _, duplicate := seenEndpoints[endpoint]; duplicate {
-			candidate.Close()
-			continue
+		if endpoint := candidate.AddrPort(); endpoint.IsValid() {
+			if _, duplicate := seenEndpoints[endpoint]; duplicate {
+				candidate.Close()
+				continue
+			}
+			seenEndpoints[endpoint] = struct{}{}
 		}
-		seenEndpoints[endpoint] = struct{}{}
 		valid = append(valid, candidate)
 	}
 	if len(valid) == 0 {

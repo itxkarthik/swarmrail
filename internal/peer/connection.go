@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -495,6 +496,17 @@ func (pc *PeerConnection) Done() <-chan struct{} {
 }
 
 // RemoteAddr returns the peer's IP:port as a string.
+// AddrPort returns the remote TCP address, IPv4-unmapped, or the zero value
+// for connections that are not TCP (such as net.Pipe in tests).
+func (pc *PeerConnection) AddrPort() netip.AddrPort {
+	tcp, ok := pc.conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return netip.AddrPort{}
+	}
+	ap := tcp.AddrPort()
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
 func (pc *PeerConnection) RemoteAddr() string {
 	return pc.conn.RemoteAddr().String()
 }

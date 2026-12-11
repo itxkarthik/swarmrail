@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/torrent"
-	"github.com/itxkarthik/swarmrail/internal/tracker"
 )
 
 const peerIDPrefix = "-SR0001-"
@@ -64,7 +64,7 @@ func countSetBits(bits []bool) int {
 // handshake; a non-nil result is written as the first message (BEP 3).
 // Interested is not sent here: the download worker sends it once the remote
 // shows a piece we lack.
-func ConnectToPeersWithContext(ctx context.Context, tf *torrent.TorrentFile, peers []tracker.Peer, localPeerID [20]byte, localBitfield func() *Message) ([]*PeerConnection, ConnectReport) {
+func ConnectToPeersWithContext(ctx context.Context, tf *torrent.TorrentFile, peers []netip.AddrPort, localPeerID [20]byte, localBitfield func() *Message) ([]*PeerConnection, ConnectReport) {
 	var (
 		mu          sync.Mutex
 		connections []*PeerConnection
@@ -80,7 +80,7 @@ func ConnectToPeersWithContext(ctx context.Context, tf *torrent.TorrentFile, pee
 	for _, p := range peers {
 		wg.Go(func() {
 			// TCP connect with timeout
-			addr := net.JoinHostPort(p.IP.String(), fmt.Sprintf("%d", p.Port))
+			addr := p.String()
 			dialer := net.Dialer{Timeout: 10 * time.Second}
 			conn, err := dialer.DialContext(ctx, "tcp", addr)
 			if err != nil {

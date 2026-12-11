@@ -43,13 +43,10 @@ func FuzzParseUDPAnnounce(f *testing.F) {
 		if err != nil {
 			return
 		}
-		want := 4
-		if ipv6 {
-			want = 16
-		}
 		for _, p := range parsed.Peers {
-			if len(p.IP) != want || p.Port == 0 {
-				t.Fatalf("accepted peer %v:%d", p.IP, p.Port)
+			// IPv6 replies may carry IPv4-mapped addresses, which are unmapped.
+			if !p.IsValid() || p.Port() == 0 || (!ipv6 && !p.Addr().Is4()) || p.Addr().Is4In6() {
+				t.Fatalf("accepted peer %v", p)
 			}
 		}
 	})

@@ -206,12 +206,21 @@ func TestAddPeersRejectsDuplicatePeerID(t *testing.T) {
 }
 
 func TestAddPeersRejectsDuplicateEndpoint(t *testing.T) {
-	firstClient, firstServer := net.Pipe()
-	defer firstServer.Close()
-	first := peer.NewPeerConnection(firstClient, [20]byte{1})
-	secondClient, secondServer := net.Pipe()
-	defer secondServer.Close()
-	second := peer.NewPeerConnection(secondClient, [20]byte{2})
+	// Two connections to one listener share a remote address and port.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dial := func(id byte) *peer.PeerConnection {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return peer.NewPeerConnection(conn, [20]byte{id})
+	}
+	first, second := dial(1), dial(2)
 	m := NewManager(&torrent.TorrentFile{Name: "dupe", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
 	if added := m.AddPeers([]*peer.PeerConnection{first, second}); added != 1 {
 		t.Fatalf("AddPeers() = %d, want one unique endpoint", added)

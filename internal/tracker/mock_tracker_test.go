@@ -3,9 +3,9 @@ package tracker
 import (
 	"encoding/binary"
 	"github.com/itxkarthik/swarmrail/internal/bencode"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"testing"
 )
@@ -17,7 +17,7 @@ type MockTrackerServer struct {
 	Server *httptest.Server
 	URL    string
 	// Configurable responses
-	Peers    []Peer
+	Peers    []netip.AddrPort
 	Interval int
 	// Error injection
 	FailNext   bool
@@ -33,9 +33,9 @@ type MockTrackerServer struct {
 // NewMockTrackerServer creates a new MockTrackerServer.
 func NewMockTrackerServer(t *testing.T) *MockTrackerServer {
 	m := &MockTrackerServer{
-		Peers: []Peer{
-			{IP: net.ParseIP("127.0.0.1"), Port: 6881},
-			{IP: net.ParseIP("127.0.0.1"), Port: 6882},
+		Peers: []netip.AddrPort{
+			netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 6881),
+			netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 6882),
 		},
 		Interval: 1800,
 	}
@@ -74,8 +74,8 @@ func (m *MockTrackerServer) handle(w http.ResponseWriter, r *http.Request) {
 	// Build compact peer binary
 	peersBin := make([]byte, len(m.Peers)*6)
 	for i, peer := range m.Peers {
-		copy(peersBin[i*6:], peer.IP.To4())
-		binary.BigEndian.PutUint16(peersBin[i*6+4:], peer.Port)
+		copy(peersBin[i*6:], peer.Addr().AsSlice())
+		binary.BigEndian.PutUint16(peersBin[i*6+4:], peer.Port())
 	}
 
 	resp, _ := bencode.Marshal(map[string]any{
