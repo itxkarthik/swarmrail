@@ -495,7 +495,6 @@ func (pc *PeerConnection) Done() <-chan struct{} {
 	return pc.ctx.Done()
 }
 
-// RemoteAddr returns the peer's IP:port as a string.
 // AddrPort returns the remote TCP address, IPv4-unmapped, or the zero value
 // for connections that are not TCP (such as net.Pipe in tests).
 func (pc *PeerConnection) AddrPort() netip.AddrPort {
@@ -507,6 +506,7 @@ func (pc *PeerConnection) AddrPort() netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
+// RemoteAddr returns the peer's IP:port as a string.
 func (pc *PeerConnection) RemoteAddr() string {
 	return pc.conn.RemoteAddr().String()
 }
