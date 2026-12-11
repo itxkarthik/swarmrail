@@ -166,3 +166,23 @@ func TestReannounceRetriesSoonWhenStarved(t *testing.T) {
 		t.Fatalf("starved wait = %s, want %s", first, minimumReannounceInterval)
 	}
 }
+
+// Even when starved, the early announce never comes sooner than a tracker's
+// "min interval".
+func TestReannounceStarvedRespectsMinInterval(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "test", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
+	var first time.Duration
+	runPeriodicReannounceWith(context.Background(), Config{
+		Torrent: tf, Manager: piece.NewManager(tf, nil),
+		InitialResults: []tracker.AnnounceResult{{URL: "http://tracker", Interval: 30 * time.Minute, MinInterval: 15 * time.Minute}},
+		Announce: func(context.Context, tracker.AnnounceRequest) (tracker.DiscoveryResult, error) {
+			return tracker.DiscoveryResult{}, nil
+		},
+	}, func(_ context.Context, interval time.Duration, _ <-chan struct{}) reannounceWake {
+		first = interval
+		return wakeStopped
+	})
+	if first != 15*time.Minute {
+		t.Fatalf("starved wait = %s, want the tracker's 15m min interval", first)
+	}
+}

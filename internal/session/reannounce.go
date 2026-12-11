@@ -47,12 +47,13 @@ func RunPeriodicReannounce(ctx context.Context, config Config) {
 
 func runPeriodicReannounceWith(ctx context.Context, config Config, wait reannounceWaitFunc) {
 	interval := reannounceInterval(config.InitialResults)
+	floor := starvedFloor(config.InitialResults)
 
 	for {
 		// Starved (e.g. a slow tracker missed the first announce and the
 		// fast one gave dead peers): ask again soon, not after 30 minutes.
 		if config.Manager.PeerCount() == 0 && config.Manager.WebSeedCount() == 0 {
-			interval = min(interval, minimumReannounceInterval)
+			interval = min(interval, floor)
 		}
 		var requests <-chan struct{}
 		if config.Controller != nil {
@@ -89,6 +90,7 @@ func runPeriodicReannounceWith(ctx context.Context, config Config, wait reannoun
 			interval = failedReannounceInterval
 		} else {
 			interval = reannounceInterval(discovery.Results)
+			floor = starvedFloor(discovery.Results)
 			if config.AddPeers != nil && len(discovery.Peers) > 0 {
 				config.AddPeers(discovery.Peers)
 			}
@@ -125,6 +127,18 @@ func reannounceInterval(results []tracker.AnnounceResult) time.Duration {
 		interval = tracker.DefaultAnnounceInterval
 	}
 	return max(interval, minimumReannounceInterval)
+}
+
+// starvedFloor is the soonest we may announce early: our own floor, or the
+// largest "min interval" any tracker asked for.
+func starvedFloor(results []tracker.AnnounceResult) time.Duration {
+	floor := minimumReannounceInterval
+	for _, result := range results {
+		if result.Err == nil {
+			floor = max(floor, result.MinInterval)
+		}
+	}
+	return floor
 }
 
 func MergeAnnounceResults(existing, latest []tracker.AnnounceResult) []tracker.AnnounceResult {

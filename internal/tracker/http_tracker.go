@@ -189,10 +189,12 @@ func parseHTTPResponse(body []byte) (AnnounceResponse, error) {
 	if seconds, ok := top["interval"].(int64); ok && seconds > 0 {
 		interval = time.Duration(seconds) * time.Second
 	}
+	var minInterval time.Duration
 	if seconds, ok := top["min interval"].(int64); ok && seconds > 0 {
-		interval = max(interval, time.Duration(seconds)*time.Second)
+		minInterval = time.Duration(seconds) * time.Second
+		interval = max(interval, minInterval)
 	}
-	response := AnnounceResponse{Interval: interval}
+	response := AnnounceResponse{Interval: interval, MinInterval: minInterval}
 	if id, ok := top["tracker id"].(string); ok {
 		response.TrackerID = id
 	}
