@@ -37,7 +37,14 @@ func newScriptedPeer(t *testing.T, tf *torrent.TorrentFile) (*peer.PeerConnectio
 // has a real address (127.0.0.1) for bans.
 func newTCPScriptedPeer(t *testing.T, tf *torrent.TorrentFile) (*peer.PeerConnection, *scriptedPeer) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return newTCPScriptedPeerFrom(t, tf, "127.0.0.1")
+}
+
+// newTCPScriptedPeerFrom is newTCPScriptedPeer with the remote at ip, a
+// loopback address, so tests can tell two peers apart by IP.
+func newTCPScriptedPeerFrom(t *testing.T, tf *torrent.TorrentFile, ip string) (*peer.PeerConnection, *scriptedPeer) {
+	t.Helper()
+	ln, err := net.Listen("tcp", ip+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,5 +713,58 @@ func TestBannedPeerNotAttached(t *testing.T) {
 	case <-pc.Done():
 	case <-time.After(time.Second):
 		t.Fatal("banned connection was attached and kept open")
+	}
+}
+
+// An attacker that slips bad blocks into pieces an honest peer also served
+// must be the only one banned (#27 smart ban). Each round the attacker wins
+// block 0 with zeros and the honest peer supplies block 1, so the piece
+// fails three times; then the honest peer serves it all and it verifies.
+func TestSmartBanBlamesOnlyTheBadBlockSender(t *testing.T) {
+	tf, payload := twoBlockTorrent()
+	pcA, honest := newTCPScriptedPeerFrom(t, tf, "127.0.0.1")
+	pcB, attacker := newTCPScriptedPeerFrom(t, tf, "127.0.0.2")
+	for _, sp := range []*scriptedPeer{honest, attacker} {
+		sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
+		sp.send(&peer.Message{ID: peer.MsgUnchoke})
+	}
+	m := NewManager(tf, []*peer.PeerConnection{pcA, pcB})
+	bans := bannedIPs(m)
+	dir, done := startDownload(t, m)
+
+	block0 := peer.PieceWork{Index: 0, Begin: 0, Length: blockSize}
+	block1 := peer.PieceWork{Index: 0, Begin: blockSize, Length: blockSize}
+	drain := func() { // endgame: both peers are asked for both blocks
+		for _, sp := range []*scriptedPeer{honest, attacker} {
+			for range 2 {
+				if _, ok := sp.nextRequest(2 * time.Second); !ok {
+					t.Fatal("missing request")
+				}
+			}
+		}
+	}
+	for range 3 {
+		drain()
+		attacker.send(peer.BuildPiece(0, 0, make([]byte, blockSize)))
+		<-honest.cancels // block 0 was taken from the attacker
+		honest.serve(block1, payload)
+	}
+	drain()
+	honest.serve(block0, payload)
+	honest.serve(block1, payload)
+	waitDownload(t, done, dir, tf, payload)
+
+	select {
+	case ip := <-bans:
+		if ip != netip.MustParseAddr("127.0.0.2") {
+			t.Fatalf("banned %v, want only the attacker 127.0.0.2", ip)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("attacker not banned")
+	}
+	select {
+	case ip := <-bans:
+		t.Fatalf("also banned %v", ip)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

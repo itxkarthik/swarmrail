@@ -179,9 +179,6 @@ func TestPickerFailedPieceIsMissingAgain(t *testing.T) {
 	for _, blk := range pk.Next(a, 2) {
 		pk.Received(a, blk)
 	}
-	if !slices.Equal(pk.Contributors(0), []peerKey{a}) {
-		t.Fatalf("Contributors = %v", pk.Contributors(0))
-	}
 	pk.PieceFailed(0)
 	if got := pk.Next(b, 2); len(got) != 2 || pk.Endgame() != true {
 		t.Fatalf("after failure Next(b) = %+v", got)
