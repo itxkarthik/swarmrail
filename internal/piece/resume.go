@@ -3,12 +3,11 @@ package piece
 import (
 	"crypto/sha1"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
+	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
 
@@ -18,8 +17,17 @@ const saveInterval = 1
 
 // ResumeState holds the persistence data for download resumption.
 type ResumeState struct {
-	InfoHash  string `json:"info_hash"`
-	Completed []bool `json:"completed"`
+	InfoHash  string
+	Completed []bool
+}
+
+// resumeFile is the on-disk form: the completed pieces as a BEP 3 style
+// packed bitfield. Files written before #25 hold a bool per piece in
+// "completed" instead; they still load.
+type resumeFile struct {
+	InfoHash string `json:"info_hash"`
+	Bitfield []byte `json:"bitfield,omitempty"`
+	Legacy   []bool `json:"completed,omitempty"`
 }
 
 // ResumeReport describes corrections made while validating persisted state.
@@ -42,11 +50,10 @@ func LegacyStateFilePath(outputPath, torrentName string) string {
 
 // SaveResume writes the current download state to disk atomically.
 func SaveResume(path string, infoHash [20]byte, completed []bool) error {
-	state := ResumeState{
-		InfoHash:  fmt.Sprintf("%040x", infoHash),
-		Completed: completed,
-	}
-	data, err := json.Marshal(state)
+	data, err := json.Marshal(resumeFile{
+		InfoHash: fmt.Sprintf("%040x", infoHash),
+		Bitfield: peer.BuildBitfieldBytes(completed),
+	})
 	if err != nil {
 		return fmt.Errorf("marshalling resume state: %w", err)
 	}
@@ -80,51 +87,61 @@ func SaveResume(path string, infoHash [20]byte, completed []bool) error {
 	return nil
 }
 
-// LoadResume reads a saved state from disk and validates it matches
-// the given infoHash. Returns nil if the file doesn't exist or
-// the infoHash doesn't match (caller should start fresh).
-func LoadResume(path string, infoHash [20]byte) (*ResumeState, error) {
+// LoadResume reads a saved state for a torrent of numPieces pieces. It fails
+// if the file is missing, belongs to another info hash, or has the wrong
+// number of pieces (caller should start fresh).
+func LoadResume(path string, infoHash [20]byte, numPieces int) (*ResumeState, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var state ResumeState
-	if err := json.Unmarshal(data, &state); err != nil {
+	var f resumeFile
+	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("parsing resume state: %w", err)
 	}
 	expected := fmt.Sprintf("%040x", infoHash)
-	if state.InfoHash != expected {
-		return nil, fmt.Errorf("info_hash mismatch: state=%s, torrent=%s", state.InfoHash, expected)
+	if f.InfoHash != expected {
+		return nil, fmt.Errorf("info_hash mismatch: state=%s, torrent=%s", f.InfoHash, expected)
 	}
-	return &state, nil
+	state := &ResumeState{InfoHash: f.InfoHash, Completed: f.Legacy}
+	if f.Legacy == nil {
+		if len(f.Bitfield) != (numPieces+7)/8 {
+			return nil, fmt.Errorf("resume bitfield is %d bytes, want %d for %d pieces", len(f.Bitfield), (numPieces+7)/8, numPieces)
+		}
+		state.Completed = peer.ParseBitfield(f.Bitfield, numPieces)
+	}
+	if len(state.Completed) != numPieces {
+		return nil, fmt.Errorf("resume piece count %d does not match torrent piece count %d", len(state.Completed), numPieces)
+	}
+	return state, nil
 }
 
-// LoadVerifiedResume loads the current or legacy state and verifies every
-// completed piece against the payload before it can be trusted.
-func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile) (*ResumeState, ResumeReport, error) {
+// LoadVerifiedResume loads the current or legacy state kept in outputPath and
+// verifies every completed piece against the payload in store before it can
+// be trusted.
+func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile, store Storage) (*ResumeState, ResumeReport, error) {
 	path := StateFilePath(outputPath, tf.Name, tf.InfoHash)
-	state, err := LoadResume(path, tf.InfoHash)
+	n := len(tf.PieceHashes)
+	state, err := LoadResume(path, tf.InfoHash, n)
 	legacy := false
 	if os.IsNotExist(err) {
 		legacyPath := LegacyStateFilePath(outputPath, tf.Name)
-		state, err = LoadResume(legacyPath, tf.InfoHash)
+		state, err = LoadResume(legacyPath, tf.InfoHash, n)
 		legacy = err == nil
 	}
 	if err != nil {
 		return nil, ResumeReport{}, err
 	}
-	if len(state.Completed) != len(tf.PieceHashes) {
-		return nil, ResumeReport{}, fmt.Errorf("resume piece count %d does not match torrent piece count %d", len(state.Completed), len(tf.PieceHashes))
-	}
 
 	report := ResumeReport{}
-	layout := newPayloadLayout(outputPath, tf)
+	buf := make([]byte, tf.PieceLength)
 	for index, complete := range state.Completed {
 		if !complete {
 			continue
 		}
-		data, readErr := layout.readPiece(index)
-		if readErr != nil || sha1.Sum(data) != tf.PieceHashes[index] {
+		start := int64(index) * tf.PieceLength
+		data := buf[:min(tf.PieceLength, tf.Length-start)]
+		if _, readErr := store.ReadAt(data, start); readErr != nil || sha1.Sum(data) != tf.PieceHashes[index] {
 			state.Completed[index] = false
 			report.ResetPieces++
 		}
@@ -140,75 +157,6 @@ func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile) (*ResumeStat
 		report.Migrated = true
 	}
 	return state, report, nil
-}
-
-// payloadLayout describes where a torrent's payload lives on disk. Build it
-// once per verification pass: readPiece then only does work for the files a
-// piece actually overlaps, so resuming a many-file torrent stays linear.
-type payloadLayout struct {
-	outputPath string
-	tf         *torrent.TorrentFile
-	lengths    []int64
-}
-
-func newPayloadLayout(outputPath string, tf *torrent.TorrentFile) *payloadLayout {
-	lengths := []int64{tf.Length}
-	if len(tf.Files) > 0 {
-		lengths = make([]int64, len(tf.Files))
-		for i, entry := range tf.Files {
-			lengths[i] = entry.Length
-		}
-	}
-	return &payloadLayout{outputPath: outputPath, tf: tf, lengths: lengths}
-}
-
-// path returns the on-disk path of file i.
-func (l *payloadLayout) path(i int) string {
-	if len(l.tf.Files) == 0 {
-		return filepath.Join(l.outputPath, l.tf.Name)
-	}
-	return filepath.Join(append([]string{l.outputPath, l.tf.Name}, l.tf.Files[i].Path...)...)
-}
-
-func (l *payloadLayout) readPiece(index int) ([]byte, error) {
-	start := int64(index) * l.tf.PieceLength
-	length := min(l.tf.PieceLength, l.tf.Length-start)
-	if length <= 0 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	data := make([]byte, length)
-	read := int64(0)
-	for _, s := range fileSpans(l.lengths, start, length) {
-		if len(l.tf.Files) > 0 && l.tf.Files[s.file].Pad {
-			read += s.length // zeros, already in data
-			continue
-		}
-		if err := readFileRange(l.path(s.file), data[s.bufOff:s.bufOff+s.length], s.fileOff); err != nil {
-			return nil, err
-		}
-		read += s.length
-	}
-	if read != length {
-		return nil, io.ErrUnexpectedEOF
-	}
-	return data, nil
-}
-
-// readFileRange fills p from path at off, failing if the file is too short.
-func readFileRange(path string, p []byte, off int64) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	n, err := file.ReadAt(p, off)
-	if n == len(p) {
-		return nil
-	}
-	if err == nil || errors.Is(err, io.EOF) {
-		err = io.ErrUnexpectedEOF
-	}
-	return err
 }
 
 // RemoveResume deletes the state file after a successful download.

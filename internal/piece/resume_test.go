@@ -3,10 +3,11 @@ package piece
 import (
 	"context"
 	"crypto/sha1"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 
@@ -38,7 +39,7 @@ func TestLoadVerifiedResumeResetsMissingSingleFilePieces(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, report, err := LoadVerifiedResume(dir, tf)
+	state, report, err := verifyResume(t, dir, tf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +74,7 @@ func TestLoadVerifiedResumeReadsPiecesAcrossMultipleFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, report, err := LoadVerifiedResume(dir, tf)
+	state, report, err := verifyResume(t, dir, tf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +95,7 @@ func TestLoadVerifiedResumeMigratesLegacyState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, report, err := LoadVerifiedResume(dir, tf)
+	state, report, err := verifyResume(t, dir, tf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +119,7 @@ func TestSaveResumeLeavesNoTemporaryFile(t *testing.T) {
 	if err := SaveResume(path, [20]byte{1}, []bool{false}); err != nil {
 		t.Fatalf("replacing existing state: %v", err)
 	}
-	state, err := LoadResume(path, [20]byte{1})
+	state, err := LoadResume(path, [20]byte{1}, 1)
 	if err != nil || len(state.Completed) != 1 || state.Completed[0] {
 		t.Fatalf("replacement state = %+v, err=%v", state, err)
 	}
@@ -148,37 +149,6 @@ func resumeTestTorrent(name string, pieces ...[]byte) *torrent.TorrentFile {
 	}
 }
 
-// Verifying one piece must only touch the files that piece overlaps. Building
-// a path for every file on every piece made resume of a many-file torrent
-// quadratic (files x pieces).
-func TestResumePieceReadCostIndependentOfFileCount(t *testing.T) {
-	const files = 10000
-	dir := t.TempDir()
-	tf := &torrent.TorrentFile{Name: "many", PieceLength: 1, Length: files}
-	for i := range files {
-		tf.Files = append(tf.Files, torrent.FileEntry{Length: 1, Path: []string{"f" + strconv.Itoa(i)}})
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "many"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "many", "f0"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	layout := newPayloadLayout(dir, tf)
-	allocs := testing.AllocsPerRun(20, func() {
-		data, err := layout.readPiece(0)
-		if err != nil || string(data) != "x" {
-			t.Fatalf("readPiece(0) = %q, %v", data, err)
-		}
-	})
-	// Opening one file costs a handful of allocations; one per file in the
-	// torrent would be at least 10,000.
-	if allocs > 50 {
-		t.Fatalf("readPiece allocated %.0f times for a one-file piece of a %d-file torrent", allocs, files)
-	}
-}
-
 func TestResumeVerifiesAcrossPadFile(t *testing.T) {
 	payload := []byte("abc\x00defg")
 	tf := resumeTestTorrent("bundle", payload)
@@ -200,7 +170,7 @@ func TestResumeVerifiesAcrossPadFile(t *testing.T) {
 	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true}); err != nil {
 		t.Fatal(err)
 	}
-	state, report, err := LoadVerifiedResume(dir, tf)
+	state, report, err := verifyResume(t, dir, tf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,4 +201,61 @@ func TestSessionDownloadedExcludesResumedPieces(t *testing.T) {
 	if got := m.CompletedBytes(); got != 6 {
 		t.Fatalf("CompletedBytes() = %d, want 6", got)
 	}
+}
+
+// #25: a 10,000-piece state is a packed bitfield, not a JSON bool per piece.
+func TestSaveResumeWritesPackedBitfield(t *testing.T) {
+	completed := make([]bool, 10000)
+	for i := range completed {
+		completed[i] = i%2 == 0
+	}
+	path := filepath.Join(t.TempDir(), "s.gtstate")
+	if err := SaveResume(path, [20]byte{1}, completed); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) >= 2048 || strings.Contains(string(data), `"completed"`) {
+		t.Fatalf("state is %d bytes (want < 2048, no \"completed\" key)", len(data))
+	}
+	state, err := LoadResume(path, [20]byte{1}, len(completed))
+	if err != nil || !slices.Equal(state.Completed, completed) {
+		t.Fatalf("round trip lost pieces (err=%v)", err)
+	}
+}
+
+// Files written before #25 hold "completed": [bools]; they must still load.
+func TestLoadResumeReadsLegacyBoolArray(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.gtstate")
+	legacy := fmt.Sprintf(`{"info_hash":"%040x","completed":[true,false,true]}`, [20]byte{1})
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadResume(path, [20]byte{1}, 3)
+	if err != nil || !slices.Equal(state.Completed, []bool{true, false, true}) {
+		t.Fatalf("state = %+v, err = %v", state, err)
+	}
+}
+
+func TestLoadResumeRejectsShortBitfield(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.gtstate")
+	if err := SaveResume(path, [20]byte{1}, make([]bool, 8)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadResume(path, [20]byte{1}, 9); err == nil {
+		t.Fatal("a 1-byte bitfield loaded for 9 pieces")
+	}
+}
+
+// verifyResume runs LoadVerifiedResume over the files in dir, as main does.
+func verifyResume(t *testing.T, dir string, tf *torrent.TorrentFile) (*ResumeState, ResumeReport, error) {
+	t.Helper()
+	store, err := OpenFileStorage(dir, tf, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return LoadVerifiedResume(dir, tf, store)
 }
