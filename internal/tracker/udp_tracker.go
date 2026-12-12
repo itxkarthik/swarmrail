@@ -218,7 +218,7 @@ func checkAction(resp []byte, want uint32) error {
 	case want:
 		return nil
 	case ActionError:
-		return fmt.Errorf("tracker error: %s", sanitizeTrackerText(resp[8:]))
+		return &TrackerError{Reason: sanitizeTrackerText(resp[8:])}
 	default:
 		return fmt.Errorf("%w: action %d, want %d", errUDPMalformed, action, want)
 	}
