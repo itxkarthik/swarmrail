@@ -17,8 +17,8 @@ func TestAnnounceHTTPWithTorrentFile(t *testing.T) {
 		t.Skipf("missing %s: %v", torrentPath, err)
 	}
 
-	var tf torrent.TorrentFile
-	if err := tf.Parse(data); err != nil {
+	tf, err := torrent.Parse(data)
+	if err != nil {
 		t.Fatalf("failed to parse torrent: %v", err)
 	}
 
