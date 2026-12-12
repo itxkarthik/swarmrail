@@ -5,7 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -156,6 +156,9 @@ func run() error {
 	}
 
 	m := piece.NewManager(tf, nil)
+	if !*tuiMode {
+		m.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	}
 	statePath := piece.StateFilePath(outputPath, tf.Name, tf.InfoHash)
 
 	// resume=true: never truncate a payload already on disk.
@@ -286,7 +289,6 @@ func run() error {
 }
 
 func runTUIFlow(parent context.Context, m *piece.Manager, store piece.Storage, statePath string, tf *torrent.TorrentFile, peerID [20]byte, port uint16, peerListener *session.PeerListener) error {
-	m.SetLogWriter(io.Discard) // suppress stderr progress in TUI mode
 	doneCh := make(chan error, 1)
 	workerResult := make(chan error, 1)
 	ctx, cancel := context.WithCancel(parent)

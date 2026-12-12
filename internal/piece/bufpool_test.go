@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
-	"io"
 	"net"
 	"testing"
 
@@ -71,7 +70,6 @@ func TestDownloadRecyclesPieceBuffers(t *testing.T) {
 	}()
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	m.SetLogWriter(io.Discard)
 	if err := m.Run(context.Background(), NewMemStorage(tf.Length), nil); err != nil {
 		t.Fatal(err)
 	}

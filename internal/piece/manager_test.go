@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"errors"
-	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -119,7 +118,6 @@ func TestDownloadWebSeedOnly(t *testing.T) {
 		0: piece0,
 		1: piece1,
 	}}}
-	m.SetLogWriter(io.Discard)
 
 	store := NewMemStorage(tf.Length)
 	if err := m.Run(context.Background(), store, nil); err != nil {
@@ -145,7 +143,6 @@ func TestDownloadAcceptsPeerAddedAtRuntime(t *testing.T) {
 	}
 
 	m := NewManager(tf, nil)
-	m.SetLogWriter(io.Discard)
 	store := NewMemStorage(tf.Length)
 	done := make(chan error, 1)
 	go func() { done <- m.Run(context.Background(), store, nil) }()
@@ -237,7 +234,6 @@ func TestDownloadCancellationPersistsResumeState(t *testing.T) {
 	dormant, closeDormant := newServingPeer(t, []bool{false}, nil)
 	defer closeDormant()
 	m := NewManager(tf, []*peer.PeerConnection{dormant})
-	m.SetLogWriter(io.Discard)
 	dir := t.TempDir()
 	statePath := StateFilePath(dir, tf.Name, tf.InfoHash)
 	m.SetResumePath(statePath)
@@ -356,7 +352,6 @@ func TestWebseedWorkerRetriesTransientErrors(t *testing.T) {
 	m := NewManager(tf, nil)
 	m.webseedRetry = 10 * time.Millisecond
 	m.webseeds = []webseed.Source{&flakySeed{fakeWebSeed: fakeWebSeed{pieces: map[uint32][]byte{0: piece0}}, failures: 2}}
-	m.SetLogWriter(io.Discard)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -371,7 +366,6 @@ func TestWebseedWorkerStopsOnCancel(t *testing.T) {
 	m.webseedRetry = 10 * time.Millisecond
 	seed := &flakySeed{failures: 1 << 30}
 	m.webseeds = []webseed.Source{seed}
-	m.SetLogWriter(io.Discard)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -460,7 +454,6 @@ func TestAddPeersCapsAtMaxPeers(t *testing.T) {
 // nothing; Download must not overwrite the caller's status with a guess.
 func TestDownloadKeepsCallerStatusWithNoPeersYet(t *testing.T) {
 	m := NewManager(oneByteTorrent(), nil)
-	m.SetLogWriter(io.Discard)
 	m.SetStatus("Connecting to 3 peer(s)")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

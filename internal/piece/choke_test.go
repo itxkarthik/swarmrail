@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
-	"io"
 	"net"
 	"net/netip"
 	"runtime"
@@ -145,7 +144,6 @@ func twoBlockTorrent() (*torrent.TorrentFile, []byte) {
 
 func startDownload(t *testing.T, m *Manager) (*MemStorage, <-chan error) {
 	t.Helper()
-	m.SetLogWriter(io.Discard)
 	store := NewMemStorage(int64(m.totalLength))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -815,7 +813,6 @@ func TestSlowDiskPausesRequests(t *testing.T) {
 	sp.send(&peer.Message{ID: peer.MsgUnchoke})
 	waitFor(t, time.Second, func() bool { return !pc.PeerChoking() })
 	m := NewManager(tf, nil)
-	m.SetLogWriter(io.Discard)
 	l := newLoop(m, NewMemStorage(tf.Length))
 	t.Cleanup(func() { close(l.stop); l.storing.Wait() })
 	l.attach(pc)
@@ -853,7 +850,6 @@ func TestSlowDiskPausesRequests(t *testing.T) {
 func TestSlowDiskPausesWebseedClaims(t *testing.T) {
 	tf, _ := oneBlockPieces(maxStoring + 2)
 	m := NewManager(tf, nil)
-	m.SetLogWriter(io.Discard)
 	l := newLoop(m, NewMemStorage(tf.Length))
 	t.Cleanup(func() { close(l.stop); l.storing.Wait() })
 	l.inStore = maxStoring // storage is full
@@ -904,7 +900,6 @@ func TestHashersBoundedByGOMAXPROCS(t *testing.T) {
 	sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0xff, 0xc0}})
 	sp.send(&peer.Message{ID: peer.MsgUnchoke})
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	m.SetLogWriter(io.Discard)
 	g := &gateStorage{MemStorage: NewMemStorage(tf.Length), release: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

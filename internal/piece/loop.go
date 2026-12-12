@@ -168,7 +168,6 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 			l.m.saveResume()
 			l.lastSave = l.verified
 		}
-		fmt.Fprintln(l.m.logWriter) // end the progress line
 		if onComplete == nil {
 			return true
 		}
@@ -477,8 +476,6 @@ func (l *loop) finish(d pieceDone) error {
 		lp.pc.SendHave(uint32(d.index))
 		lp.pc.SetInterested(l.pk.Wants(lp.key))
 	}
-	fmt.Fprintf(l.m.logWriter, "\rProgress %d/%d pieces (%.1f%%)  ",
-		l.verified, l.m.totalPieces, float64(l.verified)/float64(l.m.totalPieces)*100)
 	return nil
 }
 
@@ -487,7 +484,7 @@ func (l *loop) finish(d pieceDone) error {
 // skipped.
 func (l *loop) strike(ips []netip.Addr) {
 	for _, ip := range l.failures.Failed(ips) {
-		fmt.Fprintf(l.m.logWriter, "\nBanning %v: %d bad pieces\n", ip, banAfterFailures)
+		l.m.log.Warn("banning peer", "ip", ip, "bad_pieces", banAfterFailures)
 		l.m.ban(ip)
 		for _, lp := range l.peers {
 			if lp.addr == ip {
