@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -869,5 +870,61 @@ func TestSlowDiskPausesWebseedClaims(t *testing.T) {
 	case <-reply:
 	default:
 		t.Fatal("waiting webseed not served once storage had room")
+	}
+}
+
+// gateStorage blocks every WriteAt until release closes, and records the
+// most writes it ever saw at once.
+type gateStorage struct {
+	*MemStorage
+	release         chan struct{}
+	mu              sync.Mutex
+	active, maxSeen int
+}
+
+func (g *gateStorage) WriteAt(p []byte, off int64) (int, error) {
+	g.mu.Lock()
+	g.active++
+	g.maxSeen = max(g.maxSeen, g.active)
+	g.mu.Unlock()
+	<-g.release
+	g.mu.Lock()
+	g.active--
+	g.mu.Unlock()
+	return g.MemStorage.WriteAt(p, off)
+}
+
+// #33: hashing and writing run on at most GOMAXPROCS goroutines at once, so
+// a burst of finished pieces cannot start maxStoring SHA-1s and writes.
+func TestHashersBoundedByGOMAXPROCS(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	tf, payload := oneBlockPieces(maxStoring + 2)
+	pc, sp := newScriptedPeer(t, tf)
+	sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0xff, 0xc0}})
+	sp.send(&peer.Message{ID: peer.MsgUnchoke})
+	m := NewManager(tf, []*peer.PeerConnection{pc})
+	m.SetLogWriter(io.Discard)
+	g := &gateStorage{MemStorage: NewMemStorage(tf.Length), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- m.Run(ctx, g, nil) }()
+	defer func() { cancel(); close(g.release); <-done }()
+
+	for range maxStoring { // fill storage while every write is held
+		w, ok := sp.nextRequest(2 * time.Second)
+		if !ok {
+			t.Fatal("no request")
+		}
+		off := w.Index * blockSize
+		sp.send(peer.BuildPiece(uint32(w.Index), uint32(w.Begin), payload[off:off+w.Length]))
+	}
+	time.Sleep(200 * time.Millisecond) // let every hasher reach WriteAt
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.maxSeen > 2 {
+		t.Fatalf("%d writes ran at once, want at most GOMAXPROCS=2", g.maxSeen)
+	}
+	if g.maxSeen == 0 {
+		t.Fatal("no write started")
 	}
 }

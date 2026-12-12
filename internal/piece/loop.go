@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -94,6 +95,7 @@ type loop struct {
 	wsResults chan wsResult
 	stop      chan struct{} // closed when run returns
 	storing   sync.WaitGroup
+	hashSlots chan struct{} // one per CPU: bounds concurrent hash+write (#33)
 
 	peers    map[*peer.PeerConnection]*loopPeer
 	byKey    map[peerKey]*loopPeer
@@ -118,6 +120,7 @@ func newLoop(m *Manager, store Storage) *loop {
 		events:    make(chan peer.Event, 64),
 		admit:     make(chan *peer.PeerConnection),
 		stored:    make(chan pieceDone),
+		hashSlots: make(chan struct{}, runtime.GOMAXPROCS(0)),
 		claims:    make(chan wsClaim),
 		wsResults: make(chan wsResult),
 		stop:      make(chan struct{}),
@@ -346,12 +349,19 @@ func (l *loop) refill() {
 	}
 }
 
-// store hashes and writes a finished piece off the loop. Block hashes are
-// added when the piece fails, or verifies with suspects to judge.
+// store hashes and writes a finished piece off the loop, on at most
+// GOMAXPROCS goroutines at once; maxStoring bounds how many wait. Block
+// hashes are added when the piece fails, or verifies with suspects to judge.
 func (l *loop) store(i int, buf []byte) {
 	judging := len(l.suspects[i]) > 0
 	l.inStore++
 	l.storing.Go(func() {
+		select {
+		case l.hashSlots <- struct{}{}:
+		case <-l.stop:
+			l.m.bufs.put(buf)
+			return
+		}
 		d := pieceDone{index: i, ok: l.m.verifyPiece(uint32(i), buf)}
 		if !d.ok || judging {
 			for begin := 0; begin < len(buf); begin += blockSize {
@@ -364,6 +374,7 @@ func (l *loop) store(i int, buf []byte) {
 			}
 		}
 		l.m.bufs.put(buf) // WriteAt copies the data and keeps nothing
+		<-l.hashSlots
 		select {
 		case l.stored <- d:
 		case <-l.stop:
