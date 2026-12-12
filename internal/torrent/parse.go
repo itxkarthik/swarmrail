@@ -20,113 +20,126 @@ type FileEntry struct {
 }
 
 type TorrentFile struct {
-	Announce     string
-	AnnounceList []string // all tracker URLs (including the primary), for fallback
-	URLList      []string // BEP 19 webseed URLs
-	HTTPSeeds    []string // BEP 17 HTTP seed script URLs
-	InfoHash     [20]byte
-	PieceHashes  [][20]byte
-	PieceLength  int64
-	Length       int64
-	Name         string
-	Files        []FileEntry
-	Private      bool // BEP 27: use only the torrent's trackers (no DHT, PEX or LSD)
+	Announce      string
+	AnnounceList  []string   // all tracker URLs (including the primary), for fallback
+	AnnounceTiers [][]string // BEP 12 tiers in file order; [[Announce]] without announce-list
+	URLList       []string   // BEP 19 webseed URLs
+	HTTPSeeds     []string   // BEP 17 HTTP seed script URLs
+	InfoHash      [20]byte
+	PieceHashes   [][20]byte
+	PieceLength   int64
+	Length        int64
+	Name          string
+	Files         []FileEntry
+	Private       bool // BEP 27: use only the torrent's trackers (no DHT, PEX or LSD)
 }
 
 // Parse decodes and validates a .torrent file.
-func Parse(data []byte) (*TorrentFile, error) {
-	tf := new(TorrentFile)
-	if err := tf.Parse(data); err != nil {
+func Parse(rawTorrent []byte) (*TorrentFile, error) {
+	decoded, _, err := bencode.Decode(rawTorrent)
+	if err != nil {
 		return nil, err
 	}
+	top, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("invalid torrent: expected top-level dict")
+	}
+	infoRaw, infoMap, err := extractInfo(rawTorrent)
+	if err != nil {
+		return nil, err
+	}
+	tf, err := parseInfo(infoRaw, infoMap)
+	if err != nil {
+		return nil, err
+	}
+	tf.Announce, tf.AnnounceList, tf.AnnounceTiers = extractAnnounce(top)
+	tf.URLList = extractStringOrList(top, "url-list")
+	tf.HTTPSeeds = extractStringList(top, "httpseeds")
 	return tf, nil
 }
 
-// Parse decodes rawTorrent into tf. Prefer the package-level Parse.
-func (tf *TorrentFile) Parse(rawTorrent []byte) error {
-	decoded, _, err := bencode.Decode(rawTorrent)
+// ParseInfo decodes and validates a bare info dictionary, such as BEP 9
+// metadata. The result has no trackers or webseeds.
+func ParseInfo(info []byte) (*TorrentFile, error) {
+	decoded, rest, err := bencode.Decode(info)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	top, ok := decoded.(map[string]any)
-	if !ok {
-		return fmt.Errorf("invalid torrent: expected top-level dict")
+	infoMap, ok := decoded.(map[string]any)
+	if !ok || len(rest) != 0 {
+		return nil, fmt.Errorf("invalid torrent: info is not a single dict")
 	}
+	return parseInfo(info, infoMap)
+}
 
-	tf.Announce, tf.AnnounceList = extractAnnounce(top)
-	tf.URLList = extractStringOrList(top, "url-list")
-	tf.HTTPSeeds = extractStringList(top, "httpseeds")
-
-	infoRaw, infoMap, err := extractInfo(rawTorrent)
-	if err != nil {
-		return err
-	}
+// parseInfo validates infoMap, decoded from the raw bytes infoRaw.
+func parseInfo(infoRaw []byte, infoMap map[string]any) (*TorrentFile, error) {
+	tf := new(TorrentFile)
 	tf.computeInfoHash(infoRaw)
 
 	pieceLength, ok := infoMap["piece length"].(int64)
 	if !ok {
-		return fmt.Errorf("invalid torrent: missing piece length")
+		return nil, fmt.Errorf("invalid torrent: missing piece length")
 	}
 	if pieceLength <= 0 {
-		return fmt.Errorf("invalid torrent: piece length must be positive")
+		return nil, fmt.Errorf("invalid torrent: piece length must be positive")
 	}
 	// Only the upper bound matters for safety; real torrents with
 	// non-power-of-two lengths exist, so no other shape is enforced.
 	if pieceLength > MaxPieceLength {
-		return fmt.Errorf("invalid torrent: piece length %d exceeds %d", pieceLength, MaxPieceLength)
+		return nil, fmt.Errorf("invalid torrent: piece length %d exceeds %d", pieceLength, MaxPieceLength)
 	}
 
 	length, hasLength := infoMap["length"].(int64)
 	filesVal, hasFiles := infoMap["files"].([]any)
 	if hasLength && hasFiles {
-		return fmt.Errorf("invalid torrent: both length and files present")
+		return nil, fmt.Errorf("invalid torrent: both length and files present")
 	}
 	if hasLength {
 		if length < 0 {
-			return fmt.Errorf("invalid torrent: negative length")
+			return nil, fmt.Errorf("invalid torrent: negative length")
 		}
 	} else {
 		if !hasFiles {
-			return fmt.Errorf("invalid torrent: missing length")
+			return nil, fmt.Errorf("invalid torrent: missing length")
 		}
 		filesLength, err := sumFilesLength(filesVal)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		length = filesLength
 
 		entries, err := parseFileEntries(filesVal)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		tf.Files = entries
 	}
 	name, ok := infoMap["name"].(string)
 	if !ok {
-		return fmt.Errorf("invalid torrent: missing name")
+		return nil, fmt.Errorf("invalid torrent: missing name")
 	}
 	if name == "" {
-		return fmt.Errorf("invalid torrent: empty name")
+		return nil, fmt.Errorf("invalid torrent: empty name")
 	}
 	if !safePathComponent(name) {
-		return fmt.Errorf("invalid torrent: unsafe name %q", name)
+		return nil, fmt.Errorf("invalid torrent: unsafe name %q", name)
 	}
 	piecesStr, ok := infoMap["pieces"].(string)
 	if !ok {
-		return fmt.Errorf("invalid torrent: missing pieces")
+		return nil, fmt.Errorf("invalid torrent: missing pieces")
 	}
 
 	pieceHashes, err := splitPieceHashes([]byte(piecesStr))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	expectedPieces := int((length + pieceLength - 1) / pieceLength)
 	if expectedPieces == 0 && length == 0 {
 		expectedPieces = 0
 	}
 	if len(pieceHashes) != expectedPieces {
-		return fmt.Errorf("invalid torrent: pieces count %d does not match length %d and piece length %d", len(pieceHashes), length, pieceLength)
+		return nil, fmt.Errorf("invalid torrent: pieces count %d does not match length %d and piece length %d", len(pieceHashes), length, pieceLength)
 	}
 
 	tf.PieceLength = pieceLength
@@ -136,44 +149,42 @@ func (tf *TorrentFile) Parse(rawTorrent []byte) error {
 	private, _ := infoMap["private"].(int64)
 	tf.Private = private == 1
 
-	return nil
+	return tf, nil
 }
 
-// extractAnnounce tries announce → announce-list to find tracker URLs.
-// url-list (BEP 19 webseeds) is intentionally separate from tracker URLs.
-// Returns the primary announce URL and the full deduplicated list of all tracker URLs.
-func extractAnnounce(top map[string]any) (string, []string) {
-	announce := ""
-	if a, ok := top["announce"].(string); ok && a != "" {
-		announce = a
-	}
-
-	// Collect from announce-list (BEP 12)
+// extractAnnounce returns the primary announce URL, every tracker URL
+// deduplicated with the primary first, and the BEP 12 tiers (repeats and
+// empty tiers dropped). url-list (BEP 19 webseeds) is not a tracker list.
+func extractAnnounce(top map[string]any) (string, []string, [][]string) {
+	announce, _ := top["announce"].(string)
 	seen := make(map[string]bool)
 	var all []string
+	var tiers [][]string
 	if list, ok := top["announce-list"].([]any); ok {
 		for _, tier := range list {
-			group, ok := tier.([]any)
-			if !ok {
-				continue
-			}
+			group, _ := tier.([]any)
+			var urls []string
 			for _, entry := range group {
 				s, ok := entry.(string)
 				if !ok || s == "" || seen[s] {
 					continue
 				}
 				seen[s] = true
-				all = append(all, s)
+				urls = append(urls, s)
+			}
+			if len(urls) > 0 {
+				tiers = append(tiers, urls)
+				all = append(all, urls...)
 			}
 		}
 	}
-
-	// Ensure primary announce is first in the list
 	if announce != "" && !seen[announce] {
 		all = append([]string{announce}, all...)
 	}
-
-	return announce, all
+	if tiers == nil && announce != "" {
+		tiers = [][]string{{announce}}
+	}
+	return announce, all, tiers
 }
 
 func extractStringOrList(top map[string]any, key string) []string {

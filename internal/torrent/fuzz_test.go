@@ -14,8 +14,8 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("d8:announce3:url4:infod6:lengthi10e4:name1:a12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"))
 	f.Add([]byte("d4:infod5:filesld6:lengthi1e4:pathl1:aeee4:name1:d12:piece lengthi1e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		var tf TorrentFile
-		if err := tf.Parse(data); err != nil {
+		tf, err := Parse(data)
+		if err != nil {
 			return
 		}
 		if tf.PieceLength <= 0 || tf.Length < 0 {
