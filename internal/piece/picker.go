@@ -42,6 +42,7 @@ type picker struct {
 	verified                 int
 	avail                    []int
 	has                      map[peerKey][]bool
+	hasCount                 map[peerKey]int // pieces in has[key]
 	wanted                   map[peerKey]int // pieces a peer has that we lack
 	outstanding              map[peerKey]map[Block]struct{}
 	pieces                   map[int]*pieceState
@@ -59,6 +60,7 @@ func newPicker(pieceLength, totalLength int64, completed []bool, rng *rand.Rand)
 		verifiedSet: slices.Clone(completed),
 		avail:       make([]int, len(completed)),
 		has:         map[peerKey][]bool{},
+		hasCount:    map[peerKey]int{},
 		paroled:     map[int]bool{},
 		wanted:      map[peerKey]int{},
 		outstanding: map[peerKey]map[Block]struct{}{},
@@ -107,6 +109,7 @@ func (pk *picker) PeerHas(key peerKey, i int) {
 	}
 	if !has[i] {
 		has[i] = true
+		pk.hasCount[key]++
 		pk.avail[i]++
 		if !pk.verifiedSet[i] {
 			pk.wanted[key]++
@@ -122,6 +125,7 @@ func (pk *picker) PeerGone(key peerKey) []Block {
 		}
 	}
 	delete(pk.has, key)
+	delete(pk.hasCount, key)
 	delete(pk.wanted, key)
 	out := make([]Block, 0, len(pk.outstanding[key]))
 	for b := range pk.outstanding[key] {
@@ -136,6 +140,9 @@ func (pk *picker) PeerGone(key peerKey) []Block {
 // Wants reports whether key has a piece we have not verified, which is when
 // BEP 3 says we should be interested in it.
 func (pk *picker) Wants(key peerKey) bool { return pk.wanted[key] > 0 }
+
+// isSeed reports that key has every piece.
+func (pk *picker) isSeed(key peerKey) bool { return pk.hasCount[key] == pk.numPieces }
 
 func (pk *picker) outstandingCount(key peerKey) int { return len(pk.outstanding[key]) }
 
