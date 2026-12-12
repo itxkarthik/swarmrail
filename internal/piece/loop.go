@@ -160,6 +160,8 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 	defer tick.Stop()
 	chokeTick := time.NewTicker(l.m.chokeEvery)
 	defer chokeTick.Stop()
+	saveTick := time.NewTicker(l.m.saveEvery)
+	defer saveTick.Stop()
 	for l.verified < l.m.totalPieces {
 		select {
 		case ev := <-l.events:
@@ -179,6 +181,11 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 			l.tick(now, every)
 		case now := <-chokeTick.C:
 			l.chokeRound(now)
+		case <-saveTick.C:
+			if l.verified != l.lastSave {
+				l.m.saveResume()
+				l.lastSave = l.verified
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -433,12 +440,6 @@ func (l *loop) finish(d pieceDone) error {
 	}
 	fmt.Fprintf(l.m.logWriter, "\rProgress %d/%d pieces (%.1f%%)  ",
 		l.verified, l.m.totalPieces, float64(l.verified)/float64(l.m.totalPieces)*100)
-	if l.m.savePath != "" && l.verified-l.lastSave >= saveInterval {
-		if err := SaveResume(l.m.savePath, l.m.infoHash, l.m.Completed()); err != nil {
-			fmt.Fprintf(l.m.logWriter, "\nWarning: failed to save resume state: %v\n", err)
-		}
-		l.lastSave = l.verified
-	}
 	return nil
 }
 
