@@ -222,7 +222,7 @@ func TestSessionDownloadedExcludesResumedPieces(t *testing.T) {
 	m.webseeds = []webseed.Source{&fakeWebSeed{pieces: map[uint32][]byte{1: piece1}}}
 	m.SetLogWriter(io.Discard)
 
-	if err := m.Download(context.Background(), t.TempDir(), true); err != nil {
+	if err := m.Run(context.Background(), NewMemStorage(tf.Length), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.SessionDownloadedBytes(); got != uint64(len(piece1)) {

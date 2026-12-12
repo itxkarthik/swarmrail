@@ -6,8 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,12 +121,12 @@ func TestDownloadWebSeedOnly(t *testing.T) {
 	}}}
 	m.SetLogWriter(io.Discard)
 
-	dir := t.TempDir()
-	if err := m.Download(context.Background(), dir, true); err != nil {
+	store := NewMemStorage(tf.Length)
+	if err := m.Run(context.Background(), store, nil); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "out.bin"))
-	if err != nil {
+	data := make([]byte, tf.Length)
+	if _, err := store.ReadAt(data, 0); err != nil {
 		t.Fatal(err)
 	}
 	if string(data) != "abcdef" {
@@ -148,9 +146,9 @@ func TestDownloadAcceptsPeerAddedAtRuntime(t *testing.T) {
 
 	m := NewManager(tf, nil)
 	m.SetLogWriter(io.Discard)
-	dir := t.TempDir()
+	store := NewMemStorage(tf.Length)
 	done := make(chan error, 1)
-	go func() { done <- m.Download(context.Background(), dir, true) }()
+	go func() { done <- m.Run(context.Background(), store, nil) }()
 
 	deadline := time.Now().Add(time.Second)
 	for {
@@ -182,8 +180,8 @@ func TestDownloadAcceptsPeerAddedAtRuntime(t *testing.T) {
 		t.Fatal("download did not complete from runtime peer")
 	}
 
-	written, err := os.ReadFile(filepath.Join(dir, "dynamic.bin"))
-	if err != nil {
+	written := make([]byte, tf.Length)
+	if _, err := store.ReadAt(written, 0); err != nil {
 		t.Fatal(err)
 	}
 	if string(written) != string(data) {
@@ -246,7 +244,7 @@ func TestDownloadCancellationPersistsResumeState(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- m.Download(ctx, dir, true) }()
+	go func() { done <- m.Run(ctx, NewMemStorage(tf.Length), nil) }()
 	time.Sleep(20 * time.Millisecond)
 	cancel()
 	if err := <-done; err != context.Canceled {
@@ -362,7 +360,7 @@ func TestWebseedWorkerRetriesTransientErrors(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := m.Download(ctx, t.TempDir(), false); err != nil {
+	if err := m.Run(ctx, NewMemStorage(tf.Length), nil); err != nil {
 		t.Fatalf("download with a webseed that recovers: %v", err)
 	}
 }
@@ -377,7 +375,7 @@ func TestWebseedWorkerStopsOnCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- m.Download(ctx, t.TempDir(), false) }()
+	go func() { done <- m.Run(ctx, NewMemStorage(tf.Length), nil) }()
 	time.Sleep(200 * time.Millisecond)
 	cancel()
 	select {
@@ -466,7 +464,7 @@ func TestDownloadKeepsCallerStatusWithNoPeersYet(t *testing.T) {
 	m.SetStatus("Connecting to 3 peer(s)")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- m.Download(ctx, t.TempDir(), false) }()
+	go func() { done <- m.Run(ctx, NewMemStorage(1), nil) }()
 	m.AddPeers([]*peer.PeerConnection{pipePeer(t, [20]byte{7})}) // races the start, as the swarm does
 	time.Sleep(50 * time.Millisecond)
 	cancel()

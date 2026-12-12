@@ -46,12 +46,10 @@ type Manager struct {
 	banHook      func(netip.Addr)    // told about each new ban; guarded by mu
 	webseeds     []webseed.Source
 	completed    []bool
-	bufs         *bufList            // recycled piece buffers
-	outputName   string              // torrent name for output files
-	files        []torrent.FileEntry // multi-file entries (nil for single-file)
+	bufs         *bufList // recycled piece buffers
+	outputName   string   // torrent name for output files
 
 	requestTimeout time.Duration // snub timeout for outstanding block requests
-	preallocate    bool          // reserve each file's full size up front (--preallocate)
 	webseedRetry   time.Duration // first webseed backoff; doubles to maxWebseedRetry
 	chokeEvery     time.Duration // how often the choker re-picks whom to upload to
 
@@ -65,7 +63,7 @@ type Manager struct {
 	infoHash [20]byte // for matching saved state
 
 	// Upload support
-	pw          *PieceWriter                // set during Download for serving uploaded pieces
+	store       Storage                     // set during Run for serving uploaded pieces
 	admit       chan<- *peer.PeerConnection // the running loop's; nil when idle
 	loopDone    <-chan struct{}
 	downloading bool
@@ -85,7 +83,6 @@ func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager 
 		peers:          peers,
 		webseeds:       webseed.NewSources(tf),
 		outputName:     tf.Name,
-		files:          tf.Files,
 		completed:      make([]bool, len(tf.PieceHashes)),
 		bufs:           newBufList(int(tf.PieceLength), 16),
 		requestTimeout: defaultRequestTimeout,
@@ -115,17 +112,16 @@ func (m *Manager) watchPeer(p *peer.PeerConnection) {
 	}()
 }
 
-// Download fetches every missing piece from the registered peers, peers
-// added later through AddPeers, and the webseeds, writing verified pieces
-// to outputPath. One loop goroutine drives it; see loop.
+// Run fetches every missing piece from the registered peers, peers added
+// later through AddPeers, and the webseeds, writing verified pieces to store
+// and serving uploads from it. One loop goroutine drives it; see loop. The
+// caller owns store and closes it after Run returns. Pieces already marked
+// completed are skipped. If EnablePeriodicSave was called, progress is saved
+// every saveInterval pieces and when Run returns early.
 //
-// When resume is true, the file writer preserves existing data, and pieces
-// already marked completed are skipped. If EnablePeriodicSave was called,
-// progress is saved every saveInterval pieces and when Download returns
-// early.
-//
-// Blocks until all pieces are stored, ctx ends, or a write fails.
-func (m *Manager) Download(parent context.Context, outputPath string, resume bool) error {
+// onComplete, if not nil, is called once every piece is stored. Run blocks
+// until then, ctx ends, or a write fails.
+func (m *Manager) Run(parent context.Context, store Storage, onComplete func()) error {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -138,22 +134,15 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 	}()
 	if m.allCompleted() {
 		fmt.Fprintf(m.logWriter, "All %d pieces already completed\n", m.totalPieces)
+		if onComplete != nil {
+			onComplete()
+		}
 		return nil
 	}
 
-	tf := &torrent.TorrentFile{
-		PieceLength: int64(m.pieceLength),
-		Length:      int64(m.totalLength),
-		Name:        m.outputName,
-		Files:       m.files,
-	}
-	pw, err := NewPieceWriter(outputPath, tf, resume, m.preallocate)
-	if err != nil {
-		return fmt.Errorf("creating piece writer: %w", err)
-	}
-	l := newLoop(m, pw)
+	l := newLoop(m, store)
 	m.mu.Lock()
-	m.pw = pw
+	m.store = store
 	m.admit, m.loopDone = l.admit, l.stop
 	m.downloading = true
 	initial := slices.Clone(m.peers)
@@ -162,9 +151,8 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 		m.mu.Lock()
 		m.downloading = false
 		m.admit, m.loopDone = nil, nil
-		m.pw = nil
+		m.store = nil
 		m.mu.Unlock()
-		pw.Close()
 	}()
 
 	if err := l.run(parent, initial); err != nil {
@@ -172,6 +160,9 @@ func (m *Manager) Download(parent context.Context, outputPath string, resume boo
 	}
 	if m.logWriter != nil {
 		fmt.Fprintln(m.logWriter) // end the progress line
+	}
+	if onComplete != nil {
+		onComplete()
 	}
 	return nil
 }
@@ -208,13 +199,13 @@ func (m *Manager) readUploadBlock(work peer.PieceWork) ([]byte, bool) {
 	}
 	m.mu.Lock()
 	completed := m.completed[work.Index]
-	pw := m.pw
+	store := m.store
 	m.mu.Unlock()
-	if !completed || pw == nil {
+	if !completed || store == nil {
 		return nil, false
 	}
 	data := make([]byte, work.Length)
-	n, err := pw.ReadBlock(uint32(work.Index), uint32(work.Begin), data)
+	n, err := store.ReadAt(data, int64(work.Index)*int64(m.pieceLength)+int64(work.Begin))
 	return data, err == nil && n == len(data)
 }
 
@@ -260,10 +251,6 @@ func (m *Manager) SetCompleted(completed []bool) {
 		copy(m.completed, completed)
 	}
 }
-
-// SetPreallocate makes Download reserve every file's full size on disk
-// before writing, so a full disk fails at start rather than mid-download.
-func (m *Manager) SetPreallocate(on bool) { m.preallocate = on }
 
 // SetLogWriter sets the writer for status/progress messages.
 // Pass io.Discard to silence all progress output (used in TUI mode).

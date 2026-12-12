@@ -6,8 +6,6 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -130,8 +128,8 @@ func TestInboundPeerCompletesWaitingDownload(t *testing.T) {
 	listenerDone := make(chan error, 1)
 	go func() { listenerDone <- listener.Run(ctx) }()
 	downloadDone := make(chan error, 1)
-	dir := t.TempDir()
-	go func() { downloadDone <- manager.Download(ctx, dir, false) }()
+	store := piece.NewMemStorage(tf.Length)
+	go func() { downloadDone <- manager.Run(ctx, store, nil) }()
 
 	conn, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
@@ -170,8 +168,8 @@ func TestInboundPeerCompletesWaitingDownload(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("inbound peer did not complete waiting download")
 	}
-	written, err := os.ReadFile(filepath.Join(dir, tf.Name))
-	if err != nil || string(written) != string(data) {
+	written := make([]byte, tf.Length)
+	if _, err := store.ReadAt(written, 0); err != nil || string(written) != string(data) {
 		t.Fatalf("written payload = %q, err=%v", written, err)
 	}
 	cancel()

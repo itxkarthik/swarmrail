@@ -156,7 +156,6 @@ func run() error {
 	}
 
 	m := piece.NewManager(tf, nil)
-	m.SetPreallocate(*preallocate)
 	statePath := piece.StateFilePath(outputPath, tf.Name, tf.InfoHash)
 
 	// Resume only from pieces that still match the payload on disk.
@@ -174,6 +173,12 @@ func run() error {
 	}
 
 	m.EnablePeriodicSave(statePath, tf.InfoHash)
+	// resume=true: never truncate a payload already on disk.
+	store, err := piece.OpenFileStorage(outputPath, tf, true, *preallocate)
+	if err != nil {
+		return fmt.Errorf("opening output files: %w", err)
+	}
+	defer store.Close()
 	peerListener, err := session.NewPeerListener(net.JoinHostPort("", fmt.Sprintf("%d", *port)), tf, peerID, m)
 	if err != nil {
 		return fmt.Errorf("listening for inbound peers on port %d: %w", *port, err)
@@ -191,7 +196,7 @@ func run() error {
 	}
 
 	if *tuiMode {
-		return runTUIFlow(ctx, m, statePath, outputPath, tf, peerID, announcePort, peerListener)
+		return runTUIFlow(ctx, m, store, statePath, tf, peerID, announcePort, peerListener)
 	}
 
 	if len(tf.AnnounceList) == 0 && len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 {
@@ -269,7 +274,7 @@ func run() error {
 		float64(piece.CountCompleted(m.Completed()))/float64(len(tf.PieceHashes))*100)
 
 	alreadyComplete := isComplete(m)
-	if err := m.Download(ctx, outputPath, true); err != nil {
+	if err := m.Run(ctx, store, nil); err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
 	if !alreadyComplete {
@@ -281,7 +286,7 @@ func run() error {
 	return nil
 }
 
-func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath string, tf *torrent.TorrentFile, peerID [20]byte, port uint16, peerListener *session.PeerListener) error {
+func runTUIFlow(parent context.Context, m *piece.Manager, store piece.Storage, statePath string, tf *torrent.TorrentFile, peerID [20]byte, port uint16, peerListener *session.PeerListener) error {
 	m.SetLogWriter(io.Discard) // suppress stderr progress in TUI mode
 	doneCh := make(chan error, 1)
 	workerResult := make(chan error, 1)
@@ -376,7 +381,7 @@ func runTUIFlow(parent context.Context, m *piece.Manager, statePath, outputPath 
 		}
 
 		alreadyComplete := isComplete(m)
-		err := m.Download(ctx, outputPath, true)
+		err := m.Run(ctx, store, nil)
 		if err == nil {
 			if !alreadyComplete {
 				sendTrackerEvent(ctx, tf, m, peerID, port, tracker.EventCompleted, true)
