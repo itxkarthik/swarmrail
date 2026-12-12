@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -192,7 +191,6 @@ func TestSessionDownloadedExcludesResumedPieces(t *testing.T) {
 	m := NewManager(tf, nil)
 	m.SetCompleted([]bool{true, false}) // piece 0 resumed from disk
 	m.webseeds = []webseed.Source{&fakeWebSeed{pieces: map[uint32][]byte{1: piece1}}}
-	m.SetLogWriter(io.Discard)
 
 	if err := m.Run(context.Background(), NewMemStorage(tf.Length), nil); err != nil {
 		t.Fatal(err)

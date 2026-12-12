@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
-	"io"
 	"net"
 	"testing"
 	"time"
@@ -119,7 +118,6 @@ func TestInboundPeerCompletesWaitingDownload(t *testing.T) {
 	data := []byte("data")
 	tf := &torrent.TorrentFile{Name: "inbound.bin", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{sha1.Sum(data)}, InfoHash: [20]byte{1}}
 	manager := piece.NewManager(tf, nil)
-	manager.SetLogWriter(io.Discard)
 	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
 	if err != nil {
 		t.Fatal(err)

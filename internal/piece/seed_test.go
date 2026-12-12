@@ -2,7 +2,6 @@ package piece
 
 import (
 	"context"
-	"io"
 	"slices"
 	"testing"
 	"time"
@@ -14,7 +13,6 @@ import (
 // after completion until the test ends.
 func runSeeding(t *testing.T, m *Manager, store Storage) (completed <-chan struct{}, done <-chan error) {
 	t.Helper()
-	m.SetLogWriter(io.Discard)
 	c := make(chan struct{}, 4)
 	d := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -98,7 +96,6 @@ func TestSeedingRanksByUploadRate(t *testing.T) {
 	tf, _ := twoBlockTorrent()
 	m := NewManager(tf, nil)
 	m.SetCompleted([]bool{true})
-	m.SetLogWriter(io.Discard)
 	l := newLoop(m, NewMemStorage(tf.Length))
 	t.Cleanup(func() { close(l.stop); l.storing.Wait() })
 	l.verified = 1

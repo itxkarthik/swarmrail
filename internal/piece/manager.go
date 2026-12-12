@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
-	"fmt"
-	"io"
+	"log/slog"
 	"net/netip"
-	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -70,8 +68,8 @@ type Manager struct {
 	downloading bool
 
 	// Status output
-	logWriter io.Writer // status messages (stderr by default, silenced in TUI mode)
-	status    string    // high-level runtime status for the TUI
+	log    *slog.Logger // bans and resume-save failures; discarded by default
+	status string       // high-level runtime status for the TUI
 }
 
 // NewManager creates a Manager ready to start downloading.
@@ -91,7 +89,7 @@ func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager 
 		requestTimeout: defaultRequestTimeout,
 		webseedRetry:   time.Second,
 		chokeEvery:     defaultChokeEvery,
-		logWriter:      os.Stderr,
+		log:            slog.New(slog.DiscardHandler),
 	}
 	for _, p := range peers {
 		if p != nil {
@@ -222,11 +220,8 @@ func (m *Manager) SetCompleted(completed []bool) {
 	}
 }
 
-// SetLogWriter sets the writer for status/progress messages.
-// Pass io.Discard to silence all progress output (used in TUI mode).
-func (m *Manager) SetLogWriter(w io.Writer) {
-	m.logWriter = w
-}
+// SetLogger sets where bans and resume-save failures are reported.
+func (m *Manager) SetLogger(l *slog.Logger) { m.log = l }
 
 // SetStatus updates the high-level runtime status shown in the TUI.
 func (m *Manager) SetStatus(status string) {
@@ -366,7 +361,7 @@ func (m *Manager) saveResume() {
 		return
 	}
 	if err := SaveResume(m.savePath, m.infoHash, m.Completed()); err != nil {
-		fmt.Fprintf(m.logWriter, "\nWarning: failed to save resume state: %v\n", err)
+		m.log.Warn("saving resume state failed", "err", err)
 	}
 }
 
