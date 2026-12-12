@@ -250,7 +250,7 @@ func TestDownloadCancellationPersistsResumeState(t *testing.T) {
 	if err := <-done; err != context.Canceled {
 		t.Fatalf("Download() error = %v, want context.Canceled", err)
 	}
-	state, err := LoadResume(statePath, tf.InfoHash)
+	state, err := LoadResume(statePath, tf.InfoHash, 1)
 	if err != nil {
 		t.Fatalf("resume state not saved on cancellation: %v", err)
 	}

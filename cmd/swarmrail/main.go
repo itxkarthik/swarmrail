@@ -158,8 +158,14 @@ func run() error {
 	m := piece.NewManager(tf, nil)
 	statePath := piece.StateFilePath(outputPath, tf.Name, tf.InfoHash)
 
+	// resume=true: never truncate a payload already on disk.
+	store, err := piece.OpenFileStorage(outputPath, tf, true, *preallocate)
+	if err != nil {
+		return fmt.Errorf("opening output files: %w", err)
+	}
+	defer store.Close()
 	// Resume only from pieces that still match the payload on disk.
-	if state, report, err := piece.LoadVerifiedResume(outputPath, tf); err == nil {
+	if state, report, err := piece.LoadVerifiedResume(outputPath, tf, store); err == nil {
 		completed := piece.CountCompleted(state.Completed)
 		if !*tuiMode {
 			fmt.Printf("Resuming from %d/%d completed pieces\n", completed, len(tf.PieceHashes))
@@ -173,12 +179,6 @@ func run() error {
 	}
 
 	m.EnablePeriodicSave(statePath, tf.InfoHash)
-	// resume=true: never truncate a payload already on disk.
-	store, err := piece.OpenFileStorage(outputPath, tf, true, *preallocate)
-	if err != nil {
-		return fmt.Errorf("opening output files: %w", err)
-	}
-	defer store.Close()
 	peerListener, err := session.NewPeerListener(net.JoinHostPort("", fmt.Sprintf("%d", *port)), tf, peerID, m)
 	if err != nil {
 		return fmt.Errorf("listening for inbound peers on port %d: %w", *port, err)
