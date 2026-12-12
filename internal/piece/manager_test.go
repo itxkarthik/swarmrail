@@ -240,7 +240,7 @@ func TestDownloadCancellationPersistsResumeState(t *testing.T) {
 	m.SetLogWriter(io.Discard)
 	dir := t.TempDir()
 	statePath := StateFilePath(dir, tf.Name, tf.InfoHash)
-	m.EnablePeriodicSave(statePath, tf.InfoHash)
+	m.SetResumePath(statePath)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

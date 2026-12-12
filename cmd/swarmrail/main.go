@@ -178,7 +178,7 @@ func run() error {
 		fmt.Printf("Warning: ignoring invalid resume state: %v\n", err)
 	}
 
-	m.EnablePeriodicSave(statePath, tf.InfoHash)
+	m.SetResumePath(statePath)
 	peerListener, err := session.NewPeerListener(net.JoinHostPort("", fmt.Sprintf("%d", *port)), tf, peerID, m)
 	if err != nil {
 		return fmt.Errorf("listening for inbound peers on port %d: %w", *port, err)
@@ -281,7 +281,6 @@ func run() error {
 		sendTrackerEvent(ctx, tf, m, peerID, announcePort, tracker.EventCompleted, false)
 	}
 
-	piece.RemoveResume(statePath)
 	fmt.Println("Download complete!")
 	return nil
 }
@@ -386,7 +385,6 @@ func runTUIFlow(parent context.Context, m *piece.Manager, store piece.Storage, s
 			if !alreadyComplete {
 				sendTrackerEvent(ctx, tf, m, peerID, port, tracker.EventCompleted, true)
 			}
-			piece.RemoveResume(statePath)
 		}
 		downloadErr = err
 		doneCh <- err

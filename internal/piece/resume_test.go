@@ -10,7 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/webseed"
 )
@@ -258,4 +260,68 @@ func verifyResume(t *testing.T, dir string, tf *torrent.TorrentFile) (*ResumeSta
 	}
 	t.Cleanup(func() { store.Close() })
 	return LoadVerifiedResume(dir, tf, store)
+}
+
+// servePieces starts m on a scripted peer that has every piece and answers
+// the first n requests.
+func servePieces(t *testing.T, m *Manager, tf *torrent.TorrentFile, payload []byte, n int) <-chan error {
+	t.Helper()
+	pc, sp := newScriptedPeer(t, tf)
+	sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: peer.BuildBitfieldBytes(slices.Repeat([]bool{true}, len(tf.PieceHashes)))})
+	sp.send(&peer.Message{ID: peer.MsgUnchoke})
+	m.AddPeers([]*peer.PeerConnection{pc})
+	_, done := startDownload(t, m)
+	go func() {
+		for range n {
+			w, ok := sp.nextRequest(2 * time.Second)
+			if !ok {
+				return
+			}
+			off := w.Index * blockSize
+			sp.send(peer.BuildPiece(uint32(w.Index), uint32(w.Begin), payload[off:off+w.Length]))
+		}
+	}()
+	return done
+}
+
+// #25: progress is saved on a timer, not after every piece.
+func TestResumeNotSavedPerPiece(t *testing.T) {
+	tf, payload := oneBlockPieces(8)
+	m := NewManager(tf, nil)
+	path := filepath.Join(t.TempDir(), "s.gtstate")
+	m.SetResumePath(path)
+	m.saveEvery = time.Hour
+	servePieces(t, m, tf, payload, 7)
+	waitFor(t, 2*time.Second, func() bool { return CountCompleted(m.Completed()) == 7 })
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("state saved before the save timer fired (err=%v)", err)
+	}
+}
+
+func TestResumeSavedOnTimer(t *testing.T) {
+	tf, payload := oneBlockPieces(8)
+	m := NewManager(tf, nil)
+	path := filepath.Join(t.TempDir(), "s.gtstate")
+	m.SetResumePath(path)
+	m.saveEvery = 20 * time.Millisecond
+	servePieces(t, m, tf, payload, 1)
+	waitFor(t, 2*time.Second, func() bool {
+		state, err := LoadResume(path, tf.InfoHash, 8)
+		return err == nil && CountCompleted(state.Completed) == 1
+	})
+}
+
+func TestResumeSavedOnCompletion(t *testing.T) {
+	tf, payload := oneBlockPieces(8)
+	m := NewManager(tf, nil)
+	path := filepath.Join(t.TempDir(), "s.gtstate")
+	m.SetResumePath(path)
+	m.saveEvery = time.Hour
+	if err := <-servePieces(t, m, tf, payload, 8); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadResume(path, tf.InfoHash, 8)
+	if err != nil || CountCompleted(state.Completed) != 8 {
+		t.Fatalf("state after completion = %+v, err = %v", state, err)
+	}
 }

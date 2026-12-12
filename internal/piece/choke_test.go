@@ -148,9 +148,10 @@ func startDownload(t *testing.T, m *Manager) (*MemStorage, <-chan error) {
 	m.SetLogWriter(io.Discard)
 	store := NewMemStorage(int64(m.totalLength))
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- m.Run(ctx, store, nil) }()
+	finished := make(chan struct{})
+	go func() { done <- m.Run(ctx, store, nil); close(finished) }()
+	t.Cleanup(func() { cancel(); <-finished }) // Run's last save ends before TempDir cleanup
 	return store, done
 }
 

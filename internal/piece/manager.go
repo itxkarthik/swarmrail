@@ -52,6 +52,7 @@ type Manager struct {
 	requestTimeout time.Duration // snub timeout for outstanding block requests
 	webseedRetry   time.Duration // first webseed backoff; doubles to maxWebseedRetry
 	chokeEvery     time.Duration // how often the choker re-picks whom to upload to
+	saveEvery      time.Duration // how often Run saves resume state, if it changed
 
 	mu          sync.Mutex
 	transferred atomic.Uint64 // accepted peer/webseed payload bytes, including retries
@@ -83,6 +84,8 @@ func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager 
 		peers:          peers,
 		webseeds:       webseed.NewSources(tf),
 		outputName:     tf.Name,
+		infoHash:       tf.InfoHash,
+		saveEvery:      defaultSaveEvery,
 		completed:      make([]bool, len(tf.PieceHashes)),
 		bufs:           newBufList(int(tf.PieceLength), 16),
 		requestTimeout: defaultRequestTimeout,
@@ -116,8 +119,8 @@ func (m *Manager) watchPeer(p *peer.PeerConnection) {
 // later through AddPeers, and the webseeds, writing verified pieces to store
 // and serving uploads from it. One loop goroutine drives it; see loop. The
 // caller owns store and closes it after Run returns. Pieces already marked
-// completed are skipped. If EnablePeriodicSave was called, progress is saved
-// every saveInterval pieces and when Run returns early.
+// completed are skipped. If SetResumePath was called, progress is saved
+// every saveEvery while it changes, and when Run returns.
 //
 // onComplete, if not nil, is called once every piece is stored. Run blocks
 // until then, ctx ends, or a write fails.
@@ -125,13 +128,7 @@ func (m *Manager) Run(parent context.Context, store Storage, onComplete func()) 
 	if parent == nil {
 		parent = context.Background()
 	}
-	defer func() {
-		if m.savePath != "" && !m.allCompleted() {
-			if err := SaveResume(m.savePath, m.infoHash, m.Completed()); err != nil && m.logWriter != nil {
-				fmt.Fprintf(m.logWriter, "\nWarning: failed to save resume state: %v\n", err)
-			}
-		}
-	}()
+	defer m.saveResume() // on shutdown and on completion
 	if m.allCompleted() {
 		fmt.Fprintf(m.logWriter, "All %d pieces already completed\n", m.totalPieces)
 		if onComplete != nil {
@@ -390,12 +387,19 @@ func (m *Manager) Completed() []bool {
 	return out
 }
 
-// EnablePeriodicSave sets the manager up to save progress to disk
-// every saveInterval completed pieces during Download.
-func (m *Manager) EnablePeriodicSave(savePath string, infoHash [20]byte) {
-	m.savePath = savePath
-	m.infoHash = infoHash
+// saveResume writes the completed pieces to the resume file, if one is set.
+func (m *Manager) saveResume() {
+	if m.savePath == "" {
+		return
+	}
+	if err := SaveResume(m.savePath, m.infoHash, m.Completed()); err != nil {
+		fmt.Fprintf(m.logWriter, "\nWarning: failed to save resume state: %v\n", err)
+	}
 }
+
+// SetResumePath makes Run save progress to path every saveEvery, at
+// completion and when it returns.
+func (m *Manager) SetResumePath(path string) { m.savePath = path }
 
 // TorrentName returns the torrent's display name.
 func (m *Manager) TorrentName() string { return m.outputName }

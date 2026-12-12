@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
@@ -13,7 +14,9 @@ import (
 
 const resumeSuffix = ".gtstate"
 const stateHashPrefixLength = 12
-const saveInterval = 1
+
+// defaultSaveEvery is how often resume state is saved while pieces arrive.
+const defaultSaveEvery = 30 * time.Second
 
 // ResumeState holds the persistence data for download resumption.
 type ResumeState struct {
@@ -157,11 +160,6 @@ func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile, store Storag
 		report.Migrated = true
 	}
 	return state, report, nil
-}
-
-// RemoveResume deletes the state file after a successful download.
-func RemoveResume(path string) {
-	os.Remove(path)
 }
 
 // CountCompleted returns the number of true values in the bitfield.
