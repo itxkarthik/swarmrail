@@ -122,20 +122,14 @@ func (m *Manager) watchPeer(p *peer.PeerConnection) {
 // completed are skipped. If SetResumePath was called, progress is saved
 // every saveEvery while it changes, and when Run returns.
 //
-// onComplete, if not nil, is called once every piece is stored. Run blocks
-// until then, ctx ends, or a write fails.
+// Once every piece is stored, Run calls onComplete (from its own goroutine,
+// so onComplete must not block) and keeps seeding until ctx ends or a write
+// fails. With a nil onComplete it returns nil then instead.
 func (m *Manager) Run(parent context.Context, store Storage, onComplete func()) error {
 	if parent == nil {
 		parent = context.Background()
 	}
-	defer m.saveResume() // on shutdown and on completion
-	if m.allCompleted() {
-		fmt.Fprintf(m.logWriter, "All %d pieces already completed\n", m.totalPieces)
-		if onComplete != nil {
-			onComplete()
-		}
-		return nil
-	}
+	defer m.saveResume() // on shutdown
 
 	l := newLoop(m, store)
 	m.mu.Lock()
@@ -152,16 +146,7 @@ func (m *Manager) Run(parent context.Context, store Storage, onComplete func()) 
 		m.mu.Unlock()
 	}()
 
-	if err := l.run(parent, initial); err != nil {
-		return err
-	}
-	if m.logWriter != nil {
-		fmt.Fprintln(m.logWriter) // end the progress line
-	}
-	if onComplete != nil {
-		onComplete()
-	}
-	return nil
+	return l.run(parent, initial, onComplete)
 }
 
 // initPeerUpload prepares a connection that has just joined m.peers. It must
@@ -226,18 +211,6 @@ func (m *Manager) markCompleted(index uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.completed[index] = true
-}
-
-// allCompleted returns true when every piece is marked done.
-func (m *Manager) allCompleted() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, c := range m.completed {
-		if !c {
-			return false
-		}
-	}
-	return true
 }
 
 // SetCompleted overrides the completed bitfield with a saved state.

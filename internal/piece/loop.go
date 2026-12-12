@@ -48,6 +48,8 @@ type loopPeer struct {
 	lastBlock   time.Time // last accepted block, or when requests began
 	got         uint64    // bytes accepted since the last tick
 	rate        float64   // smoothed download bytes/s
+	upRate      float64   // smoothed upload bytes/s
+	sent        uint64    // pc.UploadedBytes() at the last tick
 	connectedAt time.Time
 	snubbed     bool
 }
@@ -97,18 +99,19 @@ type loop struct {
 	storing   sync.WaitGroup
 	hashSlots chan struct{} // one per CPU: bounds concurrent hash+write (#33)
 
-	peers    map[*peer.PeerConnection]*loopPeer
-	byKey    map[peerKey]*loopPeer
-	senders  map[int][]netip.Addr // per started piece: the IP that supplied each block
-	suspects map[int][][]suspect  // per failed shared piece, one entry per failure, until it verifies
-	failures failureLedger
-	nextKey  peerKey
-	partial  map[int][]byte // piece buffers with some blocks received
-	pending  []wsClaim      // webseeds waiting for an unclaimed piece
-	verified int
-	inStore  int // finished pieces not yet back from storage
-	lastSave int
-	rounds   int // choke rounds so far
+	peers     map[*peer.PeerConnection]*loopPeer
+	byKey     map[peerKey]*loopPeer
+	senders   map[int][]netip.Addr // per started piece: the IP that supplied each block
+	suspects  map[int][][]suspect  // per failed shared piece, one entry per failure, until it verifies
+	failures  failureLedger
+	nextKey   peerKey
+	partial   map[int][]byte // piece buffers with some blocks received
+	pending   []wsClaim      // webseeds waiting for an unclaimed piece
+	verified  int
+	inStore   int // finished pieces not yet back from storage
+	lastSave  int
+	completed bool // onComplete has run
+	rounds    int  // choke rounds so far
 }
 
 func newLoop(m *Manager, store Storage) *loop {
@@ -133,8 +136,10 @@ func newLoop(m *Manager, store Storage) *loop {
 	}
 }
 
-// run downloads until every piece is stored, ctx ends, or a write fails.
-func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error {
+// run downloads every missing piece, then seeds until ctx ends or a write
+// fails. onComplete is called once, when every piece is stored (at once if
+// none is missing); if it is nil, run returns then instead of seeding.
+func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onComplete func()) error {
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
 	defer func() {
@@ -150,9 +155,28 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 	for _, p := range initial {
 		l.attach(p)
 	}
+	wsCtx, stopWebseeds := context.WithCancel(ctx)
+	defer stopWebseeds()
 	for i, source := range l.m.webseeds {
 		key := peerKey(-1 - i)
-		workers.Go(func() { l.webseedWorker(ctx, source, key) })
+		workers.Go(func() { l.webseedWorker(wsCtx, source, key) })
+	}
+	complete := func() bool { // true: return now
+		l.completed = true
+		stopWebseeds() // nothing left to fetch
+		if l.verified != l.lastSave {
+			l.m.saveResume()
+			l.lastSave = l.verified
+		}
+		fmt.Fprintln(l.m.logWriter) // end the progress line
+		if onComplete == nil {
+			return true
+		}
+		for _, lp := range l.peers {
+			l.dropIfSeed(lp)
+		}
+		onComplete()
+		return false
 	}
 
 	every := min(tickEvery, l.m.requestTimeout/2)
@@ -162,7 +186,10 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 	defer chokeTick.Stop()
 	saveTick := time.NewTicker(l.m.saveEvery)
 	defer saveTick.Stop()
-	for l.verified < l.m.totalPieces {
+	for {
+		if !l.completed && l.seeding() && complete() {
+			return nil
+		}
 		select {
 		case ev := <-l.events:
 			l.handle(ev)
@@ -190,7 +217,16 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection) error
 			return ctx.Err()
 		}
 	}
-	return nil
+}
+
+// seeding reports that every piece is stored.
+func (l *loop) seeding() bool { return l.verified == l.m.totalPieces }
+
+// dropIfSeed closes lp if both sides are seeds: there is nothing to trade.
+func (l *loop) dropIfSeed(lp *loopPeer) {
+	if l.completed && l.pk.isSeed(lp.key) {
+		lp.pc.Close()
+	}
 }
 
 // attach starts driving p. Its bitfield and choke state are read after
@@ -227,6 +263,7 @@ func (l *loop) attach(p *peer.PeerConnection) {
 		}
 	}
 	lp.pc.SetInterested(l.pk.Wants(lp.key))
+	l.dropIfSeed(lp)
 	l.fillSlot(lp) // Interested may have arrived before we attached
 	l.fill(lp)
 }
@@ -257,6 +294,7 @@ func (l *loop) handle(ev peer.Event) {
 	case peer.MsgHave:
 		l.pk.PeerHas(lp.key, int(binary.BigEndian.Uint32(ev.Msg.Payload)))
 		lp.pc.SetInterested(l.pk.Wants(lp.key))
+		l.dropIfSeed(lp)
 		l.fill(lp)
 	case peer.MsgBitfield:
 		for i, has := range peer.ParseBitfield(ev.Msg.Payload, l.m.totalPieces) {
@@ -265,6 +303,7 @@ func (l *loop) handle(ev peer.Event) {
 			}
 		}
 		lp.pc.SetInterested(l.pk.Wants(lp.key))
+		l.dropIfSeed(lp)
 		l.fill(lp)
 	case peer.MsgPiece:
 		blk := Block{
@@ -465,6 +504,9 @@ func (l *loop) tick(now time.Time, every time.Duration) {
 	for _, lp := range l.peers {
 		lp.rate = (lp.rate + float64(lp.got)/every.Seconds()) / 2
 		lp.got = 0
+		up := lp.pc.UploadedBytes()
+		lp.upRate = (lp.upRate + float64(up-lp.sent)/every.Seconds()) / 2
+		lp.sent = up
 		lp.queue = min(max(int(lp.rate*2/blockSize), initialQueue), maxQueue)
 		if l.pk.outstandingCount(lp.key) > 0 && now.Sub(lp.lastBlock) > l.m.requestTimeout {
 			blocks := l.pk.outstandingBlocks(lp.key)
@@ -501,16 +543,19 @@ func (l *loop) fillSlot(lp *loopPeer) {
 }
 
 // chokeRound unchokes the fastest interested peers plus one optimistic
-// peer, and chokes the rest. The loop exits when the download completes, so
-// it always ranks by download rate; ranking by upload rate while seeding
-// comes with seeding (#32).
+// peer, and chokes the rest. Peers are ranked by how fast they send to us
+// while downloading, and by how fast we send to them while seeding.
 func (l *loop) chokeRound(now time.Time) {
 	cands := make([]chokeCandidate, 0, len(l.peers))
 	for _, lp := range l.peers {
+		rate := lp.rate
+		if l.seeding() {
+			rate = lp.upRate
+		}
 		cands = append(cands, chokeCandidate{
 			Key:         lp.key,
 			Interested:  lp.pc.PeerInterested(),
-			Rate:        lp.rate,
+			Rate:        rate,
 			Snubbed:     lp.snubbed,
 			ConnectedAt: lp.connectedAt,
 		})
