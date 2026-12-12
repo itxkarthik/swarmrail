@@ -7,8 +7,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -144,18 +142,18 @@ func twoBlockTorrent() (*torrent.TorrentFile, []byte) {
 	}, payload
 }
 
-func startDownload(t *testing.T, m *Manager) (string, <-chan error) {
+func startDownload(t *testing.T, m *Manager) (*MemStorage, <-chan error) {
 	t.Helper()
 	m.SetLogWriter(io.Discard)
-	dir := t.TempDir()
+	store := NewMemStorage(int64(m.totalLength))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- m.Download(ctx, dir, false) }()
-	return dir, done
+	go func() { done <- m.Run(ctx, store, nil) }()
+	return store, done
 }
 
-func waitDownload(t *testing.T, done <-chan error, dir string, tf *torrent.TorrentFile, payload []byte) {
+func waitDownload(t *testing.T, done <-chan error, store *MemStorage, tf *torrent.TorrentFile, payload []byte) {
 	t.Helper()
 	select {
 	case err := <-done:
@@ -165,8 +163,8 @@ func waitDownload(t *testing.T, done <-chan error, dir string, tf *torrent.Torre
 	case <-time.After(3 * time.Second):
 		t.Fatal("download did not complete")
 	}
-	got, err := os.ReadFile(filepath.Join(dir, tf.Name))
-	if err != nil || string(got) != string(payload) {
+	got := make([]byte, tf.Length)
+	if _, err := store.ReadAt(got, 0); err != nil || string(got) != string(payload) {
 		t.Fatalf("downloaded payload mismatch (err=%v)", err)
 	}
 }
@@ -179,7 +177,7 @@ func TestWorkerWaitsForLateUnchoke(t *testing.T) {
 	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 
 	time.Sleep(300 * time.Millisecond)
 	if _, ok := remote.nextRequest(0); ok {
@@ -193,7 +191,7 @@ func TestWorkerWaitsForLateUnchoke(t *testing.T) {
 		}
 		remote.serve(work, payload)
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 }
 
 // BEP 3: a choke discards outstanding requests. Before the fix the worker
@@ -205,7 +203,7 @@ func TestWorkerRerequestsAfterChokeMidPiece(t *testing.T) {
 	remote.send(&peer.Message{ID: peer.MsgUnchoke})
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 
 	first, ok := remote.nextRequest(2 * time.Second)
 	if !ok {
@@ -231,7 +229,7 @@ func TestWorkerRerequestsAfterChokeMidPiece(t *testing.T) {
 	if served == 0 {
 		t.Fatal("blocks were not re-requested after unchoke")
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 }
 
 // A peer that unchokes but never answers must not hold the piece forever.
@@ -316,7 +314,7 @@ func TestWorkerRerequestsAfterQuickChokeUnchoke(t *testing.T) {
 	remote.send(&peer.Message{ID: peer.MsgUnchoke})
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 
 	for range 2 {
 		if _, ok := remote.nextRequest(2 * time.Second); !ok {
@@ -333,7 +331,7 @@ func TestWorkerRerequestsAfterQuickChokeUnchoke(t *testing.T) {
 		}
 		remote.serve(work, payload)
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 }
 
 // Pieces completed after a connection's bitfield was captured, but before it
@@ -373,7 +371,7 @@ func TestChokedPeerLosesInterestWhenPieceCompletedElsewhere(t *testing.T) {
 	b.send(&peer.Message{ID: peer.MsgUnchoke})
 
 	m := NewManager(tf, []*peer.PeerConnection{pcA, pcB})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 	a.waitControl(peer.MsgInterested)
 	for range 2 {
 		work, ok := b.nextRequest(2 * time.Second)
@@ -382,7 +380,7 @@ func TestChokedPeerLosesInterestWhenPieceCompletedElsewhere(t *testing.T) {
 		}
 		b.serve(work, payload)
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 	a.waitControl(peer.MsgNotInterested)
 }
 
@@ -404,7 +402,7 @@ func (sp *scriptedPeer) waitControl(want peer.MessageID) {
 // twoPeerEndgame starts a download of the two-block piece from a and b, both
 // unchoked. a is attached first and gets both blocks; b then gets duplicates
 // of both because every block is already requested.
-func twoPeerEndgame(t *testing.T) (m *Manager, a, b *scriptedPeer, payload []byte, dir string, done <-chan error) {
+func twoPeerEndgame(t *testing.T) (m *Manager, a, b *scriptedPeer, payload []byte, store *MemStorage, done <-chan error) {
 	t.Helper()
 	tf, payload := twoBlockTorrent()
 	pcA, a := newScriptedPeer(t, tf)
@@ -414,7 +412,7 @@ func twoPeerEndgame(t *testing.T) (m *Manager, a, b *scriptedPeer, payload []byt
 		sp.send(&peer.Message{ID: peer.MsgUnchoke})
 	}
 	m = NewManager(tf, []*peer.PeerConnection{pcA, pcB})
-	dir, done = startDownload(t, m)
+	store, done = startDownload(t, m)
 	for _, sp := range []*scriptedPeer{a, b} {
 		for range 2 {
 			if _, ok := sp.nextRequest(2 * time.Second); !ok {
@@ -422,7 +420,7 @@ func twoPeerEndgame(t *testing.T) (m *Manager, a, b *scriptedPeer, payload []byt
 			}
 		}
 	}
-	return m, a, b, payload, dir, done
+	return m, a, b, payload, store, done
 }
 
 func TestEndgameCancelsDuplicate(t *testing.T) {
@@ -439,14 +437,14 @@ func TestEndgameCancelsDuplicate(t *testing.T) {
 }
 
 func TestLateCancelledBlockIgnored(t *testing.T) {
-	m, a, b, payload, dir, done := twoPeerEndgame(t)
+	m, a, b, payload, store, done := twoPeerEndgame(t)
 	first := peer.PieceWork{Index: 0, Begin: 0, Length: blockSize}
 	b.serve(first, payload)
 	<-a.cancels
 	a.serve(first, payload) // arrives after our Cancel
 	b.serve(peer.PieceWork{Index: 0, Begin: blockSize, Length: blockSize}, payload)
 	tf, _ := twoBlockTorrent()
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 	if got := m.TransferredBytes(); got != 2*blockSize {
 		t.Fatalf("TransferredBytes = %d, want %d: the late copy was counted", got, 2*blockSize)
 	}
@@ -461,7 +459,7 @@ func TestEndgameRecoversWhenPeerChokes(t *testing.T) {
 	b.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}}) // choking for now
 
 	m := NewManager(tf, []*peer.PeerConnection{pcA, pcB})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 	for range 2 {
 		if _, ok := a.nextRequest(2 * time.Second); !ok {
 			t.Fatal("a was not asked for both blocks")
@@ -476,7 +474,7 @@ func TestEndgameRecoversWhenPeerChokes(t *testing.T) {
 		}
 		b.serve(work, payload)
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 }
 
 // oneBlockPieces returns a torrent of n pieces of one block each.
@@ -503,7 +501,7 @@ func TestRequestsSpanPieces(t *testing.T) {
 	remote.send(&peer.Message{ID: peer.MsgUnchoke})
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 	var works []peer.PieceWork
 	for range 4 {
 		work, ok := remote.nextRequest(2 * time.Second)
@@ -515,7 +513,7 @@ func TestRequestsSpanPieces(t *testing.T) {
 	for _, work := range works {
 		serveFlat(remote, work, payload)
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 }
 
 func TestUnexpectedPieceDoesNotKillPeer(t *testing.T) {
@@ -524,7 +522,7 @@ func TestUnexpectedPieceDoesNotKillPeer(t *testing.T) {
 	remote.send(&peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}})
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
-	dir, done := startDownload(t, m)
+	store, done := startDownload(t, m)
 	remote.waitControl(peer.MsgInterested)
 	remote.send(peer.BuildPiece(0, 0, payload[:blockSize])) // never requested
 	remote.send(&peer.Message{ID: peer.MsgUnchoke})
@@ -535,7 +533,7 @@ func TestUnexpectedPieceDoesNotKillPeer(t *testing.T) {
 		}
 		remote.serve(work, payload)
 	}
-	waitDownload(t, done, dir, tf, payload)
+	waitDownload(t, done, store, tf, payload)
 	if got := m.TransferredBytes(); got != 2*blockSize {
 		t.Fatalf("TransferredBytes = %d, want %d", got, 2*blockSize)
 	}
@@ -787,8 +785,8 @@ func TestSmartBanBlamesOnlyTheBadBlockSender(t *testing.T) {
 	respond(attacker, func(w peer.PieceWork) ([]byte, time.Duration, bool) {
 		return make([]byte, w.Length), 0, w.Begin == 0 // spoils block 0, ignores block 1
 	})
-	dir, done := startDownload(t, m)
-	waitDownload(t, done, dir, tf, payload)
+	store, done := startDownload(t, m)
+	waitDownload(t, done, store, tf, payload)
 	select {
 	case ip := <-bans:
 		if ip != netip.MustParseAddr("127.0.0.2") {
@@ -816,12 +814,8 @@ func TestSlowDiskPausesRequests(t *testing.T) {
 	waitFor(t, time.Second, func() bool { return !pc.PeerChoking() })
 	m := NewManager(tf, nil)
 	m.SetLogWriter(io.Discard)
-	pw, err := NewPieceWriter(t.TempDir(), tf, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l := newLoop(m, pw)
-	t.Cleanup(func() { close(l.stop); l.storing.Wait(); pw.Close() })
+	l := newLoop(m, NewMemStorage(tf.Length))
+	t.Cleanup(func() { close(l.stop); l.storing.Wait() })
 	l.attach(pc)
 	serve := func() int { // answers every request until none come
 		n := 0
@@ -858,12 +852,8 @@ func TestSlowDiskPausesWebseedClaims(t *testing.T) {
 	tf, _ := oneBlockPieces(maxStoring + 2)
 	m := NewManager(tf, nil)
 	m.SetLogWriter(io.Discard)
-	pw, err := NewPieceWriter(t.TempDir(), tf, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l := newLoop(m, pw)
-	t.Cleanup(func() { close(l.stop); l.storing.Wait(); pw.Close() })
+	l := newLoop(m, NewMemStorage(tf.Length))
+	t.Cleanup(func() { close(l.stop); l.storing.Wait() })
 	l.inStore = maxStoring // storage is full
 	reply := make(chan int, 1)
 	l.pending = append(l.pending, wsClaim{key: -1, reply: reply})

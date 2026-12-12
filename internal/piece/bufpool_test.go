@@ -72,7 +72,7 @@ func TestDownloadRecyclesPieceBuffers(t *testing.T) {
 
 	m := NewManager(tf, []*peer.PeerConnection{pc})
 	m.SetLogWriter(io.Discard)
-	if err := m.Download(context.Background(), t.TempDir(), false); err != nil {
+	if err := m.Run(context.Background(), NewMemStorage(tf.Length), nil); err != nil {
 		t.Fatal(err)
 	}
 	// Pieces overlap now: a few are partly received or being hashed at

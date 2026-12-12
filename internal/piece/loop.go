@@ -82,10 +82,10 @@ type wsResult struct {
 // the per-peer download state and the partly downloaded pieces, so none of
 // it needs a lock. Peers, webseeds and storage report to it on channels.
 type loop struct {
-	m  *Manager
-	pw *PieceWriter
-	pk *picker
-	ch *choker
+	m    *Manager
+	disk Storage
+	pk   *picker
+	ch   *choker
 
 	events    chan peer.Event
 	admit     chan *peer.PeerConnection
@@ -109,10 +109,10 @@ type loop struct {
 	rounds   int // choke rounds so far
 }
 
-func newLoop(m *Manager, pw *PieceWriter) *loop {
+func newLoop(m *Manager, store Storage) *loop {
 	return &loop{
 		m:         m,
-		pw:        pw,
+		disk:      store,
 		pk:        newPicker(int64(m.pieceLength), int64(m.totalLength), m.Completed(), rand.New(rand.NewSource(time.Now().UnixNano()))),
 		ch:        newChoker(rand.New(rand.NewSource(time.Now().UnixNano()))),
 		events:    make(chan peer.Event, 64),
@@ -359,9 +359,11 @@ func (l *loop) store(i int, buf []byte) {
 			}
 		}
 		if d.ok {
-			d.err = l.pw.WritePiece(uint32(i), buf)
+			if _, err := l.disk.WriteAt(buf, int64(i)*int64(l.m.pieceLength)); err != nil {
+				d.err = fmt.Errorf("writing piece %d: %w", i, err)
+			}
 		}
-		l.m.bufs.put(buf) // WritePiece copies to disk and keeps nothing
+		l.m.bufs.put(buf) // WriteAt copies the data and keeps nothing
 		select {
 		case l.stored <- d:
 		case <-l.stop:

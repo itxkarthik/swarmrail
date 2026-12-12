@@ -25,18 +25,15 @@ func patterned(n int) []byte {
 	return data
 }
 
-func newTestWriter(t *testing.T, tf *torrent.TorrentFile, payload []byte) *PieceWriter {
+func newTestWriter(t *testing.T, tf *torrent.TorrentFile, payload []byte) *FileStorage {
 	t.Helper()
-	pw, err := NewPieceWriter(t.TempDir(), tf, false, false)
+	pw, err := OpenFileStorage(t.TempDir(), tf, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pw.Close() })
-	for i := int64(0); i*tf.PieceLength < int64(len(payload)); i++ {
-		end := min((i+1)*tf.PieceLength, int64(len(payload)))
-		if err := pw.WritePiece(uint32(i), payload[i*tf.PieceLength:end]); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := pw.WriteAt(payload, 0); err != nil {
+		t.Fatal(err)
 	}
 	return pw
 }
@@ -49,7 +46,7 @@ func TestReadBlockHonoursBeginOffset(t *testing.T) {
 
 	for _, tc := range []struct{ index, begin uint32 }{{0, 0}, {0, blockSize}, {1, 0}, {1, blockSize}, {1, 100}} {
 		got := make([]byte, blockSize-100)
-		if _, err := pw.ReadBlock(tc.index, tc.begin, got); err != nil {
+		if _, err := pw.ReadAt(got, int64(tc.index)*pieceLen+int64(tc.begin)); err != nil {
 			t.Fatalf("ReadBlock(%d, %d): %v", tc.index, tc.begin, err)
 		}
 		off := int(tc.index)*pieceLen + int(tc.begin)
@@ -71,7 +68,7 @@ func TestReadBlockAcrossFileBoundary(t *testing.T) {
 	pw := newTestWriter(t, tf, payload)
 
 	got := make([]byte, blockSize)
-	if _, err := pw.ReadBlock(0, blockSize, got); err != nil {
+	if _, err := pw.ReadAt(got, blockSize); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, payload[blockSize:2*blockSize]) {
@@ -84,7 +81,7 @@ func TestReadBlockPastEndFails(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "short.bin", PieceLength: blockSize, Length: int64(len(payload))}
 	pw := newTestWriter(t, tf, payload)
 
-	if _, err := pw.ReadBlock(0, 100, make([]byte, blockSize)); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, err := pw.ReadAt(make([]byte, blockSize), 100); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("error = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
@@ -95,7 +92,7 @@ func TestReadUploadBlockServesRequestedOffset(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "upload.bin", PieceLength: pieceLen, Length: pieceLen}
 	pw := newTestWriter(t, tf, payload)
 
-	m := &Manager{totalPieces: 1, pieceLength: pieceLen, totalLength: pieceLen, completed: []bool{true}, pw: pw}
+	m := &Manager{totalPieces: 1, pieceLength: pieceLen, totalLength: pieceLen, completed: []bool{true}, store: pw}
 	data, ok := m.readUploadBlock(peer.PieceWork{Index: 0, Begin: blockSize, Length: blockSize})
 	if !ok {
 		t.Fatal("readUploadBlock rejected a valid request")
@@ -130,12 +127,12 @@ func TestFileSpans(t *testing.T) {
 
 // A file that cannot be sized (a full disk, or here a device) must fail at
 // open time, not later as a confusing WriteAt error.
-func TestNewPieceWriterReportsSizingError(t *testing.T) {
+func TestOpenFileStorageReportsSizingError(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("relies on truncate(/dev/null) failing with EINVAL")
 	}
 	tf := &torrent.TorrentFile{Name: "null", Length: 10, PieceLength: 10}
-	pw, err := NewPieceWriter("/dev", tf, true, false)
+	pw, err := OpenFileStorage("/dev", tf, true, false)
 	if err == nil {
 		pw.Close()
 		t.Fatal("NewPieceWriter succeeded although the file could not be sized")
@@ -145,10 +142,10 @@ func TestNewPieceWriterReportsSizingError(t *testing.T) {
 	}
 }
 
-func TestNewPieceWriterPreallocates(t *testing.T) {
+func TestOpenFileStoragePreallocates(t *testing.T) {
 	dir := t.TempDir()
 	tf := &torrent.TorrentFile{Name: "big.bin", Length: 1 << 20, PieceLength: 1 << 18}
-	pw, err := NewPieceWriter(dir, tf, false, true)
+	pw, err := OpenFileStorage(dir, tf, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,20 +160,20 @@ func TestNewPieceWriterPreallocates(t *testing.T) {
 }
 
 // BEP 47: pad files are never created and always read as zeros.
-func TestPieceWriterSkipsPadFiles(t *testing.T) {
+func TestFileStorageSkipsPadFiles(t *testing.T) {
 	dir := t.TempDir()
 	tf := &torrent.TorrentFile{Name: "bundle", Length: 8, PieceLength: 8, Files: []torrent.FileEntry{
 		{Length: 3, Path: []string{"a"}},
 		{Length: 1, Path: []string{".pad", "1"}, Pad: true},
 		{Length: 4, Path: []string{"b"}},
 	}}
-	pw, err := NewPieceWriter(dir, tf, false, false)
+	pw, err := OpenFileStorage(dir, tf, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pw.Close()
 	payload := []byte("abc\x00defg")
-	if err := pw.WritePiece(0, payload); err != nil {
+	if _, err := pw.WriteAt(payload, 0); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{"a": "abc", "b": "defg"} {
@@ -189,18 +186,18 @@ func TestPieceWriterSkipsPadFiles(t *testing.T) {
 		t.Errorf("pad directory exists (err=%v)", err)
 	}
 	got := make([]byte, 8)
-	if _, err := pw.ReadPiece(0, got); err != nil || !bytes.Equal(got, payload) {
+	if _, err := pw.ReadAt(got, 0); err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("ReadPiece = %q, %v; want %q", got, err, payload)
 	}
 }
 
 // fallocate(2) rejects a zero length; empty files must still preallocate.
-func TestNewPieceWriterPreallocatesEmptyFile(t *testing.T) {
+func TestOpenFileStoragePreallocatesEmptyFile(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "bundle", Length: 4, PieceLength: 4, Files: []torrent.FileEntry{
 		{Length: 0, Path: []string{"empty.txt"}},
 		{Length: 4, Path: []string{"data.bin"}},
 	}}
-	pw, err := NewPieceWriter(t.TempDir(), tf, false, true)
+	pw, err := OpenFileStorage(t.TempDir(), tf, false, true)
 	if err != nil {
 		t.Fatalf("preallocating a torrent with an empty file: %v", err)
 	}
