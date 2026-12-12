@@ -53,6 +53,10 @@ func NewPeerListener(address string, tf *torrent.TorrentFile, peerID [20]byte, m
 
 func (l *PeerListener) Addr() net.Addr { return l.listener.Addr() }
 
+// Close releases the socket of a listener that was never Run; Run closes
+// it itself when its context ends.
+func (l *PeerListener) Close() error { return l.listener.Close() }
+
 func (l *PeerListener) Port() uint16 {
 	if address, ok := l.listener.Addr().(*net.TCPAddr); ok {
 		return uint16(address.Port)
