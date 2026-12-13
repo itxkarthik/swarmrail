@@ -68,6 +68,7 @@ type Stats struct {
 	Listener                                                  session.ListenerSnapshot
 	Port                                                      uint16
 	SeedingSince                                              time.Time
+	Err                                                       error // why a Done torrent stopped; nil if it finished or was closed
 }
 
 // Torrent downloads one torrent, then seeds it until a seed limit is
@@ -92,6 +93,8 @@ type Torrent struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	trackerErrs map[string]string // last error logged per tracker URL; owned by refresh
 }
 
 // New opens the payload, verifies any resume state against it and starts
@@ -147,8 +150,11 @@ func New(tf *torrent.TorrentFile, cfg Config) (*Torrent, error) {
 				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
 			}
 		},
-		Peers:   t.swarm.Add,
-		Starved: func() bool { return t.m.PeerCount() == 0 && t.m.WebSeedCount() == 0 },
+		Peers: t.swarm.Add,
+		// A seed is never starved: it drops other seeds, so zero peers is normal.
+		Starved: func() bool {
+			return t.m.PeerCount() == 0 && t.m.WebSeedCount() == 0 && t.m.CompletedBytes() < t.m.TotalLength()
+		},
 	})
 	t.refresh(StateDownloading)
 	return t, nil
@@ -265,5 +271,38 @@ func (t *Torrent) refresh(state State) {
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
 		Sources: t.m.SourceSnapshots(), Trackers: t.ann.Snapshot(),
 		Listener: t.listener.Snapshot(), Port: t.listener.Port(), SeedingSince: t.seedingSince,
+		Err: t.errIfDone(state),
 	})
+	t.logTrackerErrors()
+}
+
+// errIfDone is t.err once run has finished with it; run sets t.err before
+// its final refresh, from the same goroutine.
+func (t *Torrent) errIfDone(state State) error {
+	if state == StateDone {
+		return t.err
+	}
+	return nil
+}
+
+// logTrackerErrors logs each tracker's error when it appears or changes,
+// and once when the tracker recovers.
+func (t *Torrent) logTrackerErrors() {
+	if t.trackerErrs == nil {
+		t.trackerErrs = map[string]string{}
+	}
+	for _, tr := range t.stats.Load().Trackers {
+		msg := ""
+		if tr.Err != nil {
+			msg = tr.Err.Error()
+		}
+		if prev := t.trackerErrs[tr.URL]; msg != prev {
+			if msg != "" {
+				t.cfg.Logger.Warn("tracker announce failed", "tracker", tr.URL, "err", msg)
+			} else {
+				t.cfg.Logger.Info("tracker announce ok", "tracker", tr.URL)
+			}
+			t.trackerErrs[tr.URL] = msg
+		}
+	}
 }

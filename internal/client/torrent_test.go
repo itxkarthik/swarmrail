@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -256,5 +258,41 @@ func TestTorrentStatsSnapshotIsLockFree(t *testing.T) {
 	wg.Wait()
 	if s := seeder.Stats(); s.State != StateSeeding || s.PiecesDone != 4 {
 		t.Fatalf("state %v, pieces %d", s.State, s.PiecesDone)
+	}
+}
+
+// syncBuffer is a goroutine-safe log sink.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A failing tracker must be visible in the log, not only in Stats.
+func TestTrackerErrorsAreLogged(t *testing.T) {
+	const url = "http://127.0.0.1:1/announce" // nothing listens on port 1
+	tf, _ := testTorrent(t, url)
+	var logs syncBuffer
+	tor, err := New(tf, Config{OutputDir: t.TempDir(), Storage: piece.NewMemStorage(tf.Length),
+		Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tor.Close()
+	tor.Start(t.Context())
+	waitUntil(t, "tracker warning", func() bool { return strings.Contains(logs.String(), url) })
+	if !strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("logs = %s", logs.String())
 	}
 }

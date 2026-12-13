@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -82,6 +83,15 @@ func TestViewShowsSeedingStats(t *testing.T) {
 		if !strings.Contains(view, want) {
 			t.Fatalf("seeding view lacks %q:\n%s", want, view)
 		}
+	}
+}
+
+// A torrent that stopped on an error must not claim it finished.
+func TestViewShowsFailure(t *testing.T) {
+	src := &fakeSource{stats: client.Stats{Name: "broken", State: client.StateDone, Err: errors.New("disk full")}}
+	view := viewAt(t, NewModel(src, nil), 120, 30)
+	if !strings.Contains(view, "disk full") || strings.Contains(view, "Finished") {
+		t.Fatalf("failure view:\n%s", view)
 	}
 }
 
