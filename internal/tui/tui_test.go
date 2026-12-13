@@ -72,6 +72,22 @@ func TestResponsiveViewFitsTerminalAndShowsWebseed(t *testing.T) {
 	}
 }
 
+// The percentage stays on the progress bar's line at every layout.
+func TestProgressPercentSharesBarLine(t *testing.T) {
+	src := &fakeSource{stats: client.Stats{Name: "p", TotalLength: 100, Completed: 25, PiecesTotal: 4, Pieces: make([]bool, 4)}}
+	for _, size := range []struct{ width, height int }{{120, 32}, {80, 24}, {55, 16}} {
+		view := viewAt(t, NewModel(src, nil), size.width, size.height)
+		if !strings.Contains(view, "25.0%") {
+			t.Fatalf("%dx%d: no percentage:\n%s", size.width, size.height, view)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, "25.0%") && !strings.ContainsAny(line, "█░") {
+				t.Fatalf("%dx%d: percentage wrapped off the bar line:\n%s", size.width, size.height, view)
+			}
+		}
+	}
+}
+
 // #32: while seeding the view says so and shows uploads and ratio.
 func TestViewShowsSeedingStats(t *testing.T) {
 	src := &fakeSource{stats: client.Stats{

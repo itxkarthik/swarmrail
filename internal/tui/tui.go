@@ -163,12 +163,17 @@ func (m *Model) resizeComponents() {
 	m.refreshSources(sourceWidth)
 }
 
+// innerWidth is the content width wrap leaves: padding only when narrow;
+// otherwise the box (m.width-4 wide, border included) minus border and padding.
 func (m Model) innerWidth() int {
-	if m.width < 70 {
+	if m.bare() {
 		return max(20, m.width-2)
 	}
-	return max(20, m.width-6)
+	return max(20, m.width-8)
 }
+
+// bare reports whether the view is drawn without the surrounding box.
+func (m Model) bare() bool { return m.width < 70 || m.height < 18 }
 
 func (m *Model) refreshSources(width int) {
 	if width <= 0 {
@@ -331,7 +336,7 @@ func listenerLine(s *client.Stats) string {
 }
 
 func (m Model) wrap(content string) string {
-	if m.width < 70 || m.height < 18 {
+	if m.bare() {
 		return lipgloss.NewStyle().MaxWidth(max(1, m.width)).Padding(0, 1).Render(content)
 	}
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(indigo).Padding(0, 1).Width(max(1, m.width-4)).Render(content)
