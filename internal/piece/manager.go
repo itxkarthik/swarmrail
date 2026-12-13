@@ -254,7 +254,7 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 	seenIDs := make(map[peer.PeerID]struct{}, len(m.peers)+len(peers))
 	seenEndpoints := make(map[netip.AddrPort]struct{}, len(m.peers)+len(peers))
 	for _, existing := range m.peers {
-		if existing != nil {
+		if existing != nil && existing.Active() { // a closed one may reconnect
 			if existing.PeerID() != (peer.PeerID{}) {
 				seenIDs[existing.PeerID()] = struct{}{}
 			}

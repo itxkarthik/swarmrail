@@ -45,9 +45,9 @@ func countSetBits(bits []bool) int {
 	return n
 }
 
-// Dial connects to one peer, performs the handshake, sends localBitfield's
-// message first when it returns one (BEP 3), and waits briefly for the
-// peer's bitfield or Have. A peer that answers with
+// Dial connects to one peer, performs the handshake and sends
+// localBitfield's message first when it returns one (BEP 3). A peer that
+// answers with
 // our own ID fails with ErrSelfConnection. Errors name the failed stage. Dial cancels promptly with ctx.
 func Dial(ctx context.Context, tf *torrent.TorrentFile, ap netip.AddrPort, localPeerID PeerID, localBitfield func() *Message) (*PeerConnection, error) {
 	dialer := net.Dialer{Timeout: 10 * time.Second}
@@ -81,18 +81,8 @@ func Dial(ctx context.Context, tf *torrent.TorrentFile, ap netip.AddrPort, local
 	if localBitfield != nil {
 		first = localBitfield()
 	}
+	// No wait for the remote's bitfield: a peer with no pieces may never
+	// send one (BEP 3), and the manager reads state after attaching.
 	pc.Start(first)
-
-	// BEP 3 peers with no pieces may send neither bitfield nor Have, so a
-	// timeout is not an error: availability is learned from later Haves.
-	select {
-	case <-pc.StateChanged():
-	case <-time.After(10 * time.Second):
-	case <-pc.Done():
-		return nil, errors.New("initial message: connection closed")
-	case <-ctx.Done():
-		pc.Close()
-		return nil, fmt.Errorf("initial message: %w", ctx.Err())
-	}
 	return pc, nil
 }

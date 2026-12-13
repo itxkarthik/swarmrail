@@ -163,6 +163,11 @@ func TestConnectToPeers_SinglePeer(t *testing.T) {
 	if pc == nil {
 		t.Fatal("got nil PeerConnection")
 	}
+	select { // Dial does not wait for the remote's bitfield
+	case <-pc.StateChanged():
+	case <-time.After(2 * time.Second):
+		t.Fatal("no bitfield from peer")
+	}
 	if pc.Bitfield() == nil {
 		t.Fatal("expected bitfield to be set")
 	}
@@ -451,4 +456,36 @@ func connectAll(tf *torrent.TorrentFile, peers []netip.AddrPort) []*PeerConnecti
 		}
 	}
 	return connections
+}
+
+// A peer with no pieces may stay silent after the handshake (BEP 3); Dial
+// must hand it over at once so a seed can serve it without delay.
+func TestDialReturnsPromptlyFromSilentPeer(t *testing.T) {
+	infoHash := torrent.InfoHash{7}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := AcceptHandshake(conn, infoHash, PeerID{9}); err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, conn) // silent until closed
+	}()
+	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 16384, Length: 16384}
+	start := time.Now()
+	pc, err := Dial(t.Context(), tf, listener.Addr().(*net.TCPAddr).AddrPort(), PeerID{8}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Dial took %v with a silent peer", d)
+	}
 }
