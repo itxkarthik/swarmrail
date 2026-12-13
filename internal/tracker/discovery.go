@@ -6,6 +6,9 @@ import (
 	"net/netip"
 	"net/url"
 	"time"
+
+	"github.com/itxkarthik/swarmrail/internal/peer"
+	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
 
 const defaultAnnounceTimeout = 5 * time.Second
@@ -35,8 +38,8 @@ func (e AnnounceEvent) HTTPValue() string {
 }
 
 type AnnounceRequest struct {
-	InfoHash   [20]byte
-	PeerID     [20]byte
+	InfoHash   torrent.InfoHash
+	PeerID     peer.PeerID
 	Port       uint16
 	Uploaded   uint64
 	Downloaded uint64

@@ -41,8 +41,8 @@ type ResumeReport struct {
 
 // StateFilePath returns the path to the resume state file for a torrent
 // identified by its name, placed alongside the output.
-func StateFilePath(outputPath, torrentName string, infoHash [20]byte) string {
-	fullHash := fmt.Sprintf("%040x", infoHash)
+func StateFilePath(outputPath, torrentName string, infoHash torrent.InfoHash) string {
+	fullHash := infoHash.String()
 	return filepath.Join(outputPath, fmt.Sprintf("%s.%s%s", torrentName, fullHash[:stateHashPrefixLength], resumeSuffix))
 }
 
@@ -52,9 +52,9 @@ func LegacyStateFilePath(outputPath, torrentName string) string {
 }
 
 // SaveResume writes the current download state to disk atomically.
-func SaveResume(path string, infoHash [20]byte, completed []bool) error {
+func SaveResume(path string, infoHash torrent.InfoHash, completed []bool) error {
 	data, err := json.Marshal(resumeFile{
-		InfoHash: fmt.Sprintf("%040x", infoHash),
+		InfoHash: infoHash.String(),
 		Bitfield: peer.BuildBitfieldBytes(completed),
 	})
 	if err != nil {
@@ -93,7 +93,7 @@ func SaveResume(path string, infoHash [20]byte, completed []bool) error {
 // LoadResume reads a saved state for a torrent of numPieces pieces. It fails
 // if the file is missing, belongs to another info hash, or has the wrong
 // number of pieces (caller should start fresh).
-func LoadResume(path string, infoHash [20]byte, numPieces int) (*ResumeState, error) {
+func LoadResume(path string, infoHash torrent.InfoHash, numPieces int) (*ResumeState, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -102,7 +102,7 @@ func LoadResume(path string, infoHash [20]byte, numPieces int) (*ResumeState, er
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("parsing resume state: %w", err)
 	}
-	expected := fmt.Sprintf("%040x", infoHash)
+	expected := infoHash.String()
 	if f.InfoHash != expected {
 		return nil, fmt.Errorf("info_hash mismatch: state=%s, torrent=%s", f.InfoHash, expected)
 	}

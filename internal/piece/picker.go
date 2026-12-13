@@ -2,7 +2,7 @@ package piece
 
 import (
 	"cmp"
-	"math/rand"
+	"math/rand/v2"
 	"slices"
 )
 
@@ -210,7 +210,7 @@ func (pk *picker) Next(key peerKey, n int) []Block {
 // with random tie-breaks.
 func (pk *picker) pickNew(has []bool) int {
 	eligible := func(i int) bool { return has[i] && !pk.verifiedSet[i] && pk.pieces[i] == nil }
-	start := pk.rng.Intn(pk.numPieces)
+	start := pk.rng.IntN(pk.numPieces)
 	if pk.verified < randomFirstPieces {
 		for k := range pk.numPieces {
 			if i := (start + k) % pk.numPieces; eligible(i) {

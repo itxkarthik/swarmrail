@@ -18,8 +18,11 @@ const peerIDPrefix = "-SR0001-"
 var ErrSelfConnection = errors.New("connected to ourselves")
 
 // GeneratePeerID creates a 20-byte BitTorrent peer ID with SwarmRail's client prefix.
-func GeneratePeerID() [20]byte {
-	var id [20]byte
+// PeerID identifies a client in the swarm (BEP 20).
+type PeerID [20]byte
+
+func GeneratePeerID() PeerID {
+	var id PeerID
 	copy(id[:], peerIDPrefix) // 8 bytes: "-SR0001-"
 
 	// Fill the remaining 12 bytes with random printable characters. IntN
@@ -46,7 +49,7 @@ func countSetBits(bits []bool) int {
 // message first when it returns one (BEP 3), and waits briefly for the
 // peer's bitfield or Have. A peer that answers with
 // our own ID fails with ErrSelfConnection. Errors name the failed stage. Dial cancels promptly with ctx.
-func Dial(ctx context.Context, tf *torrent.TorrentFile, ap netip.AddrPort, localPeerID [20]byte, localBitfield func() *Message) (*PeerConnection, error) {
+func Dial(ctx context.Context, tf *torrent.TorrentFile, ap netip.AddrPort, localPeerID PeerID, localBitfield func() *Message) (*PeerConnection, error) {
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", ap.String())
 	if err != nil {

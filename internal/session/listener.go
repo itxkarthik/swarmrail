@@ -27,7 +27,7 @@ type ListenerSnapshot struct {
 type PeerListener struct {
 	listener net.Listener
 	torrent  *torrent.TorrentFile
-	peerID   [20]byte
+	peerID   peer.PeerID
 	manager  *piece.Manager
 	sem      chan struct{}
 
@@ -36,7 +36,7 @@ type PeerListener struct {
 	wg       sync.WaitGroup
 }
 
-func NewPeerListener(address string, tf *torrent.TorrentFile, peerID [20]byte, manager *piece.Manager) (*PeerListener, error) {
+func NewPeerListener(address string, tf *torrent.TorrentFile, peerID peer.PeerID, manager *piece.Manager) (*PeerListener, error) {
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, err

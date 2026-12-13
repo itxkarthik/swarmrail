@@ -1,6 +1,7 @@
 package torrent
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -19,13 +20,19 @@ type FileEntry struct {
 	Pad    bool     // BEP 47 padding file: its bytes are zero and it is never written
 }
 
+// InfoHash is the SHA-1 of a torrent's bencoded info dictionary.
+type InfoHash [20]byte
+
+// String returns the hash as 40 lowercase hex digits.
+func (h InfoHash) String() string { return hex.EncodeToString(h[:]) }
+
 type TorrentFile struct {
 	Announce      string
 	AnnounceList  []string   // all tracker URLs (including the primary), for fallback
 	AnnounceTiers [][]string // BEP 12 tiers in file order; [[Announce]] without announce-list
 	URLList       []string   // BEP 19 webseed URLs
 	HTTPSeeds     []string   // BEP 17 HTTP seed script URLs
-	InfoHash      [20]byte
+	InfoHash      InfoHash
 	PieceHashes   [][20]byte
 	PieceLength   int64
 	Length        int64

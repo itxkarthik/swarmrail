@@ -58,8 +58,8 @@ type Manager struct {
 	sessionDownloaded atomic.Uint64
 
 	// Resume support
-	savePath string   // path to .gtstate file (empty = no periodic saves)
-	infoHash [20]byte // for matching saved state
+	savePath string           // path to .gtstate file (empty = no periodic saves)
+	infoHash torrent.InfoHash // for matching saved state
 
 	// Upload support
 	store       Storage                     // set during Run for serving uploaded pieces
@@ -251,11 +251,11 @@ const MaxPeers = 60
 // when a download is active. It returns the number of accepted connections.
 func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 	m.mu.Lock()
-	seenIDs := make(map[[20]byte]struct{}, len(m.peers)+len(peers))
+	seenIDs := make(map[peer.PeerID]struct{}, len(m.peers)+len(peers))
 	seenEndpoints := make(map[netip.AddrPort]struct{}, len(m.peers)+len(peers))
 	for _, existing := range m.peers {
 		if existing != nil {
-			if existing.PeerID() != ([20]byte{}) {
+			if existing.PeerID() != (peer.PeerID{}) {
 				seenIDs[existing.PeerID()] = struct{}{}
 			}
 			if ap := existing.AddrPort(); ap.IsValid() {
@@ -269,7 +269,7 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 			continue
 		}
 		id := candidate.PeerID()
-		if id != ([20]byte{}) {
+		if id != (peer.PeerID{}) {
 			if _, duplicate := seenIDs[id]; duplicate {
 				candidate.Close()
 				continue
