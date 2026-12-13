@@ -248,6 +248,8 @@ func (m Model) View() tea.View {
 	switch {
 	case !m.ready:
 		content = m.status()
+	case s.State == client.StateDone && s.Err != nil:
+		content = m.wrap(ErrorStyle.Render(fmt.Sprintf("Stopped: %v", s.Err)) + "\n\nPress q to exit")
 	case s.State == client.StateDone:
 		content = m.wrap(lipgloss.NewStyle().Foreground(green).Bold(true).Render("Finished  "+s.Name) +
 			fmt.Sprintf("\n\nUploaded %s · ratio %.2f\n\nPress q to exit", formatBytes(s.Uploaded), ratio(s)))

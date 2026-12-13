@@ -60,7 +60,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	return o, nil
 }
 
-func run() error {
+func run() (err error) {
 	o, err := parseFlags(os.Args[1:], os.Stderr)
 	if err != nil {
 		return err
@@ -86,7 +86,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer t.Close()
+	defer func() { err = errors.Join(err, t.Close()) }()
 
 	if o.tui {
 		ctx, cancel := context.WithCancel(ctx)
