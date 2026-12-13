@@ -42,7 +42,7 @@ const maxSendQueue = 8192
 // (responding to peer requests).
 type PeerConnection struct {
 	conn         net.Conn
-	peerID       [20]byte
+	peerID       PeerID
 	peerChoking  atomic.Bool // BEP 3 peer_choking: the remote is choking us
 	amInterested atomic.Bool // BEP 3 am_interested: we told the remote we want data
 	amChoking    atomic.Bool // BEP 3 am_choking: we refuse the remote's requests
@@ -109,15 +109,15 @@ type PieceWork struct {
 	Length int
 }
 
-func NewPeerConnection(conn net.Conn, peerID [20]byte) *PeerConnection {
+func NewPeerConnection(conn net.Conn, peerID PeerID) *PeerConnection {
 	return newPeerConnection(conn, peerID, DirectionOutbound)
 }
 
-func NewInboundPeerConnection(conn net.Conn, peerID [20]byte) *PeerConnection {
+func NewInboundPeerConnection(conn net.Conn, peerID PeerID) *PeerConnection {
 	return newPeerConnection(conn, peerID, DirectionInbound)
 }
 
-func newPeerConnection(conn net.Conn, peerID [20]byte, direction Direction) *PeerConnection {
+func newPeerConnection(conn net.Conn, peerID PeerID, direction Direction) *PeerConnection {
 	ctx, cancel := context.WithCancel(context.Background())
 	pc := &PeerConnection{
 		conn:         conn,
@@ -594,7 +594,7 @@ func (pc *PeerConnection) torrentMetadata() (int, int64, int64) {
 }
 
 func (pc *PeerConnection) Direction() Direction  { return pc.direction }
-func (pc *PeerConnection) PeerID() [20]byte      { return pc.peerID }
+func (pc *PeerConnection) PeerID() PeerID        { return pc.peerID }
 func (pc *PeerConnection) UploadedBytes() uint64 { return pc.uploaded.Load() }
 func (pc *PeerConnection) Active() bool          { return pc.ctx.Err() == nil }
 

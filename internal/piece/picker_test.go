@@ -1,7 +1,7 @@
 package piece
 
 import (
-	"math/rand"
+	"math/rand/v2"
 	"slices"
 	"testing"
 )
@@ -11,7 +11,7 @@ const kib16 = 16 * 1024
 // fullPicker returns a picker for pieces two-block pieces where every peer in
 // keys has every piece.
 func fullPicker(pieces int, seed int64, keys ...peerKey) *picker {
-	pk := newPicker(2*kib16, int64(pieces)*2*kib16, make([]bool, pieces), rand.New(rand.NewSource(seed)))
+	pk := newPicker(2*kib16, int64(pieces)*2*kib16, make([]bool, pieces), rand.New(rand.NewPCG(uint64(seed), 0)))
 	for _, k := range keys {
 		for i := range pieces {
 			pk.PeerHas(k, i)
@@ -165,7 +165,7 @@ func TestPickerPeerGoneReleasesAndDropsAvailability(t *testing.T) {
 }
 
 func TestPickerSizesFinalBlock(t *testing.T) {
-	pk := newPicker(2*kib16, 2*kib16+20*1024+100, make([]bool, 2), rand.New(rand.NewSource(1)))
+	pk := newPicker(2*kib16, 2*kib16+20*1024+100, make([]bool, 2), rand.New(rand.NewPCG(1, 0)))
 	got := pk.blocks(1)
 	want := []Block{{1, 0, kib16}, {1, kib16, 4196}}
 	if !slices.Equal(got, want) {
@@ -187,11 +187,11 @@ func TestPickerFailedPieceIsMissingAgain(t *testing.T) {
 
 func BenchmarkPickerNext16k(b *testing.B) {
 	const pieces, peers = 16384, 50
-	pk := newPicker(2*kib16, pieces*2*kib16, make([]bool, pieces), rand.New(rand.NewSource(1)))
-	rng := rand.New(rand.NewSource(2))
+	pk := newPicker(2*kib16, pieces*2*kib16, make([]bool, pieces), rand.New(rand.NewPCG(1, 0)))
+	rng := rand.New(rand.NewPCG(2, 0))
 	for k := range peerKey(peers) {
 		for i := range pieces {
-			if rng.Intn(2) == 0 {
+			if rng.IntN(2) == 0 {
 				pk.PeerHas(k, i)
 			}
 		}
@@ -206,7 +206,7 @@ func BenchmarkPickerNext16k(b *testing.B) {
 
 func TestPickerWantsTracksNeededPieces(t *testing.T) {
 	const a = peerKey(1)
-	pk := newPicker(2*kib16, 4*kib16, []bool{true, false}, rand.New(rand.NewSource(1)))
+	pk := newPicker(2*kib16, 4*kib16, []bool{true, false}, rand.New(rand.NewPCG(1, 0)))
 	if pk.Wants(a) {
 		t.Fatal("wants from a peer with nothing")
 	}
@@ -272,7 +272,7 @@ func TestPickerParoledPieceResetsWhenIdleOwnerLeavesOrChokes(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			const a, b = peerKey(1), peerKey(2)
-			pk := newPicker(4*kib16, 4*kib16, make([]bool, 1), rand.New(rand.NewSource(1)))
+			pk := newPicker(4*kib16, 4*kib16, make([]bool, 1), rand.New(rand.NewPCG(1, 0)))
 			pk.PeerHas(a, 0)
 			pk.PeerHas(b, 0)
 			pk.Parole(0)

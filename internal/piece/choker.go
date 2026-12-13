@@ -2,7 +2,7 @@ package piece
 
 import (
 	"cmp"
-	"math/rand"
+	"math/rand/v2"
 	"slices"
 	"time"
 )
@@ -72,7 +72,7 @@ func (c *choker) Unchoked(now time.Time, cands []chokeCandidate, rotateOptimisti
 			total += weight(p)
 		}
 		if total > 0 {
-			n := c.rng.Intn(total)
+			n := c.rng.IntN(total)
 			for _, p := range rest {
 				if n -= weight(p); n < 0 {
 					c.optimistic, c.hasOptimistic = p.Key, true

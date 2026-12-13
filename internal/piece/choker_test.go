@@ -2,7 +2,7 @@ package piece
 
 import (
 	"maps"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 	"time"
 )
@@ -14,7 +14,7 @@ func oldPeer(key peerKey, rate float64) chokeCandidate {
 }
 
 func TestChokerTopThreeByRate(t *testing.T) {
-	c := newChoker(rand.New(rand.NewSource(1)))
+	c := newChoker(rand.New(rand.NewPCG(1, 0)))
 	var cands []chokeCandidate
 	for k := range peerKey(5) {
 		cands = append(cands, oldPeer(k+1, float64(k+1)))
@@ -26,7 +26,7 @@ func TestChokerTopThreeByRate(t *testing.T) {
 }
 
 func TestChokerSkipsUninterestedAndSnubbed(t *testing.T) {
-	c := newChoker(rand.New(rand.NewSource(1)))
+	c := newChoker(rand.New(rand.NewPCG(1, 0)))
 	bored := oldPeer(1, 100)
 	bored.Interested = false
 	snub := oldPeer(2, 90)
@@ -39,7 +39,7 @@ func TestChokerSkipsUninterestedAndSnubbed(t *testing.T) {
 }
 
 func TestChokerKeepsOptimisticUntilRotation(t *testing.T) {
-	c := newChoker(rand.New(rand.NewSource(1)))
+	c := newChoker(rand.New(rand.NewPCG(1, 0)))
 	var cands []chokeCandidate
 	for k := range peerKey(8) {
 		cands = append(cands, oldPeer(k, float64(k)))
@@ -53,7 +53,7 @@ func TestChokerKeepsOptimisticUntilRotation(t *testing.T) {
 }
 
 func TestChokerFavoursNewPeers(t *testing.T) {
-	c := newChoker(rand.New(rand.NewSource(1)))
+	c := newChoker(rand.New(rand.NewPCG(1, 0)))
 	cands := []chokeCandidate{oldPeer(1, 100), oldPeer(2, 90), oldPeer(3, 80), oldPeer(4, 0), oldPeer(5, 0), oldPeer(6, 0)}
 	fresh := oldPeer(7, 0)
 	fresh.ConnectedAt = chokeNow.Add(-10 * time.Second)

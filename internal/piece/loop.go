@@ -5,7 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -118,8 +118,8 @@ func newLoop(m *Manager, store Storage) *loop {
 	return &loop{
 		m:         m,
 		disk:      store,
-		pk:        newPicker(int64(m.pieceLength), int64(m.totalLength), m.Completed(), rand.New(rand.NewSource(time.Now().UnixNano()))),
-		ch:        newChoker(rand.New(rand.NewSource(time.Now().UnixNano()))),
+		pk:        newPicker(int64(m.pieceLength), int64(m.totalLength), m.Completed(), rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))),
+		ch:        newChoker(rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))),
 		events:    make(chan peer.Event, 64),
 		admit:     make(chan *peer.PeerConnection),
 		stored:    make(chan pieceDone),

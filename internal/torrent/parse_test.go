@@ -237,3 +237,11 @@ func TestParseInfoMatchesParse(t *testing.T) {
 		t.Fatal("ParseInfo set tracker fields from an info dict")
 	}
 }
+
+func TestInfoHashString(t *testing.T) {
+	var h InfoHash
+	h[0], h[19] = 0xAB, 0x01
+	if got, want := h.String(), "ab"+strings.Repeat("0", 36)+"01"; got != want {
+		t.Fatalf("String() = %q, want %q", got, want)
+	}
+}
