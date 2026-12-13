@@ -2,7 +2,6 @@ package tracker
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -57,79 +56,6 @@ type AnnounceResponse struct {
 	MinInterval time.Duration
 	TrackerID   string // "tracker id", to echo on later announces
 	Warning     string // "warning message", sanitised for display
-}
-
-// AnnounceResult records the outcome of one tracker announce.
-type AnnounceResult struct {
-	URL         string
-	Peers       []netip.AddrPort
-	Interval    time.Duration
-	MinInterval time.Duration
-	Err         error
-}
-
-type DiscoveryResult struct {
-	Peers   []netip.AddrPort
-	Results []AnnounceResult
-}
-
-// DiscoverPeers announces to all trackers concurrently and returns the unique
-// peers reported by every successful tracker. The caller controls the maximum
-// discovery duration through ctx.
-func DiscoverPeers(ctx context.Context, announceURLs []string, infoHash [20]byte, peerID [20]byte, port uint16, totalLength int64) ([]netip.AddrPort, []AnnounceResult, error) {
-	discovery, err := Discover(ctx, announceURLs, AnnounceRequest{
-		InfoHash: infoHash,
-		PeerID:   peerID,
-		Port:     port,
-		Left:     uint64(totalLength),
-		Event:    EventStarted,
-	})
-	return discovery.Peers, discovery.Results, err
-}
-
-func Discover(ctx context.Context, announceURLs []string, request AnnounceRequest) (DiscoveryResult, error) {
-	if len(announceURLs) == 0 {
-		return DiscoveryResult{}, fmt.Errorf("no tracker URLs available")
-	}
-
-	type indexedResult struct {
-		index  int
-		result AnnounceResult
-	}
-
-	resultsCh := make(chan indexedResult, len(announceURLs))
-	for i, announceURL := range announceURLs {
-		go func() {
-			response, err := announceOne(ctx, announceURL, request)
-			resultsCh <- indexedResult{
-				index:  i,
-				result: AnnounceResult{URL: announceURL, Peers: response.Peers, Interval: response.Interval, MinInterval: response.MinInterval, Err: err},
-			}
-		}()
-	}
-
-	results := make([]AnnounceResult, len(announceURLs))
-	for range announceURLs {
-		result := <-resultsCh
-		results[result.index] = result.result
-	}
-
-	var peers []netip.AddrPort
-	var announceErrors []error
-	successes := 0
-	for _, result := range results {
-		if result.Err != nil {
-			announceErrors = append(announceErrors, fmt.Errorf("%s: %w", result.URL, result.Err))
-			continue
-		}
-		successes++
-		peers = MergePeers(peers, result.Peers)
-	}
-
-	if successes == 0 {
-		return DiscoveryResult{Results: results}, fmt.Errorf("all %d trackers failed: %w", len(announceURLs), errors.Join(announceErrors...))
-	}
-	return DiscoveryResult{Peers: peers, Results: results}, nil
 }
 
 func announceOne(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {

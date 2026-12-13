@@ -234,12 +234,12 @@ func TestUDPAnnounceGivesUpAfterRetries(t *testing.T) {
 	}
 }
 
-func TestUDPAnnounceViaDiscover(t *testing.T) {
+func TestUDPAnnounceViaAnnounceOne(t *testing.T) {
 	f := startFakeUDPTracker(t, "udp4", "127.0.0.1:0", func(g *fakeUDPTracker) {
 		g.peers = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6881")}
 	})
 
-	result, err := Discover(context.Background(), []string{"udp://" + f.hostPort() + "/announce"}, AnnounceRequest{Port: 6881})
+	result, err := announceOne(context.Background(), "udp://"+f.hostPort()+"/announce", AnnounceRequest{Port: 6881})
 	if err != nil {
 		t.Fatal(err)
 	}

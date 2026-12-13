@@ -6,9 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/client"
 	"github.com/itxkarthik/swarmrail/internal/piece"
-	"github.com/itxkarthik/swarmrail/internal/session"
-	"github.com/itxkarthik/swarmrail/internal/torrent"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -34,17 +33,33 @@ func TestUpdateDownloadRateUsesRollingTransferBytes(t *testing.T) {
 	}
 }
 
+// fakeSource is a Source with fixed stats.
+type fakeSource struct {
+	stats      client.Stats
+	retryAfter time.Duration
+	ok         bool
+	asked      int
+}
+
+func (f *fakeSource) Stats() *client.Stats { return &f.stats }
+func (f *fakeSource) Reannounce() (time.Duration, bool) {
+	f.asked++
+	return f.retryAfter, f.ok
+}
+
+func viewAt(t *testing.T, model Model, width, height int) string {
+	t.Helper()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: width, Height: height})
+	return updated.(Model).View().Content
+}
+
 func TestResponsiveViewFitsTerminalAndShowsWebseed(t *testing.T) {
-	tf := &torrent.TorrentFile{
-		Name: "responsive-download", Length: 100, PieceLength: 100,
-		PieceHashes: make([][20]byte, 1), URLList: []string{"https://seed.example/files/"},
-	}
-	manager := piece.NewManager(tf, nil)
-	manager.SetStatus("Downloading with webseed")
+	src := &fakeSource{stats: client.Stats{
+		Name: "responsive-download", Status: "Downloading with webseed", TotalLength: 100, PiecesTotal: 1, Pieces: []bool{false},
+		Sources: []piece.SourceSnapshot{{Kind: "webseed", Endpoint: "https://seed.example/files/", State: "idle"}},
+	}}
 	for _, size := range []struct{ width, height int }{{120, 30}, {80, 24}, {55, 16}} {
-		model := NewModel(manager, make(chan error), nil, nil)
-		updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
-		view := updated.(Model).View().Content
+		view := viewAt(t, NewModel(src, nil), size.width, size.height)
 		if !strings.Contains(view, "Sources") || !strings.Contains(view, "webseed") {
 			t.Fatalf("%dx%d view does not show webseed Sources:\n%s", size.width, size.height, view)
 		}
@@ -56,21 +71,39 @@ func TestResponsiveViewFitsTerminalAndShowsWebseed(t *testing.T) {
 	}
 }
 
-func TestReannounceKeyQueuesManualRequest(t *testing.T) {
-	tf := &torrent.TorrentFile{Name: "test", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}
-	controller := session.NewReannounceController(0)
-	model := NewModel(piece.NewManager(tf, nil), make(chan error), controller, nil)
-	_, _ = model.Update(tea.KeyPressMsg{Code: 'r'})
-	select {
-	case <-controller.Requests():
-	default:
-		t.Fatal("r key did not queue manual reannounce")
+// #32: while seeding the view says so and shows uploads and ratio.
+func TestViewShowsSeedingStats(t *testing.T) {
+	src := &fakeSource{stats: client.Stats{
+		Name: "seed", State: client.StateSeeding, TotalLength: 1_000_000, Completed: 1_000_000,
+		Uploaded: 2_500_000, PiecesDone: 1, PiecesTotal: 1, Pieces: []bool{true},
+	}}
+	view := viewAt(t, NewModel(src, nil), 120, 30)
+	for _, want := range []string{"Seeding", "2.5 MB", "Ratio:", "2.50"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("seeding view lacks %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestReannounceKeyShowsRetryAfter(t *testing.T) {
+	src := &fakeSource{retryAfter: 30 * time.Second}
+	model := NewModel(src, nil)
+	updated, _ := model.Update(tea.KeyPressMsg{Code: 'r'})
+	if src.asked != 1 {
+		t.Fatal("r key did not ask for a reannounce")
+	}
+	if got := updated.(Model).status(); got != "Reannounce available in 30s" {
+		t.Fatalf("status = %q", got)
+	}
+	src.ok = true
+	updated, _ = model.Update(tea.KeyPressMsg{Code: 'r'})
+	if got := updated.(Model).status(); got != "Manual reannounce queued" {
+		t.Fatalf("status = %q", got)
 	}
 }
 
 func TestStatsRowUsesSeparatedColonLabels(t *testing.T) {
-	tf := &torrent.TorrentFile{Name: "stats", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
-	model := NewModel(piece.NewManager(tf, nil), nil, nil, nil)
+	model := NewModel(&fakeSource{stats: client.Stats{Name: "stats", TotalLength: 100, PiecesTotal: 1}}, nil)
 	row := model.renderStats(false, 94)
 	for _, want := range []string{"Pieces:", "Sources:", "Speed:", "Size:", "ETA:", "│"} {
 		if !strings.Contains(row, want) {

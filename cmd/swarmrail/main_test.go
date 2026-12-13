@@ -1,137 +1,35 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/netip"
-	"net/url"
+	"io"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/itxkarthik/swarmrail/internal/piece"
-	"github.com/itxkarthik/swarmrail/internal/torrent"
-	"github.com/itxkarthik/swarmrail/internal/tracker"
+	"github.com/itxkarthik/swarmrail/internal/client"
 )
 
-func TestDiscoverPeersRetriesWhenFirstAnnounceFindsNone(t *testing.T) {
-	want := netip.MustParseAddrPort("127.0.0.2:6002")
-	announceCalls := 0
-	peers, err := discoverPeers(context.Background(), true, func(ctx context.Context) ([]netip.AddrPort, error) {
-		announceCalls++
-		remaining := time.Until(deadline(t, ctx))
-		if announceCalls == 1 {
-			if remaining > 4*time.Second {
-				t.Fatalf("first deadline = %s, want about 3s", remaining)
-			}
-			return nil, errors.New("timeout")
+func TestFlagsRejectNegativeSeedRatio(t *testing.T) {
+	for _, args := range [][]string{{"-seed-ratio", "-1", "x.torrent"}, {"-seed-time", "-1s", "x.torrent"}} {
+		if _, err := parseFlags(args, io.Discard); err == nil || !strings.Contains(err.Error(), "negative") {
+			t.Fatalf("%v: err = %v, want a negative-value error", args, err)
 		}
-		if remaining < 8*time.Second {
-			t.Fatalf("fallback deadline = %s, want about 10s", remaining)
+	}
+	o, err := parseFlags([]string{"-seed-ratio", "1.5", "-seed-time", "2m", "-no-seed", "x.torrent"}, io.Discard)
+	if err != nil || o.cfg.SeedRatio != 1.5 || o.cfg.SeedTime != 2*time.Minute || !o.cfg.NoSeed || o.torrentPath != "x.torrent" {
+		t.Fatalf("parsed %+v, err %v", o, err)
+	}
+}
+
+func TestProgressLineShowsSeedingRatio(t *testing.T) {
+	prev := &client.Stats{Uploaded: 1_000_000}
+	s := &client.Stats{State: client.StateSeeding, TotalLength: 2_000_000, Uploaded: 3_000_000}
+	got := progressLine(s, prev, time.Second)
+	for _, want := range []string{"Seeding", "ratio 1.50", "up 2.0 MB/s"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("progressLine = %q, missing %q", got, want)
 		}
-		return []netip.AddrPort{want}, nil
-	}, func(string) {})
-
-	if err != nil || announceCalls != 2 || len(peers) != 1 || peers[0] != want {
-		t.Fatalf("peers = %v, err = %v, announce calls = %d; want [%v], nil, 2", peers, err, announceCalls, want)
-	}
-}
-
-func TestDiscoverPeersStopsAfterFirstAnnounceFindsPeers(t *testing.T) {
-	announceCalls := 0
-	peers, err := discoverPeers(context.Background(), true, func(context.Context) ([]netip.AddrPort, error) {
-		announceCalls++
-		return []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:6001")}, nil
-	}, func(string) {})
-
-	if err != nil || announceCalls != 1 || len(peers) != 1 {
-		t.Fatalf("peers = %v, err = %v, announce calls = %d; want 1 peer, nil, 1", peers, err, announceCalls)
-	}
-}
-
-func TestDiscoverPeersSkipsFallbackWhenWebseedAvailable(t *testing.T) {
-	announceCalls := 0
-	peers, _ := discoverPeers(context.Background(), false, func(context.Context) ([]netip.AddrPort, error) {
-		announceCalls++
-		return nil, nil
-	}, func(string) {})
-
-	if announceCalls != 1 || len(peers) != 0 {
-		t.Fatalf("announce calls = %d, peers = %d; want 1, 0", announceCalls, len(peers))
-	}
-}
-
-func deadline(t *testing.T, ctx context.Context) time.Time {
-	t.Helper()
-	value, ok := ctx.Deadline()
-	if !ok {
-		t.Fatal("announce context has no deadline")
-	}
-	return value
-}
-
-func eventTracker(t *testing.T) (*httptest.Server, <-chan url.Values) {
-	t.Helper()
-	got := make(chan url.Values, 4)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got <- r.URL.Query()
-		_, _ = w.Write([]byte("d8:intervali60e5:peers0:e"))
-	}))
-	t.Cleanup(server.Close)
-	return server, got
-}
-
-func TestSendTrackerEventStoppedSurvivesCancelledContext(t *testing.T) {
-	server, got := eventTracker(t)
-	tf := &torrent.TorrentFile{Name: "x", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), AnnounceList: []string{server.URL}}
-	m := piece.NewManager(tf, nil)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // shutdown has already begun
-	sendTrackerEvent(ctx, tf, m, [20]byte{1}, 6881, tracker.EventStopped, true)
-
-	select {
-	case q := <-got:
-		if q.Get("event") != "stopped" {
-			t.Fatalf("event = %q, want stopped", q.Get("event"))
-		}
-	default:
-		t.Fatal("tracker did not receive the stopped event")
-	}
-}
-
-func TestSendTrackerEventCompletedReportsNothingLeft(t *testing.T) {
-	server, got := eventTracker(t)
-	tf := &torrent.TorrentFile{Name: "x", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), AnnounceList: []string{server.URL}}
-	m := piece.NewManager(tf, nil)
-	m.SetCompleted([]bool{true})
-
-	sendTrackerEvent(context.Background(), tf, m, [20]byte{1}, 6881, tracker.EventCompleted, true)
-	q := <-got
-	if q.Get("event") != "completed" || q.Get("left") != "0" {
-		t.Fatalf("event=%q left=%q, want completed and 0", q.Get("event"), q.Get("left"))
-	}
-}
-
-func TestSendTrackerEventIsBounded(t *testing.T) {
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	defer server.Close()
-	defer close(release)
-	tf := &torrent.TorrentFile{Name: "x", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), AnnounceList: []string{server.URL}}
-
-	start := time.Now()
-	sendTrackerEvent(context.Background(), tf, piece.NewManager(tf, nil), [20]byte{1}, 6881, tracker.EventStopped, true)
-	if elapsed := time.Since(start); elapsed > trackerEventTimeout+time.Second {
-		t.Fatalf("stopped announce took %s, want at most about %s", elapsed, trackerEventTimeout)
 	}
 }
 

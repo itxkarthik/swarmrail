@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/itxkarthik/swarmrail/internal/piece"
-	"github.com/itxkarthik/swarmrail/internal/session"
+	"github.com/itxkarthik/swarmrail/internal/client"
+	"github.com/itxkarthik/swarmrail/internal/tracker"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -19,8 +19,13 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
+// Source is what the TUI shows and controls; *client.Torrent in production.
+type Source interface {
+	Stats() *client.Stats
+	Reannounce() (retryAfter time.Duration, ok bool)
+}
+
 type TickMsg struct{}
-type DownloadDoneMsg struct{ Err error }
 
 type transferSample struct {
 	at    time.Time
@@ -43,31 +48,27 @@ func (k keyMap) ShortHelp() []key.Binding  { return []key.Binding{k.Reannounce, 
 func (k keyMap) FullHelp() [][]key.Binding { return [][]key.Binding{{k.Reannounce, k.Quit}} }
 
 type Model struct {
-	m                *piece.Manager
+	src              Source
+	cancel           context.CancelFunc
 	width            int
 	height           int
 	ready            bool
-	percent          float64
 	progress         progress.Model
 	spinner          spinner.Model
 	sources          table.Model
 	help             help.Model
 	keys             keyMap
-	done             bool
-	err              error
-	doneCh           <-chan error
-	reannounce       *session.ReannounceController
-	listener         *session.PeerListener
-	cancel           context.CancelFunc
 	localStatus      string
 	localStatusUntil time.Time
 	pieceMapWidth    int
 
 	transferSamples []transferSample
 	downloadRate    float64
+	uploadSamples   []transferSample
+	uploadRate      float64
 }
 
-func NewModel(m *piece.Manager, doneCh <-chan error, reannounce *session.ReannounceController, cancel context.CancelFunc, listeners ...*session.PeerListener) Model {
+func NewModel(src Source, cancel context.CancelFunc) Model {
 	progressModel := progress.New(progress.WithColors(green), progress.WithoutPercentage())
 	spinnerModel := spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(lipgloss.NewStyle().Foreground(indigo)))
 	tableStyles := table.DefaultStyles()
@@ -77,39 +78,22 @@ func NewModel(m *piece.Manager, doneCh <-chan error, reannounce *session.Reannou
 	sources := table.New(table.WithFocused(true), table.WithHeight(6), table.WithStyles(tableStyles))
 	helpModel := help.New()
 	helpModel.Styles = help.DefaultDarkStyles()
+	s, now := src.Stats(), time.Now()
 	model := Model{
-		m: m, doneCh: doneCh, reannounce: reannounce, cancel: cancel,
+		src: src, cancel: cancel,
 		progress: progressModel, spinner: spinnerModel, sources: sources,
 		help: helpModel, keys: defaultKeyMap(), pieceMapWidth: 60,
-		transferSamples: []transferSample{{at: time.Now(), bytes: m.TransferredBytes()}},
-	}
-	if len(listeners) > 0 {
-		model.listener = listeners[0]
+		transferSamples: []transferSample{{at: now, bytes: s.Transferred}},
+		uploadSamples:   []transferSample{{at: now, bytes: s.Uploaded}},
 	}
 	model.refreshSources(60)
 	return model
 }
 
-func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.tickCmd(), m.spinner.Tick}
-	if m.doneCh != nil {
-		cmds = append(cmds, m.waitForDone())
-	}
-	return tea.Batch(cmds...)
-}
+func (m Model) Init() tea.Cmd { return tea.Batch(m.tickCmd(), m.spinner.Tick) }
 
 func (m Model) tickCmd() tea.Cmd {
 	return tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return TickMsg{} })
-}
-
-func (m Model) waitForDone() tea.Cmd {
-	return func() tea.Msg {
-		err, ok := <-m.doneCh
-		if !ok {
-			return nil
-		}
-		return DownloadDoneMsg{Err: err}
-	}
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -120,17 +104,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resizeComponents()
 		return m, nil
 	case TickMsg:
-		if !m.done {
-			if !m.localStatusUntil.IsZero() && time.Now().After(m.localStatusUntil) {
-				m.localStatus = ""
-				m.localStatusUntil = time.Time{}
-			}
-			m.updateStats()
-			m.refreshSources(m.sources.Width())
+		if !m.localStatusUntil.IsZero() && time.Now().After(m.localStatusUntil) {
+			m.localStatus, m.localStatusUntil = "", time.Time{}
+		}
+		m.updateStats()
+		m.refreshSources(m.sources.Width())
+		if m.src.Stats().State != client.StateDone {
 			cmds = append(cmds, m.tickCmd())
 		}
-	case DownloadDoneMsg:
-		m.done, m.err = true, msg.Err
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -143,17 +124,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		case key.Matches(msg, m.keys.Reannounce):
-			if m.reannounce == nil {
-				m.localStatus = "No trackers available for reannounce"
-			} else {
-				result := m.reannounce.Request()
-				if result.Accepted {
-					m.localStatus = "Manual reannounce queued"
-				} else if result.RetryAfter > 0 {
-					m.localStatus = fmt.Sprintf("Reannounce available in %s", result.RetryAfter.Round(time.Second))
-				} else {
-					m.localStatus = "Reannounce already in progress"
-				}
+			switch retryAfter, ok := m.src.Reannounce(); {
+			case ok:
+				m.localStatus = "Manual reannounce queued"
+			case retryAfter > 0:
+				m.localStatus = fmt.Sprintf("Reannounce available in %s", retryAfter.Round(time.Second))
+			default:
+				m.localStatus = "No trackers to reannounce"
 			}
 			m.localStatusUntil = time.Now().Add(3 * time.Second)
 		}
@@ -166,10 +143,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) resizeComponents() {
-	inner := max(20, m.width-6)
-	if m.width < 70 {
-		inner = max(20, m.width-2)
-	}
+	inner := m.innerWidth()
 	m.progress.SetWidth(max(10, inner-8))
 	m.help.SetWidth(inner)
 	m.pieceMapWidth = inner
@@ -182,11 +156,18 @@ func (m *Model) resizeComponents() {
 	if m.height < 18 {
 		height = 4
 	} else if m.width >= 100 {
-		height = min(10, max(6, m.height-12))
+		height = min(10, max(6, m.height-14))
 	}
 	m.sources.SetWidth(sourceWidth)
 	m.sources.SetHeight(height)
 	m.refreshSources(sourceWidth)
+}
+
+func (m Model) innerWidth() int {
+	if m.width < 70 {
+		return max(20, m.width-2)
+	}
+	return max(20, m.width-6)
 }
 
 func (m *Model) refreshSources(width int) {
@@ -201,7 +182,7 @@ func (m *Model) refreshSources(width int) {
 	}
 	m.sources.SetColumns([]table.Column{{Title: "Type", Width: kindWidth}, {Title: "Endpoint", Width: endpointWidth}, {Title: "State", Width: stateWidth}})
 	rows := make([]table.Row, 0)
-	for _, source := range m.m.SourceSnapshots() {
+	for _, source := range m.src.Stats().Sources {
 		kind := string(source.Kind)
 		switch source.Direction {
 		case "inbound":
@@ -218,65 +199,93 @@ func (m *Model) refreshSources(width int) {
 }
 
 func (m *Model) updateStats() {
-	now := time.Now()
-	m.transferSamples = append(m.transferSamples, transferSample{at: now, bytes: m.m.TransferredBytes()})
+	s, now := m.src.Stats(), time.Now()
+	m.transferSamples = append(m.transferSamples, transferSample{at: now, bytes: s.Transferred})
 	m.updateDownloadRate(now, 3*time.Second)
-	if total := m.m.TotalLength(); total > 0 {
-		m.percent = float64(m.m.CompletedBytes()) / float64(total)
-	}
-	m.percent = max(0, min(1, m.percent))
+	m.uploadSamples = append(m.uploadSamples, transferSample{at: now, bytes: s.Uploaded})
+	m.uploadSamples, m.uploadRate = rollingRate(m.uploadSamples, now, 3*time.Second)
 }
 
 func (m *Model) updateDownloadRate(now time.Time, window time.Duration) {
+	m.transferSamples, m.downloadRate = rollingRate(m.transferSamples, now, window)
+}
+
+// rollingRate drops samples older than window (keeping one at its edge) and
+// returns bytes per second across the rest.
+func rollingRate(samples []transferSample, now time.Time, window time.Duration) ([]transferSample, float64) {
 	cutoff := now.Add(-window)
 	first := 0
-	for first+1 < len(m.transferSamples) && !m.transferSamples[first+1].at.After(cutoff) {
+	for first+1 < len(samples) && !samples[first+1].at.After(cutoff) {
 		first++
 	}
-	m.transferSamples = m.transferSamples[first:]
-	oldest, latest := m.transferSamples[0], m.transferSamples[len(m.transferSamples)-1]
+	samples = samples[first:]
+	oldest, latest := samples[0], samples[len(samples)-1]
 	elapsed := latest.at.Sub(oldest.at).Seconds()
 	if elapsed <= 0 || latest.bytes < oldest.bytes {
-		m.downloadRate = 0
-		return
+		return samples, 0
 	}
-	m.downloadRate = float64(latest.bytes-oldest.bytes) / elapsed
+	return samples, float64(latest.bytes-oldest.bytes) / elapsed
+}
+
+func percent(s *client.Stats) float64 {
+	if s.TotalLength == 0 {
+		return 0
+	}
+	return max(0, min(1, float64(s.Completed)/float64(s.TotalLength)))
+}
+
+func ratio(s *client.Stats) float64 {
+	if s.TotalLength == 0 {
+		return 0
+	}
+	return float64(s.Uploaded) / float64(s.TotalLength)
 }
 
 func (m Model) View() tea.View {
-	if !m.ready {
-		return tea.NewView(m.status())
+	s := m.src.Stats()
+	pct := percent(s)
+	var content string
+	switch {
+	case !m.ready:
+		content = m.status()
+	case s.State == client.StateDone:
+		content = m.wrap(lipgloss.NewStyle().Foreground(green).Bold(true).Render("Finished  "+s.Name) +
+			fmt.Sprintf("\n\nUploaded %s · ratio %.2f\n\nPress q to exit", formatBytes(s.Uploaded), ratio(s)))
+	default:
+		content = m.renderMain(s, pct)
 	}
-	if m.err != nil {
-		return tea.NewView(m.wrap(ErrorStyle.Render(fmt.Sprintf("Download failed: %v\n\nPress q to exit", m.err))))
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.WindowTitle = fmt.Sprintf("SwarmRail · %s · %s %.0f%%", s.Name, s.State, pct*100)
+	// The terminal's own progress indicator (taskbar/tab) while downloading.
+	if s.State == client.StateDownloading {
+		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarDefault, int(pct*100))
 	}
-	if m.done {
-		return tea.NewView(m.wrap(lipgloss.NewStyle().Foreground(green).Bold(true).Render("Download complete") + "\n\nPress q to exit"))
-	}
-	return tea.NewView(m.renderMain())
+	return v
 }
 
-func (m Model) renderMain() string {
-	innerWidth := max(20, m.width-6)
-	if m.width < 70 {
-		innerWidth = max(20, m.width-2)
+func (m Model) renderMain(s *client.Stats, pct float64) string {
+	innerWidth := m.innerWidth()
+	badgeColor := indigo
+	if s.State == client.StateSeeding {
+		badgeColor = green
 	}
-	header := lipgloss.NewStyle().Foreground(white).Bold(true).MaxWidth(innerWidth).Render("SwarmRail  " + m.m.TorrentName())
+	badge := lipgloss.NewStyle().Foreground(white).Background(badgeColor).Bold(true).Padding(0, 1).Render(s.State.String())
+	title := lipgloss.NewStyle().Foreground(white).Bold(true).MaxWidth(max(1, innerWidth-lipgloss.Width(badge)-1)).Render("SwarmRail  " + s.Name)
+	header := lipgloss.JoinHorizontal(lipgloss.Top, title, " ", badge)
 	status := lipgloss.NewStyle().Foreground(grayLight).MaxWidth(max(10, innerWidth-3)).Render(m.status())
-	progressLine := m.progress.ViewAs(m.percent) + fmt.Sprintf(" %5.1f%%", m.percent*100)
-	stats := m.renderStats(m.width < 70, innerWidth)
+	progressLine := m.progress.ViewAs(pct) + fmt.Sprintf(" %5.1f%%", pct*100)
 	sources := SectionStyle.Render("Sources") + "\n" + m.sources.View()
-	parts := []string{header, m.spinner.View() + " " + status, progressLine, stats}
-	if listenerStatus := m.listenerStatus(); listenerStatus != "" {
-		parts = append(parts, listenerStatus)
-	}
+	parts := []string{header, m.spinner.View() + " " + status, progressLine, m.renderStats(m.width < 70, innerWidth)}
+	info := lipgloss.NewStyle().Foreground(grayLight).MaxWidth(innerWidth)
+	parts = append(parts, info.Render(trackerLine(s.Trackers)), info.Render(listenerLine(s)))
 	if m.width >= 100 && m.height >= 22 {
-		piecePanel := lipgloss.NewStyle().Width(m.pieceMapWidth).Render(m.renderPieceMap())
+		piecePanel := lipgloss.NewStyle().Width(m.pieceMapWidth).Render(m.renderPieceMap(s))
 		sourcePanel := lipgloss.NewStyle().Width(m.sources.Width()).Render(sources)
 		parts = append(parts, lipgloss.JoinHorizontal(lipgloss.Top, piecePanel, "   ", sourcePanel))
 	} else {
 		if m.width >= 70 && m.height >= 18 {
-			parts = append(parts, m.renderPieceMap())
+			parts = append(parts, m.renderPieceMap(s))
 		}
 		parts = append(parts, sources)
 	}
@@ -284,16 +293,39 @@ func (m Model) renderMain() string {
 	return m.wrap(strings.Join(parts, "\n"))
 }
 
-func (m Model) listenerStatus() string {
-	if m.listener == nil {
-		return ""
+func trackerLine(trackers []tracker.TrackerStatus) string {
+	if len(trackers) == 0 {
+		return "Trackers: none"
 	}
-	snapshot := m.listener.Snapshot()
+	working := 0
+	var next time.Time
+	var lastErr error
+	for _, t := range trackers {
+		if t.Err != nil {
+			lastErr = t.Err
+		} else if t.Interval > 0 {
+			working++
+		}
+		if next.IsZero() || (!t.NextAt.IsZero() && t.NextAt.Before(next)) {
+			next = t.NextAt
+		}
+	}
+	line := fmt.Sprintf("Trackers: %d/%d working", working, len(trackers))
+	if wait := time.Until(next); !next.IsZero() && wait > 0 {
+		line += fmt.Sprintf(" · next announce in %s", wait.Round(time.Second))
+	}
+	if lastErr != nil {
+		line += " · " + lastErr.Error()
+	}
+	return line
+}
+
+func listenerLine(s *client.Stats) string {
 	state := "stopped"
-	if snapshot.Running {
+	if s.Listener.Running {
 		state = "listening"
 	}
-	return lipgloss.NewStyle().Foreground(grayLight).Render(fmt.Sprintf("Inbound: %s on %s  accepted %d  rejected %d", state, snapshot.Address, snapshot.Accepted, snapshot.Rejected))
+	return fmt.Sprintf("Inbound: %s on %s  accepted %d  rejected %d", state, s.Listener.Address, s.Listener.Accepted, s.Listener.Rejected)
 }
 
 func (m Model) wrap(content string) string {
@@ -307,27 +339,48 @@ func (m Model) status() string {
 	if m.localStatus != "" {
 		return m.localStatus
 	}
-	if status := m.m.Status(); status != "" {
-		return status
+	s := m.src.Stats()
+	switch {
+	case s.Status != "":
+		return s.Status
+	case s.State == client.StateSeeding:
+		return fmt.Sprintf("Seeding to %d peer(s)", len(s.Sources))
+	case len(s.Sources) > 0:
+		return fmt.Sprintf("Downloading from %d source(s)", len(s.Sources))
 	}
-	return "Initialising..."
+	return "Looking for peers..."
 }
 
 func (m Model) renderStats(compact bool, width int) string {
-	completed := piece.CountCompleted(m.m.Completed())
-	downloaded := int64(m.m.CompletedBytes())
+	s := m.src.Stats()
+	remaining := s.TotalLength - s.Completed
+	seeding := s.State == client.StateSeeding
 	if compact {
-		return fmt.Sprintf("%d/%d pcs  %s  Up %s  ETA %s", completed, m.m.TotalPieces(), m.formatSpeed(m.downloadRate), m.formatBytes(int64(m.m.UploadedBytes())), m.formatETA(m.downloadRate, int64(m.m.TotalLength())-downloaded))
+		if seeding {
+			return fmt.Sprintf("%d/%d pcs  Up %s  %s  Ratio %.2f", s.PiecesDone, s.PiecesTotal, formatSpeed(m.uploadRate), formatBytes(s.Uploaded), ratio(s))
+		}
+		return fmt.Sprintf("%d/%d pcs  %s  Up %s  ETA %s", s.PiecesDone, s.PiecesTotal, formatSpeed(m.downloadRate), formatBytes(s.Uploaded), formatETA(m.downloadRate, remaining))
+	}
+	contents := []string{
+		StatLabel.Render("Pieces:") + StatValue.Render(fmt.Sprintf("%d/%d", s.PiecesDone, s.PiecesTotal)),
+		StatLabel.Render("Sources:") + StatValue.Render(fmt.Sprintf("%d", len(s.Sources))),
+	}
+	if seeding {
+		contents = append(contents,
+			StatLabel.Render("Upload:")+SpeedStyle.Render(formatSpeed(m.uploadRate)),
+			StatLabel.Render("Uploaded:")+StatValue.Render(formatBytes(s.Uploaded)),
+			StatLabel.Render("Ratio:")+StatValue.Render(fmt.Sprintf("%.2f", ratio(s))),
+			StatLabel.Render("Seeding:")+StatValue.Render(time.Since(s.SeedingSince).Round(time.Second).String()),
+		)
+	} else {
+		contents = append(contents,
+			StatLabel.Render("Speed:")+SpeedStyle.Render(formatSpeed(m.downloadRate)),
+			StatLabel.Render("Uploaded:")+StatValue.Render(formatBytes(s.Uploaded)),
+			StatLabel.Render("Size:")+StatValue.Render(formatBytes(s.TotalLength)),
+			StatLabel.Render("ETA:")+StatValue.Render(formatETA(m.downloadRate, remaining)),
+		)
 	}
 	separator := lipgloss.NewStyle().Foreground(grayDark).Render(" │ ")
-	contents := []string{
-		StatLabel.Render("Pieces:") + StatValue.Render(fmt.Sprintf("%d/%d", completed, m.m.TotalPieces())),
-		StatLabel.Render("Sources:") + StatValue.Render(fmt.Sprintf("%d", len(m.m.SourceSnapshots()))),
-		StatLabel.Render("Speed:") + SpeedStyle.Render(m.formatSpeed(m.downloadRate)),
-		StatLabel.Render("Uploaded:") + StatValue.Render(m.formatBytes(int64(m.m.UploadedBytes()))),
-		StatLabel.Render("Size:") + StatValue.Render(m.formatBytes(int64(m.m.TotalLength()))),
-		StatLabel.Render("ETA:") + StatValue.Render(m.formatETA(m.downloadRate, int64(m.m.TotalLength())-downloaded)),
-	}
 	available := max(len(contents), width-(len(contents)-1)*lipgloss.Width(separator))
 	baseWidth := available / len(contents)
 	remainder := available % len(contents)
@@ -342,9 +395,8 @@ func (m Model) renderStats(compact bool, width int) string {
 	return strings.Join(cells, separator)
 }
 
-func (m Model) renderPieceMap() string {
-	completed := m.m.Completed()
-	total := m.m.TotalPieces()
+func (m Model) renderPieceMap(s *client.Stats) string {
+	total := s.PiecesTotal
 	if total == 0 {
 		return SectionStyle.Render("Piece Map") + "\n—"
 	}
@@ -352,7 +404,7 @@ func (m Model) renderPieceMap() string {
 	var row strings.Builder
 	for i := range width {
 		index := int(float64(i) / float64(width) * float64(total))
-		if index < len(completed) && completed[index] {
+		if index < len(s.Pieces) && s.Pieces[index] {
 			row.WriteString(PieceDone.String())
 		} else {
 			row.WriteString(PiecePending.String())
@@ -361,7 +413,7 @@ func (m Model) renderPieceMap() string {
 	return SectionStyle.Render("Piece Map") + "\n" + row.String()
 }
 
-func (m Model) formatSpeed(bytesPerSec float64) string {
+func formatSpeed(bytesPerSec float64) string {
 	switch {
 	case bytesPerSec >= 1_000_000:
 		return fmt.Sprintf("%.1f MB/s", bytesPerSec/1_000_000)
@@ -372,7 +424,7 @@ func (m Model) formatSpeed(bytesPerSec float64) string {
 	}
 }
 
-func (m Model) formatBytes(b int64) string {
+func formatBytes(b uint64) string {
 	switch {
 	case b >= 1_000_000_000:
 		return fmt.Sprintf("%.1f GB", float64(b)/1_000_000_000)
@@ -385,8 +437,8 @@ func (m Model) formatBytes(b int64) string {
 	}
 }
 
-func (m Model) formatETA(speed float64, remaining int64) string {
-	if speed <= 0 || remaining <= 0 {
+func formatETA(speed float64, remaining uint64) string {
+	if speed <= 0 || remaining == 0 {
 		return "—"
 	}
 	seconds := float64(remaining) / speed
@@ -397,13 +449,13 @@ func (m Model) formatETA(speed float64, remaining int64) string {
 		return fmt.Sprintf("%.0fs", seconds)
 	}
 	if seconds < 3600 {
-		return fmt.Sprintf("%.0fm %.0fs", seconds/60, math.Mod(seconds, 60))
+		return fmt.Sprintf("%.0fm %.0fs", math.Floor(seconds/60), math.Mod(seconds, 60))
 	}
-	return fmt.Sprintf("%.0fh %.0fm", seconds/3600, math.Mod(seconds/60, 60))
+	return fmt.Sprintf("%.0fh %.0fm", math.Floor(seconds/3600), math.Mod(seconds/60, 60))
 }
 
-func Run(m *piece.Manager, doneCh <-chan error, reannounce *session.ReannounceController, cancel context.CancelFunc, listeners ...*session.PeerListener) error {
-	program := tea.NewProgram(NewModel(m, doneCh, reannounce, cancel, listeners...))
-	_, err := program.Run()
+// Run shows the TUI until the user quits; cancel is called on quit.
+func Run(src Source, cancel context.CancelFunc) error {
+	_, err := tea.NewProgram(NewModel(src, cancel)).Run()
 	return err
 }

@@ -10,7 +10,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
 
-func TestDiscoverPreservesIntervalAndAnnounceState(t *testing.T) {
+func TestAnnounceOnePreservesIntervalAndAnnounceState(t *testing.T) {
 	var captured map[string]string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		captured = map[string]string{
@@ -31,7 +31,7 @@ func TestDiscoverPreservesIntervalAndAnnounceState(t *testing.T) {
 	}))
 	defer server.Close()
 
-	discovery, err := Discover(context.Background(), []string{server.URL}, AnnounceRequest{
+	response, err := announceOne(context.Background(), server.URL, AnnounceRequest{
 		Uploaded:   11,
 		Downloaded: 22,
 		Left:       33,
@@ -40,8 +40,8 @@ func TestDiscoverPreservesIntervalAndAnnounceState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(discovery.Results) != 1 || discovery.Results[0].Interval != 2*time.Minute {
-		t.Fatalf("results = %#v, want one result with two-minute interval", discovery.Results)
+	if response.Interval != 2*time.Minute {
+		t.Fatalf("interval = %s, want 2m", response.Interval)
 	}
 	for key, want := range map[string]string{
 		"uploaded": "11", "downloaded": "22", "left": "33", "event": "completed",
