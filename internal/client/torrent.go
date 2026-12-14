@@ -337,6 +337,11 @@ loop:
 	for _, pc := range t.m.Peers() {
 		pc.Close()
 	}
+	if t.m.CompletedBytes() == t.m.TotalLength() && !t.complete { // not state: Ctrl-C can win the race
+		// A "started" answered after the completed event above is still
+		// owed one; Event sends only to such trackers.
+		t.event(ctx, tracker.EventCompleted)
+	}
 	t.event(ctx, tracker.EventStopped)
 	t.refresh(StateDone)
 }
