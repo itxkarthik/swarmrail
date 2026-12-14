@@ -348,8 +348,6 @@ func (m Model) status() string {
 	}
 	s := m.src.Stats()
 	switch {
-	case s.Status != "":
-		return s.Status
 	case s.State == client.StateSeeding:
 		return fmt.Sprintf("Seeding to %d peer(s)", len(s.Sources))
 	case len(s.Sources) > 0:

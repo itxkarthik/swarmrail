@@ -1,6 +1,7 @@
 package piece
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,96 @@ import (
 type FileStorage struct {
 	lengths []int64    // length of each file, in torrent order
 	files   []*os.File // open handle for each entry in lengths
+}
+
+type payloadFile struct {
+	path   string
+	length int64
+	pad    bool
+}
+
+// payloadFiles lists the files of tf's payload under outputPath.
+func payloadFiles(outputPath string, tf *torrent.TorrentFile) []payloadFile {
+	if len(tf.Files) == 0 {
+		return []payloadFile{{filepath.Join(outputPath, tf.Name), tf.Length, false}}
+	}
+	baseDir := filepath.Join(outputPath, tf.Name)
+	var files []payloadFile
+	for _, entry := range tf.Files {
+		files = append(files, payloadFile{filepath.Join(append([]string{baseDir}, entry.Path...)...), entry.Length, entry.Pad})
+	}
+	return files
+}
+
+// CheckExisting looks at tf's payload files under outputPath without
+// changing anything, and returns the ones that do not exist. A file larger
+// than the torrent says is never this torrent's data. With exact, every
+// file that exists must also be its exact size: for a payload found on disk
+// with no state file.
+func CheckExisting(outputPath string, tf *torrent.TorrentFile, exact bool) (missing []string, err error) {
+	for _, f := range payloadFiles(outputPath, tf) {
+		if f.pad {
+			continue
+		}
+		fi, err := os.Stat(f.path)
+		switch {
+		case os.IsNotExist(err):
+			missing = append(missing, f.path)
+		case err != nil:
+			return nil, fmt.Errorf("%s: %w", f.path, err)
+		case fi.IsDir():
+			return nil, fmt.Errorf("%s is a folder, not this torrent's file", f.path)
+		case fi.Size() > f.length || exact && fi.Size() != f.length:
+			return nil, fmt.Errorf("%s is %d bytes; this torrent's file is %d", f.path, fi.Size(), f.length)
+		}
+	}
+	return missing, nil
+}
+
+// FilesAllZero reports whether every existing file of tf's payload under
+// outputPath holds only zero bytes: nothing in them can be lost. It only
+// reads, stops at the first non-zero byte, and returns ctx's error when ctx
+// ends.
+func FilesAllZero(ctx context.Context, outputPath string, tf *torrent.TorrentFile) (bool, error) {
+	buf := make([]byte, 1<<20)
+	for _, pf := range payloadFiles(outputPath, tf) {
+		if pf.pad {
+			continue
+		}
+		f, err := os.Open(pf.path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		zero, err := readerAllZero(ctx, f, buf)
+		f.Close()
+		if err != nil || !zero {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func readerAllZero(ctx context.Context, r io.Reader, buf []byte) (bool, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := r.Read(buf)
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		if err == io.EOF {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 }
 
 // OpenFileStorage opens the output files for the given torrent.
@@ -34,21 +125,12 @@ func OpenFileStorage(outputPath string, tf *torrent.TorrentFile, resume, preallo
 		openFlags = os.O_CREATE | os.O_RDWR
 	}
 
-	type target struct {
-		path   string
-		length int64
-		pad    bool
-	}
-	var targets []target
-	if len(tf.Files) == 0 {
-		targets = []target{{filepath.Join(outputPath, tf.Name), tf.Length, false}}
-	} else {
-		baseDir := filepath.Join(outputPath, tf.Name)
-		for _, entry := range tf.Files {
-			targets = append(targets, target{filepath.Join(append([]string{baseDir}, entry.Path...)...), entry.Length, entry.Pad})
+	targets := payloadFiles(outputPath, tf)
+	if resume {
+		if _, err := CheckExisting(outputPath, tf, false); err != nil {
+			return nil, err
 		}
 	}
-
 	pw := &FileStorage{
 		lengths: make([]int64, 0, len(targets)),
 		files:   make([]*os.File, 0, len(targets)),
@@ -71,11 +153,11 @@ func OpenFileStorage(outputPath string, tf *torrent.TorrentFile, resume, preallo
 			return nil, fmt.Errorf("opening file %s: %w", t.path, err)
 		}
 		var sizeErr error
-		switch {
-		case preallocate:
+		if preallocate {
 			sizeErr = preallocateFile(f, t.length)
-		case resume:
-			// Size the file so WriteAt works at any offset.
+		}
+		if sizeErr == nil && resume {
+			// Exact size, so WriteAt works at any offset.
 			sizeErr = f.Truncate(t.length)
 		}
 		if sizeErr != nil {

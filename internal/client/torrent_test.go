@@ -2,9 +2,11 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -88,7 +90,7 @@ func testTorrent(t *testing.T, trackerURL string) (*torrent.TorrentFile, []byte)
 	payload := make([]byte, 4*pieceLen)
 	rand.Read(payload)
 	tf := &torrent.TorrentFile{Name: "test.bin", Length: int64(len(payload)), PieceLength: pieceLen,
-		Announce: trackerURL, AnnounceList: []string{trackerURL}, AnnounceTiers: [][]string{{trackerURL}}}
+		Announce: trackerURL, AnnounceTiers: [][]string{{trackerURL}}}
 	rand.Read(tf.InfoHash[:])
 	for i := 0; i < len(payload); i += pieceLen {
 		tf.PieceHashes = append(tf.PieceHashes, sha1.Sum(payload[i:i+pieceLen]))
@@ -106,7 +108,7 @@ func newSeeder(t *testing.T, tf *torrent.TorrentFile, payload []byte, cfg Config
 	if err := piece.SaveResume(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash), tf.InfoHash, all); err != nil {
 		t.Fatal(err)
 	}
-	tor, err := New(tf, cfg)
+	tor, err := New(t.Context(), tf, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +151,7 @@ func TestTorrentDownloadsThenSeedsUntilRatio(t *testing.T) {
 	waitUntil(t, "seeder announce", func() bool { return len(ft.events(seedPort)) > 0 })
 
 	store := piece.NewMemStorage(tf.Length)
-	leecher, err := New(tf, Config{OutputDir: t.TempDir(), Storage: store, NoSeed: true})
+	leecher, err := New(t.Context(), tf, Config{OutputDir: t.TempDir(), Storage: store, NoSeed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +226,7 @@ func TestNewNeverTruncatesExistingPayload(t *testing.T) {
 	if err := os.WriteFile(path, payload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tor, err := New(tf, Config{OutputDir: dir})
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,20 +281,307 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// A failing tracker must be visible in the log, not only in Stats.
+// A failing tracker must be visible in the log, by host only: the path and
+// query can hold a private passkey and our peer id.
 func TestTrackerErrorsAreLogged(t *testing.T) {
 	const url = "http://127.0.0.1:1/announce" // nothing listens on port 1
 	tf, _ := testTorrent(t, url)
 	var logs syncBuffer
-	tor, err := New(tf, Config{OutputDir: t.TempDir(), Storage: piece.NewMemStorage(tf.Length),
+	tor, err := New(t.Context(), tf, Config{OutputDir: t.TempDir(), Storage: piece.NewMemStorage(tf.Length),
 		Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tor.Close()
 	tor.Start(t.Context())
-	waitUntil(t, "tracker warning", func() bool { return strings.Contains(logs.String(), url) })
-	if !strings.Contains(logs.String(), "level=WARN") {
-		t.Fatalf("logs = %s", logs.String())
+	waitUntil(t, "tracker warning", func() bool { return strings.Contains(logs.String(), "tracker=127.0.0.1:1") })
+	if got := logs.String(); !strings.Contains(got, "level=WARN") || strings.Contains(got, "/announce") || strings.Contains(got, "peer_id") {
+		t.Fatalf("want a WARN naming only the host, got: %s", got)
+	}
+}
+
+// A seed with no peers is normal; only an incomplete torrent is starved.
+// (A starved seed re-announced to every tracker every minute.)
+func TestSeedIsNeverStarved(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	seeder := newSeeder(t, tf, payload, Config{})
+	defer seeder.Close()
+	if seeder.starved() {
+		t.Fatal("a seed with no peers counts as starved")
+	}
+	leecher, err := New(t.Context(), tf, Config{OutputDir: t.TempDir(), Storage: piece.NewMemStorage(tf.Length)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leecher.Close()
+	if !leecher.starved() {
+		t.Fatal("a leecher with no peers is not starved")
+	}
+}
+
+// Older versions deleted the state file after a download. A payload already
+// on disk without one is checked piece by piece and seeded, not downloaded
+// again.
+func TestNewRechecksPayloadWithoutStateFile(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, tf.Name), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tor.Close()
+	if s := tor.Stats(); s.PiecesDone != s.PiecesTotal || !tor.complete {
+		t.Fatalf("pieces %d/%d, complete %v; want the payload recognised", s.PiecesDone, s.PiecesTotal, tor.complete)
+	}
+}
+
+// Checking a big payload at startup can take minutes: Ctrl-C must stop it.
+func TestNewStopsCheckWhenCancelled(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, tf.Name), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if tor, err := New(ctx, tf, Config{OutputDir: dir}); !errors.Is(err, context.Canceled) {
+		if tor != nil {
+			tor.Close()
+		}
+		t.Fatalf("New with a cancelled context = %v, want context.Canceled", err)
+	}
+}
+
+// A damaged state file next to a full payload: check the payload instead of
+// downloading it all again.
+func TestNewRechecksPayloadWithBrokenStateFile(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, tf.Name), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(piece.StateFilePath(dir, tf.Name, tf.InfoHash), []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tor.Close()
+	if s := tor.Stats(); s.PiecesDone != s.PiecesTotal {
+		t.Fatalf("pieces %d/%d; want the payload recognised despite the broken state file", s.PiecesDone, s.PiecesTotal)
+	}
+}
+
+// A file with the torrent's name but no state file, which matches none of
+// the torrent's pieces, is someone else's: refuse rather than overwrite it.
+func TestNewRefusesUnrelatedFile(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	for name, data := range map[string][]byte{
+		"same size": bytes.Repeat([]byte{'x'}, len(payload)),
+		"smaller":   []byte("my own notes"),
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, tf.Name)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if tor, err := New(t.Context(), tf, Config{OutputDir: dir}); err == nil {
+			tor.Close()
+			t.Fatalf("%s: opened an unrelated file as the payload", name)
+		}
+		if got, _ := os.ReadFile(path); !bytes.Equal(got, data) {
+			t.Fatalf("%s: the unrelated file was changed", name)
+		}
+	}
+}
+
+// Opening and quitting before any piece arrives must not make the next
+// start take our own empty files for someone else's.
+func TestNewReopensOwnUnstartedPayload(t *testing.T) {
+	tf, _ := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	for range 2 {
+		tor, err := New(t.Context(), tf, Config{OutputDir: dir, Preallocate: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tor.Close()
+	}
+}
+
+// An unrelated folder with the torrent's name is refused before anything in
+// it is created or resized.
+func TestNewRefusesUnrelatedFolderUntouched(t *testing.T) {
+	tf, _ := testTorrent(t, "http://127.0.0.1:1/announce")
+	tf.Name = "folder"
+	tf.Files = []torrent.FileEntry{{Length: tf.Length / 2, Path: []string{"a"}}, {Length: tf.Length / 2, Path: []string{"b"}}}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "folder", "a"), []byte("short"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tor, err := New(t.Context(), tf, Config{OutputDir: dir}); err == nil {
+		tor.Close()
+		t.Fatal("opened an unrelated folder as the payload")
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "folder", "a")); string(got) != "short" {
+		t.Fatalf("a was changed to %d bytes", len(got))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "folder", "b")); !os.IsNotExist(err) {
+		t.Fatalf("b was created (err %v)", err)
+	}
+}
+
+// Ctrl-C while a fresh download is being opened must not make the next
+// start refuse our own files.
+func TestNewAfterCancelledFreshStart(t *testing.T) {
+	tf, _ := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if tor, err := New(ctx, tf, Config{OutputDir: dir, Preallocate: true}); err == nil {
+		tor.Close()
+	}
+	// Nor the files it created: the next start would have to read them all.
+	if _, err := os.Stat(filepath.Join(dir, tf.Name)); !os.IsNotExist(err) {
+		t.Fatalf("payload file left by a failed start (err %v)", err)
+	}
+	// A failed start leaves no state file: it would vouch for whatever is
+	// at the payload path on the next start.
+	if _, err := os.Stat(piece.StateFilePath(dir, tf.Name, tf.InfoHash)); !os.IsNotExist(err) {
+		t.Fatalf("state file left by a failed start (err %v)", err)
+	}
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir, Preallocate: true})
+	if err != nil {
+		t.Fatalf("restart after a cancelled first start: %v", err)
+	}
+	tor.Close()
+}
+
+// An older build that quit before its first piece left a zero-filled file
+// and no state file. Nothing in it can be lost, so it is used, not refused.
+func TestNewUsesZeroFilledLeftover(t *testing.T) {
+	tf, _ := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, tf.Name), make([]byte, tf.Length), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir})
+	if err != nil {
+		t.Fatalf("zero-filled leftover refused: %v", err)
+	}
+	tor.Close()
+}
+
+// An old-style state file (no info hash in its name) left by another torrent
+// with the same name does not make that torrent's files ours.
+func TestNewIgnoresOtherTorrentsLegacyState(t *testing.T) {
+	tf, _ := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	path := filepath.Join(dir, tf.Name)
+	if err := os.WriteFile(path, []byte("someone else's"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := tf.InfoHash
+	other[0]++
+	if err := piece.SaveResume(piece.LegacyStateFilePath(dir, tf.Name), other, make([]bool, len(tf.PieceHashes))); err != nil {
+		t.Fatal(err)
+	}
+	if tor, err := New(t.Context(), tf, Config{OutputDir: dir}); err == nil {
+		tor.Close()
+		t.Fatal("opened another torrent's file as the payload")
+	}
+	if got, _ := os.ReadFile(path); string(got) != "someone else's" {
+		t.Fatalf("the other torrent's file was changed to %d bytes", len(got))
+	}
+}
+
+// multiFile splits tf into two files, a and b, under folder name.
+func multiFile(tf *torrent.TorrentFile, name string) {
+	tf.Name = name
+	tf.Files = []torrent.FileEntry{{Length: tf.Length / 2, Path: []string{"a"}}, {Length: tf.Length / 2, Path: []string{"b"}}}
+}
+
+// A finished old download with one file deleted is still recognised: the
+// other file's pieces are kept and the missing one is downloaded again.
+func TestNewRechecksPayloadWithMissingFile(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	multiFile(tf, "kept")
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "kept"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "kept", "a"), payload[:len(payload)/2], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir})
+	if err != nil {
+		t.Fatalf("finished download with a deleted file refused: %v", err)
+	}
+	defer tor.Close()
+	if s := tor.Stats(); s.PiecesDone != s.PiecesTotal/2 {
+		t.Fatalf("pieces %d/%d, want the first half kept", s.PiecesDone, s.PiecesTotal)
+	}
+}
+
+// When nothing matches after all, files created for the check are removed
+// again: the refused folder is left as it was found.
+func TestNewRefusalRemovesFilesItCreated(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	multiFile(tf, "theirs")
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "theirs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "theirs", "a"), bytes.Repeat([]byte{'x'}, len(payload)/2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tor, err := New(t.Context(), tf, Config{OutputDir: dir}); err == nil {
+		tor.Close()
+		t.Fatal("opened an unrelated folder as the payload")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "theirs", "b")); !os.IsNotExist(err) {
+		t.Fatalf("b was left behind (err %v)", err)
+	}
+}
+
+// With the caller's own storage, files on disk are not ours to judge: an
+// unrelated file at the payload path must not stop New.
+func TestNewWithCallerStorageIgnoresDisk(t *testing.T) {
+	tf, _ := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, tf.Name), []byte("unrelated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tor, err := New(t.Context(), tf, Config{OutputDir: dir, Storage: piece.NewMemStorage(tf.Length)})
+	if err != nil {
+		t.Fatalf("New with caller storage: %v", err)
+	}
+	tor.Close()
+}
+
+// One matching piece is not enough: a non-matching piece that holds data
+// would be overwritten. Only zeros or correct bytes may be written over.
+func TestNewRefusesFileWithOneMatchingPiece(t *testing.T) {
+	tf, payload := testTorrent(t, "http://127.0.0.1:1/announce")
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte{'x'}, len(payload))
+	copy(data, payload[:tf.PieceLength]) // first piece matches by chance
+	path := filepath.Join(dir, tf.Name)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tor, err := New(t.Context(), tf, Config{OutputDir: dir}); err == nil {
+		tor.Close()
+		t.Fatal("opened a file whose other pieces hold unrelated data")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, data) {
+		t.Fatal("the file was changed")
 	}
 }

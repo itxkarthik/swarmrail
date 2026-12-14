@@ -28,7 +28,6 @@ func (h InfoHash) String() string { return hex.EncodeToString(h[:]) }
 
 type TorrentFile struct {
 	Announce      string
-	AnnounceList  []string   // all tracker URLs (including the primary), for fallback
 	AnnounceTiers [][]string // BEP 12 tiers in file order; [[Announce]] without announce-list
 	URLList       []string   // BEP 19 webseed URLs
 	HTTPSeeds     []string   // BEP 17 HTTP seed script URLs
@@ -59,7 +58,7 @@ func Parse(rawTorrent []byte) (*TorrentFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	tf.Announce, tf.AnnounceList, tf.AnnounceTiers = extractAnnounce(top)
+	tf.Announce, tf.AnnounceTiers = extractAnnounce(top)
 	tf.URLList = extractStringOrList(top, "url-list")
 	tf.HTTPSeeds = extractStringList(top, "httpseeds")
 	return tf, nil
@@ -159,13 +158,11 @@ func parseInfo(infoRaw []byte, infoMap map[string]any) (*TorrentFile, error) {
 	return tf, nil
 }
 
-// extractAnnounce returns the primary announce URL, every tracker URL
-// deduplicated with the primary first, and the BEP 12 tiers (repeats and
-// empty tiers dropped). url-list (BEP 19 webseeds) is not a tracker list.
-func extractAnnounce(top map[string]any) (string, []string, [][]string) {
+// extractAnnounce returns the primary announce URL and the BEP 12 tiers
+// (repeats and empty tiers dropped). url-list (BEP 19 webseeds) is not a tracker list.
+func extractAnnounce(top map[string]any) (string, [][]string) {
 	announce, _ := top["announce"].(string)
 	seen := make(map[string]bool)
-	var all []string
 	var tiers [][]string
 	if list, ok := top["announce-list"].([]any); ok {
 		for _, tier := range list {
@@ -181,17 +178,13 @@ func extractAnnounce(top map[string]any) (string, []string, [][]string) {
 			}
 			if len(urls) > 0 {
 				tiers = append(tiers, urls)
-				all = append(all, urls...)
 			}
 		}
-	}
-	if announce != "" && !seen[announce] {
-		all = append([]string{announce}, all...)
 	}
 	if tiers == nil && announce != "" {
 		tiers = [][]string{{announce}}
 	}
-	return announce, all, tiers
+	return announce, tiers
 }
 
 func extractStringOrList(top map[string]any, key string) []string {

@@ -68,8 +68,7 @@ type Manager struct {
 	downloading bool
 
 	// Status output
-	log    *slog.Logger // bans and resume-save failures; discarded by default
-	status string       // high-level runtime status for the TUI
+	log *slog.Logger // bans and resume-save failures; discarded by default
 }
 
 // NewManager creates a Manager ready to start downloading.
@@ -223,20 +222,6 @@ func (m *Manager) SetCompleted(completed []bool) {
 // SetLogger sets where bans and resume-save failures are reported.
 func (m *Manager) SetLogger(l *slog.Logger) { m.log = l }
 
-// SetStatus updates the high-level runtime status shown in the TUI.
-func (m *Manager) SetStatus(status string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.status = status
-}
-
-// Status returns the latest runtime status string.
-func (m *Manager) Status() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.status
-}
-
 // PeerCount returns how many open peer connections are registered.
 func (m *Manager) PeerCount() int {
 	m.mu.Lock()
@@ -371,9 +356,6 @@ func (m *Manager) SetResumePath(path string) { m.savePath = path }
 
 // TorrentName returns the torrent's display name.
 func (m *Manager) TorrentName() string { return m.outputName }
-
-// TotalPieces returns the total number of pieces in the torrent.
-func (m *Manager) TotalPieces() int { return m.totalPieces }
 
 // TotalLength returns the total size of the torrent in bytes.
 func (m *Manager) TotalLength() uint64 { return m.totalLength }

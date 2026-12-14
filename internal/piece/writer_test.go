@@ -203,3 +203,47 @@ func TestOpenFileStoragePreallocatesEmptyFile(t *testing.T) {
 	}
 	pw.Close()
 }
+
+// A file larger than the torrent says is not this torrent's payload: it is
+// someone else's data, so refuse rather than cut it (with or without
+// preallocation).
+func TestOpenFileStorageRefusesLargerFile(t *testing.T) {
+	for _, preallocate := range []bool{false, true} {
+		dir := t.TempDir()
+		tf := &torrent.TorrentFile{Name: "out.bin", Length: 100, PieceLength: 100, PieceHashes: make([][20]byte, 1)}
+		path := filepath.Join(dir, tf.Name)
+		if err := os.WriteFile(path, make([]byte, 300), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if store, err := OpenFileStorage(dir, tf, true, preallocate); err == nil {
+			store.Close()
+			t.Fatalf("preallocate=%v: opened a 300-byte file for a 100-byte payload", preallocate)
+		}
+		if fi, err := os.Stat(path); err != nil || fi.Size() != 300 {
+			t.Fatalf("preallocate=%v: file changed (err %v)", preallocate, err)
+		}
+	}
+}
+
+// The size checks run before any file is created or grown: refusing on the
+// last file must not leave the earlier ones behind.
+func TestOpenFileStorageRefusesBeforeTouchingAnyFile(t *testing.T) {
+	dir := t.TempDir()
+	tf := &torrent.TorrentFile{Name: "multi", Length: 30, PieceLength: 30, PieceHashes: make([][20]byte, 1),
+		Files: []torrent.FileEntry{{Length: 10, Path: []string{"a"}}, {Length: 10, Path: []string{"b"}}, {Length: 10, Path: []string{"c"}}}}
+	if err := os.MkdirAll(filepath.Join(dir, "multi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "multi", "c"), make([]byte, 50), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := OpenFileStorage(dir, tf, true, false); err == nil {
+		store.Close()
+		t.Fatal("opened a payload whose last file is too large")
+	}
+	for _, name := range []string{"a", "b"} {
+		if _, err := os.Stat(filepath.Join(dir, "multi", name)); !os.IsNotExist(err) {
+			t.Fatalf("%s was created before the refusal (err %v)", name, err)
+		}
+	}
+}

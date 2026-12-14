@@ -3,6 +3,7 @@ package piece
 import (
 	"context"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -100,7 +101,7 @@ func TestLoadVerifiedResumeMigratesLegacyState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.Completed[0] || !report.Migrated {
+	if !state.Completed[0] {
 		t.Fatalf("state=%v report=%+v, want migrated verified state", state.Completed, report)
 	}
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
@@ -257,7 +258,7 @@ func verifyResume(t *testing.T, dir string, tf *torrent.TorrentFile) (*ResumeSta
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	return LoadVerifiedResume(dir, tf, store)
+	return LoadVerifiedResume(context.Background(), dir, tf, store)
 }
 
 // servePieces starts m on a scripted peer that has every piece and answers
@@ -321,5 +322,32 @@ func TestResumeSavedOnCompletion(t *testing.T) {
 	state, err := LoadResume(path, tf.InfoHash, 8)
 	if err != nil || CountCompleted(state.Completed) != 8 {
 		t.Fatalf("state after completion = %+v, err = %v", state, err)
+	}
+}
+
+// Hashing a large payload takes minutes; a cancelled ctx stops it.
+func TestRecheckStopsWhenCancelled(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "x", Length: 8, PieceLength: 4, PieceHashes: make([][20]byte, 2)}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := Recheck(ctx, tf, NewMemStorage(tf.Length)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Recheck with a cancelled ctx = %v, want context.Canceled", err)
+	}
+}
+
+// The all-zero scan reads the whole payload: Ctrl-C stops it.
+func TestFilesAllZeroStopsWhenCancelled(t *testing.T) {
+	dir := t.TempDir()
+	tf := &torrent.TorrentFile{Name: "z", Length: 8, PieceLength: 8, PieceHashes: make([][20]byte, 1)}
+	if err := os.WriteFile(filepath.Join(dir, "z"), make([]byte, 8), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if zero, err := FilesAllZero(t.Context(), dir, tf); !zero || err != nil {
+		t.Fatalf("zero file: %v, %v; want true, nil", zero, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := FilesAllZero(ctx, dir, tf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: err %v, want context.Canceled", err)
 	}
 }

@@ -450,23 +450,6 @@ func TestAddPeersCapsAtMaxPeers(t *testing.T) {
 	}
 }
 
-// Peers stream in while Download runs, so an empty peer list at start says
-// nothing; Download must not overwrite the caller's status with a guess.
-func TestDownloadKeepsCallerStatusWithNoPeersYet(t *testing.T) {
-	m := NewManager(oneByteTorrent(), nil)
-	m.SetStatus("Connecting to 3 peer(s)")
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- m.Run(ctx, NewMemStorage(1), nil) }()
-	m.AddPeers([]*peer.PeerConnection{pipePeer(t, [20]byte{7})}) // races the start, as the swarm does
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	<-done
-	if got := m.Status(); got != "Connecting to 3 peer(s)" {
-		t.Fatalf("status = %q, want the caller's status kept", got)
-	}
-}
-
 // Bytes uploaded to a peer still count after it disconnects and is pruned.
 func TestUploadedBytesSurvivePeerDisconnect(t *testing.T) {
 	m := NewManager(oneByteTorrent(), nil)
