@@ -79,11 +79,20 @@ func run() (err error) {
 	if len(tf.AnnounceTiers) == 0 && len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 {
 		return fmt.Errorf("torrent has no tracker announce URL or webseed URL")
 	}
+	tty := isTerminal(os.Stderr)
 	if !o.tui {
-		o.cfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
+		var w io.Writer = os.Stderr
+		if tty {
+			w = lineClearer{os.Stderr}
+		}
+		o.cfg.Logger = slog.New(slog.NewTextHandler(w, nil))
 	}
-	t, err := client.New(tf, o.cfg)
+	fmt.Fprintf(os.Stderr, "Opening %s: checking any data already on disk (Ctrl-C stops)...\n", tf.Name)
+	t, err := client.New(ctx, tf, o.cfg)
 	if err != nil {
+		if ctx.Err() != nil { // Ctrl-C during the check: a clean stop, as later on
+			return nil
+		}
 		return err
 	}
 	defer func() { err = errors.Join(err, t.Close()) }()
@@ -108,14 +117,37 @@ func run() (err error) {
 	for {
 		select {
 		case err := <-done:
-			fmt.Fprintln(os.Stderr, "\r"+progressLine(t.Stats(), prev, time.Second))
+			fmt.Fprint(os.Stderr, statusOutput(tty, true, t.Stats(), prev))
 			return err
 		case <-tick.C:
 			s := t.Stats()
-			fmt.Fprint(os.Stderr, "\r"+progressLine(s, prev, time.Second)+"\x1b[K")
+			fmt.Fprint(os.Stderr, statusOutput(tty, false, s, prev))
 			prev = s
 		}
 	}
+}
+
+// statusOutput is what to write each second for s. On a terminal it
+// redraws one status line. Elsewhere (a log file, a service) it writes a
+// plain line only when the state changes, and on the final call: no escape
+// codes and no line per second.
+func statusOutput(tty, final bool, s, prev *client.Stats) string {
+	line := progressLine(s, prev, time.Second)
+	switch {
+	case tty && final:
+		return "\r" + line + "\x1b[K\n"
+	case tty:
+		return "\r" + line + "\x1b[K"
+	case final || s.State != prev.State:
+		return line + "\n"
+	}
+	return ""
+}
+
+// isTerminal reports whether f is a terminal rather than a file or pipe.
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // progressLine is one status line, with rates measured since prev.
@@ -154,6 +186,17 @@ func humanBytes(b uint64) string {
 		return fmt.Sprintf("%.0f KB", float64(b)/1e3)
 	}
 	return fmt.Sprintf("%d B", b)
+}
+
+// lineClearer clears the progress line before each log record, so a
+// record starts at column 0 instead of after the progress text.
+type lineClearer struct{ w io.Writer }
+
+func (c lineClearer) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(c.w, "\r\x1b[K"); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
 }
 
 var signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {

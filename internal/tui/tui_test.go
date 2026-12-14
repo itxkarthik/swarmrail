@@ -56,7 +56,7 @@ func viewAt(t *testing.T, model Model, width, height int) string {
 
 func TestResponsiveViewFitsTerminalAndShowsWebseed(t *testing.T) {
 	src := &fakeSource{stats: client.Stats{
-		Name: "responsive-download", Status: "Downloading with webseed", TotalLength: 100, PiecesTotal: 1, Pieces: []bool{false},
+		Name: "responsive-download", TotalLength: 100, PiecesTotal: 1, Pieces: []bool{false},
 		Sources: []piece.SourceSnapshot{{Kind: "webseed", Endpoint: "https://seed.example/files/", State: "idle"}},
 	}}
 	for _, size := range []struct{ width, height int }{{120, 30}, {80, 24}, {55, 16}} {

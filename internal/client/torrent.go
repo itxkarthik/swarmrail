@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -58,17 +60,17 @@ func (s State) String() string {
 
 // Stats is a read-only snapshot of a Torrent. Never modify one.
 type Stats struct {
-	Name, Status                                              string
-	State                                                     State
-	TotalLength, Completed, Downloaded, Uploaded, Transferred uint64
-	PiecesDone, PiecesTotal                                   int
-	Pieces                                                    []bool
-	Sources                                                   []piece.SourceSnapshot
-	Trackers                                                  []tracker.TrackerStatus
-	Listener                                                  session.ListenerSnapshot
-	Port                                                      uint16
-	SeedingSince                                              time.Time
-	Err                                                       error // why a Done torrent stopped; nil if it finished or was closed
+	Name                                          string
+	State                                         State
+	TotalLength, Completed, Uploaded, Transferred uint64
+	PiecesDone, PiecesTotal                       int
+	Pieces                                        []bool
+	Sources                                       []piece.SourceSnapshot
+	Trackers                                      []tracker.TrackerStatus
+	Listener                                      session.ListenerSnapshot
+	Port                                          uint16
+	SeedingSince                                  time.Time
+	Err                                           error // why a Done torrent stopped; nil if it finished or was closed
 }
 
 // Torrent downloads one torrent, then seeds it until a seed limit is
@@ -95,11 +97,13 @@ type Torrent struct {
 	closeErr  error
 
 	trackerErrs map[string]string // last error logged per tracker URL; owned by refresh
+	listenErr   string            // last listener error logged; owned by refresh
 }
 
 // New opens the payload, verifies any resume state against it and starts
-// listening. Call Start to begin, and Close when done.
-func New(tf *torrent.TorrentFile, cfg Config) (*Torrent, error) {
+// listening. Verifying can take minutes on a large payload; it stops when
+// ctx ends. Call Start to begin, and Close when done.
+func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, retErr error) {
 	if cfg.OutputDir == "" {
 		cfg.OutputDir = "."
 	}
@@ -107,6 +111,52 @@ func New(tf *torrent.TorrentFile, cfg Config) (*Torrent, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	t := &Torrent{tf: tf, cfg: cfg, store: cfg.Storage, done: make(chan struct{})}
+	// Looked up before opening, which creates the files.
+	_, statErr := os.Stat(filepath.Join(cfg.OutputDir, tf.Name))
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, statErr // can't tell whether a payload is there: don't guess
+	}
+	// With the caller's own storage, the files on disk are not the payload.
+	payloadExisted := statErr == nil && cfg.Storage == nil
+	// Without this torrent's state file, an existing payload is not known to
+	// be ours: decide before changing a byte of it. Files holding only zeros
+	// have nothing to lose; anything else must be a finished download (exact
+	// sizes, and every piece below either matches or holds only zeros).
+	hasState := hasResumeState(cfg.OutputDir, tf)
+	notOurs := func(err error) error {
+		return fmt.Errorf("%s is already there and is not this torrent's download (%w); move it away or choose another output folder", filepath.Join(cfg.OutputDir, tf.Name), err)
+	}
+	// Files that do not exist yet: opening creates them. Until the state file
+	// is written they are not known to be ours, so any failure removes them,
+	// leaving the folder as it was found (and nothing for the next start to
+	// read through).
+	var created []string
+	if cfg.Storage == nil {
+		var err error
+		if created, err = piece.CheckExisting(cfg.OutputDir, tf, false); err != nil {
+			return nil, notOurs(err)
+		}
+	}
+	defer func() {
+		if retErr != nil {
+			for _, p := range created {
+				os.Remove(p)
+			}
+		}
+	}()
+	mustMatch := false
+	if payloadExisted && !hasState {
+		zero, err := piece.FilesAllZero(ctx, cfg.OutputDir, tf)
+		if err != nil {
+			return nil, err
+		}
+		if !zero {
+			if _, err := piece.CheckExisting(cfg.OutputDir, tf, true); err != nil {
+				return nil, notOurs(err)
+			}
+			mustMatch = true
+		}
+	}
 	if t.store == nil {
 		// resume=true: never truncate a payload already on disk.
 		fs, err := piece.OpenFileStorage(cfg.OutputDir, tf, true, cfg.Preallocate)
@@ -117,19 +167,60 @@ func New(tf *torrent.TorrentFile, cfg Config) (*Torrent, error) {
 	}
 	t.m = piece.NewManager(tf, nil)
 	t.m.SetLogger(cfg.Logger)
-	if state, report, err := piece.LoadVerifiedResume(cfg.OutputDir, tf, t.store); err == nil {
+	state, report, err := piece.LoadVerifiedResume(ctx, cfg.OutputDir, tf, t.store)
+	switch {
+	case ctx.Err() != nil:
+		t.store.Close()
+		return nil, ctx.Err()
+	case err == nil:
 		t.m.SetCompleted(state.Completed)
 		if report.ResetPieces > 0 {
 			cfg.Logger.Info("resume: pieces failed verification and will be downloaded again", "pieces", report.ResetPieces)
 		}
-	} else if !os.IsNotExist(err) {
+	case hasState && payloadExisted || mustMatch:
+		// No usable state file (older versions deleted it after a download,
+		// or it is damaged): check every piece instead of downloading it all
+		// again.
+		if hasState {
+			cfg.Logger.Warn("ignoring invalid resume state", "err", err)
+		}
+		completed, recheckErr := piece.Recheck(ctx, tf, t.store)
+		if recheckErr != nil {
+			t.store.Close()
+			return nil, recheckErr
+		}
+		if mustMatch {
+			// Only zeros or already-correct bytes may be written over: one
+			// piece can match an unrelated file by chance (a zeroed region).
+			safe, err := piece.UnmatchedAllZero(ctx, tf, t.store, completed)
+			if err != nil {
+				t.store.Close()
+				return nil, err
+			}
+			if !safe {
+				t.store.Close()
+				return nil, fmt.Errorf("%s is already there and holds data that does not match this torrent; move it away or choose another output folder", filepath.Join(cfg.OutputDir, tf.Name))
+			}
+		}
+		t.m.SetCompleted(completed)
+		cfg.Logger.Info("no resume state: checked the payload on disk", "pieces", piece.CountCompleted(completed))
+	case hasState:
 		cfg.Logger.Warn("ignoring invalid resume state", "err", err)
 	}
-	t.m.SetResumePath(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash))
+	statePath := piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash)
+	t.m.SetResumePath(statePath)
+	if err != nil {
+		// Written once the files are open, not on the first piece: the files
+		// are ours from now on, even if this run ends before any piece.
+		if saveErr := piece.SaveResume(statePath, tf.InfoHash, t.m.Completed()); saveErr != nil {
+			t.store.Close()
+			return nil, fmt.Errorf("writing resume state: %w", saveErr)
+		}
+	}
+	created = nil // the state file now vouches for them
 	t.complete = t.m.CompletedBytes() == t.m.TotalLength()
 
 	peerID := peer.GeneratePeerID()
-	var err error
 	t.listener, err = session.NewPeerListener(net.JoinHostPort("", strconv.Itoa(cfg.Port)), tf, peerID, t.m)
 	if err != nil {
 		t.store.Close()
@@ -150,11 +241,8 @@ func New(tf *torrent.TorrentFile, cfg Config) (*Torrent, error) {
 				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
 			}
 		},
-		Peers: t.swarm.Add,
-		// A seed is never starved: it drops other seeds, so zero peers is normal.
-		Starved: func() bool {
-			return t.m.PeerCount() == 0 && t.m.WebSeedCount() == 0 && t.m.CompletedBytes() < t.m.TotalLength()
-		},
+		Peers:   t.swarm.Add,
+		Starved: t.starved,
 	})
 	t.refresh(StateDownloading)
 	return t, nil
@@ -200,7 +288,11 @@ func (t *Torrent) Reannounce() (retryAfter time.Duration, ok bool) { return t.an
 func (t *Torrent) run(ctx context.Context) {
 	defer close(t.done)
 	var wg sync.WaitGroup
-	wg.Go(func() { _ = t.listener.Run(ctx) })
+	wg.Go(func() {
+		if err := t.listener.Run(ctx); err != nil {
+			t.cfg.Logger.Error("inbound listener stopped; only outgoing connections from now on", "err", err)
+		}
+	})
 	wg.Go(func() { t.swarm.Run(ctx) })
 	wg.Go(func() { t.ann.Run(ctx) })
 	completed := make(chan struct{}, 1)
@@ -265,9 +357,9 @@ func (t *Torrent) seedLimitReached() bool {
 func (t *Torrent) refresh(state State) {
 	completed := t.m.Completed()
 	t.stats.Store(&Stats{
-		Name: t.m.TorrentName(), Status: t.m.Status(), State: state,
+		Name: t.m.TorrentName(), State: state,
 		TotalLength: t.m.TotalLength(), Completed: t.m.CompletedBytes(),
-		Downloaded: t.m.SessionDownloadedBytes(), Uploaded: t.m.UploadedBytes(), Transferred: t.m.TransferredBytes(),
+		Uploaded: t.m.UploadedBytes(), Transferred: t.m.TransferredBytes(),
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
 		Sources: t.m.SourceSnapshots(), Trackers: t.ann.Snapshot(),
 		Listener: t.listener.Snapshot(), Port: t.listener.Port(), SeedingSince: t.seedingSince,
@@ -286,8 +378,12 @@ func (t *Torrent) errIfDone(state State) error {
 }
 
 // logTrackerErrors logs each tracker's error when it appears or changes,
-// and once when the tracker recovers.
+// and once when the tracker recovers; and the listener's latest error.
 func (t *Torrent) logTrackerErrors() {
+	if e := t.stats.Load().Listener.AcceptError; e != t.listenErr {
+		t.listenErr = e
+		t.cfg.Logger.Warn("inbound listener error; still accepting", "err", e)
+	}
 	if t.trackerErrs == nil {
 		t.trackerErrs = map[string]string{}
 	}
@@ -298,11 +394,37 @@ func (t *Torrent) logTrackerErrors() {
 		}
 		if prev := t.trackerErrs[tr.URL]; msg != prev {
 			if msg != "" {
-				t.cfg.Logger.Warn("tracker announce failed", "tracker", tr.URL, "err", msg)
+				t.cfg.Logger.Warn("tracker announce failed", "tracker", trackerHost(tr.URL), "err", msg)
 			} else {
-				t.cfg.Logger.Info("tracker announce ok", "tracker", tr.URL)
+				t.cfg.Logger.Info("tracker announce ok", "tracker", trackerHost(tr.URL))
 			}
 			t.trackerErrs[tr.URL] = msg
 		}
 	}
+}
+
+// starved asks the announcer to look for peers early. A seed never is: it
+// drops other seeds, so zero peers is normal and must not trigger an
+// announce every minute.
+func (t *Torrent) starved() bool {
+	return t.m.PeerCount() == 0 && t.m.WebSeedCount() == 0 && t.m.CompletedBytes() < t.m.TotalLength()
+}
+
+// trackerHost names a tracker in logs without the path, where private
+// trackers keep the passkey.
+func trackerHost(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "tracker"
+}
+
+// hasResumeState reports whether this torrent has a state file. The legacy
+// name has no info hash in it, so it counts only if it is this torrent's.
+func hasResumeState(dir string, tf *torrent.TorrentFile) bool {
+	if _, err := os.Stat(piece.StateFilePath(dir, tf.Name, tf.InfoHash)); err == nil {
+		return true
+	}
+	_, err := piece.LoadResume(piece.LegacyStateFilePath(dir, tf.Name), tf.InfoHash, len(tf.PieceHashes))
+	return err == nil
 }

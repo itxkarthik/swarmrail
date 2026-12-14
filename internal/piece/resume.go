@@ -1,6 +1,7 @@
 package piece
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/json"
 	"fmt"
@@ -36,7 +37,6 @@ type resumeFile struct {
 // ResumeReport describes corrections made while validating persisted state.
 type ResumeReport struct {
 	ResetPieces int
-	Migrated    bool
 }
 
 // StateFilePath returns the path to the resume state file for a torrent
@@ -122,7 +122,7 @@ func LoadResume(path string, infoHash torrent.InfoHash, numPieces int) (*ResumeS
 // LoadVerifiedResume loads the current or legacy state kept in outputPath and
 // verifies every completed piece against the payload in store before it can
 // be trusted.
-func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile, store Storage) (*ResumeState, ResumeReport, error) {
+func LoadVerifiedResume(ctx context.Context, outputPath string, tf *torrent.TorrentFile, store Storage) (*ResumeState, ResumeReport, error) {
 	path := StateFilePath(outputPath, tf.Name, tf.InfoHash)
 	n := len(tf.PieceHashes)
 	state, err := LoadResume(path, tf.InfoHash, n)
@@ -136,18 +136,10 @@ func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile, store Storag
 		return nil, ResumeReport{}, err
 	}
 
-	report := ResumeReport{}
-	buf := make([]byte, tf.PieceLength)
-	for index, complete := range state.Completed {
-		if !complete {
-			continue
-		}
-		start := int64(index) * tf.PieceLength
-		data := buf[:min(tf.PieceLength, tf.Length-start)]
-		if _, readErr := store.ReadAt(data, start); readErr != nil || sha1.Sum(data) != tf.PieceHashes[index] {
-			state.Completed[index] = false
-			report.ResetPieces++
-		}
+	reset, err := verifyPieces(ctx, tf, store, state.Completed)
+	report := ResumeReport{ResetPieces: reset}
+	if err != nil {
+		return nil, report, err
 	}
 
 	if legacy {
@@ -157,9 +149,69 @@ func LoadVerifiedResume(outputPath string, tf *torrent.TorrentFile, store Storag
 		if err := os.Remove(LegacyStateFilePath(outputPath, tf.Name)); err != nil && !os.IsNotExist(err) {
 			return nil, report, fmt.Errorf("removing legacy resume state: %w", err)
 		}
-		report.Migrated = true
 	}
 	return state, report, nil
+}
+
+// Recheck hashes every piece in store and returns which ones match: for a
+// payload on disk with no state file. It stops when ctx ends.
+func Recheck(ctx context.Context, tf *torrent.TorrentFile, store Storage) ([]bool, error) {
+	completed := make([]bool, len(tf.PieceHashes))
+	for i := range completed {
+		completed[i] = true
+	}
+	if _, err := verifyPieces(ctx, tf, store, completed); err != nil {
+		return nil, err
+	}
+	return completed, nil
+}
+
+// UnmatchedAllZero reports whether every piece not marked complete holds
+// only zero bytes in store: writing over them loses nothing. It returns
+// ctx's error when ctx ends.
+func UnmatchedAllZero(ctx context.Context, tf *torrent.TorrentFile, store Storage, completed []bool) (bool, error) {
+	buf := make([]byte, tf.PieceLength)
+	for index, complete := range completed {
+		if complete {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		start := int64(index) * tf.PieceLength
+		data := buf[:min(tf.PieceLength, tf.Length-start)]
+		if _, err := store.ReadAt(data, start); err != nil {
+			return false, err
+		}
+		for _, b := range data {
+			if b != 0 {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// verifyPieces clears each piece marked complete whose data in store does
+// not match its hash, and returns how many it cleared. It stops with
+// ctx's error when ctx ends: hashing a large payload takes minutes.
+func verifyPieces(ctx context.Context, tf *torrent.TorrentFile, store Storage, completed []bool) (reset int, err error) {
+	buf := make([]byte, tf.PieceLength)
+	for index, complete := range completed {
+		if !complete {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return reset, err
+		}
+		start := int64(index) * tf.PieceLength
+		data := buf[:min(tf.PieceLength, tf.Length-start)]
+		if _, readErr := store.ReadAt(data, start); readErr != nil || sha1.Sum(data) != tf.PieceHashes[index] {
+			completed[index] = false
+			reset++
+		}
+	}
+	return reset, nil
 }
 
 // CountCompleted returns the number of true values in the bitfield.
