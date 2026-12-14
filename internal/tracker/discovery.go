@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -62,6 +63,21 @@ type AnnounceResponse struct {
 }
 
 func announceOne(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
+	response, err := announceByScheme(ctx, announceURL, request)
+	return response, redactURL(err)
+}
+
+// redactURL drops the URL that net/url and net/http put in their errors: a
+// private tracker's passkey is in it, and so are our peer id and key.
+func redactURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s: %w", ue.Op, ue.Err)
+	}
+	return err
+}
+
+func announceByScheme(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
 	parsed, err := url.Parse(announceURL)
 	if err != nil {
 		return AnnounceResponse{}, fmt.Errorf("parsing tracker URL: %w", err)
