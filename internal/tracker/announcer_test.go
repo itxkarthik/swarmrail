@@ -440,3 +440,70 @@ func TestCompletedForStartedInFlightAtCompletion(t *testing.T) {
 		t.Fatalf("next announce = %v, want completed", c)
 	}
 }
+
+// A failed announce backs off, but never below the min interval the tracker
+// set: asking sooner can get us rate-limited or banned.
+func TestFailureBackoffHonoursMinInterval(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {Interval: 30 * time.Minute, MinInterval: 15 * time.Minute}}, fail: map[string]bool{}}
+	a, clk := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx := context.Background()
+	a.step(ctx)
+	f.mu.Lock()
+	f.fail["a"] = true
+	f.mu.Unlock()
+	clk.advance(30 * time.Minute)
+	a.step(ctx) // fails
+	f.take()
+	clk.advance(14 * time.Minute)
+	a.step(ctx)
+	if got := f.take(); len(got) != 0 {
+		t.Fatalf("retried %v 14 min after a failure; min interval is 15", got)
+	}
+	clk.advance(time.Minute)
+	a.step(ctx)
+	if got := f.take(); len(got) != 1 {
+		t.Fatalf("no retry at the min interval: %v", got)
+	}
+}
+
+// Calling Event(completed) again sends only to trackers still owed it: the
+// client does so at shutdown for a "started" answered after the first call.
+func TestCompletedEventAgainReachesOnlyOwedTrackers(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {}, "b": {}}, fail: map[string]bool{"b": true}}
+	a, clk := newTestAnnouncer([][]string{{"a"}, {"b"}}, false, f)
+	ctx := context.Background()
+	a.step(ctx) // a started; b down
+	a.Event(ctx, EventCompleted)
+	f.mu.Lock()
+	f.fail["b"] = false
+	f.mu.Unlock()
+	clk.advance(2 * time.Minute)
+	a.step(ctx) // b's started (left>0 in this fake) answers now
+	f.takeCalls()
+	a.Event(ctx, EventCompleted)
+	c := f.takeCalls()
+	if len(c) != 1 || c[0].url != "b" || c[0].req.Event != EventCompleted {
+		t.Fatalf("second Event(completed) sent %v, want completed to b only", c)
+	}
+}
+
+// The min-interval floor on failure retries is capped at maxBackoff: a huge
+// min interval must not hold back retries (and a private torrent's backup
+// tiers) for hours.
+func TestFailureBackoffFloorIsCapped(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {Interval: 6 * time.Hour, MinInterval: 6 * time.Hour}}, fail: map[string]bool{}}
+	a, clk := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx := context.Background()
+	a.step(ctx)
+	f.mu.Lock()
+	f.fail["a"] = true
+	f.mu.Unlock()
+	clk.advance(6 * time.Hour)
+	a.step(ctx) // fails
+	f.take()
+	clk.advance(maxBackoff)
+	a.step(ctx)
+	if got := f.take(); len(got) != 1 {
+		t.Fatalf("no retry %v after a failure: %v", maxBackoff, got)
+	}
+}
