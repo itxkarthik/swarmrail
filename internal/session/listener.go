@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/piece"
@@ -20,6 +21,7 @@ type ListenerSnapshot struct {
 	Rejected         uint64
 	ActiveHandshakes int
 	LastError        string
+	AcceptError      string // last failed Accept; rejected peers only set LastError
 }
 
 // PeerListener accepts peers for one torrent and injects validated connections
@@ -91,6 +93,7 @@ func (l *PeerListener) Run(ctx context.Context) error {
 		l.mu.Unlock()
 	}()
 
+	var backoff time.Duration
 	for {
 		conn, err := l.listener.Accept()
 		if err != nil {
@@ -98,8 +101,21 @@ func (l *PeerListener) Run(ctx context.Context) error {
 				return nil
 			}
 			l.recordError(err)
-			return err
+			// Out of file descriptors and the like pass: back off and keep
+			// accepting, as net/http does. Anything else is permanent.
+			var te interface{ Temporary() bool }
+			if !errors.As(err, &te) || !te.Temporary() {
+				return err
+			}
+			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil
+			}
+			continue
 		}
+		backoff = 0
 		select {
 		case l.sem <- struct{}{}:
 			l.wg.Add(1)
@@ -171,5 +187,6 @@ func (l *PeerListener) recordRejected(err error) {
 func (l *PeerListener) recordError(err error) {
 	l.mu.Lock()
 	l.snapshot.LastError = err.Error()
+	l.snapshot.AcceptError = err.Error()
 	l.mu.Unlock()
 }
