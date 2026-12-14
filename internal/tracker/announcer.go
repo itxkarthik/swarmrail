@@ -244,6 +244,7 @@ func (a *Announcer) announce(ctx context.Context, u *unit, now time.Time) {
 	if shift := u.failures - 1; shift < 5 { // 1 min << 5 is past the cap
 		u.wait = min(minReannounce<<shift, maxBackoff)
 	}
+	u.wait = min(max(u.wait, u.minInterval), maxBackoff) // the tracker's floor, capped
 }
 
 func (a *Announcer) send(ctx context.Context, url string, req AnnounceRequest) (AnnounceResponse, error) {
