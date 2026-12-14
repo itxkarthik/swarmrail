@@ -18,6 +18,8 @@ type fakeTrackers struct {
 	reply map[string]AnnounceResponse
 	fail  map[string]bool
 	block map[string]bool // Send waits for ctx to end
+	gate  chan struct{}   // when set, Send waits for it before replying
+	seed  bool            // requests report left=0
 	calls []call
 }
 
@@ -29,8 +31,11 @@ type call struct {
 func (f *fakeTrackers) send(ctx context.Context, url string, r AnnounceRequest) (AnnounceResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call{url, r})
-	resp, fail, block := f.reply[url], f.fail[url], f.block[url]
+	resp, fail, block, gate := f.reply[url], f.fail[url], f.block[url], f.gate
 	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	if block {
 		<-ctx.Done()
 		return AnnounceResponse{}, ctx.Err()
@@ -75,7 +80,15 @@ func newTestAnnouncer(tiers [][]string, private bool, f *fakeTrackers) (*Announc
 		Rand:    rand.New(rand.NewPCG(1, 2)),
 		Now:     clk.now,
 		Send:    f.send,
-		Request: func(ev AnnounceEvent) AnnounceRequest { return AnnounceRequest{Event: ev} },
+		Request: func(ev AnnounceEvent) AnnounceRequest {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			left := uint64(1)
+			if f.seed {
+				left = 0
+			}
+			return AnnounceRequest{Event: ev, Left: left}
+		},
 	})
 	return a, clk
 }
@@ -255,5 +268,175 @@ func TestHTTPFailureReasonIsTrackerError(t *testing.T) {
 	var te *TrackerError
 	if !errors.As(err, &te) || te.Reason != `"nope"` {
 		t.Fatalf("err = %v, want *TrackerError with reason \"nope\"", err)
+	}
+}
+
+// With no trackers there is nothing to wait for: report 0, not a backoff.
+func TestReannounceWithoutTrackers(t *testing.T) {
+	a := NewAnnouncer(AnnouncerConfig{})
+	if retryAfter, ok := a.Reannounce(); ok || retryAfter != 0 {
+		t.Fatalf("Reannounce() = %v, %v; want 0, false", retryAfter, ok)
+	}
+}
+
+// A tracker that had not answered when the download finished still gets
+// "completed" once (after "started"), or a private tracker never sees the
+// snatch.
+func TestNoCompletedForTrackerThatFirstSawASeed(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {}}, fail: map[string]bool{"a": true}}
+	a, clk := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx := context.Background()
+	a.step(ctx) // a is down
+	a.Event(ctx, EventCompleted)
+	f.mu.Lock()
+	f.fail["a"] = false
+	f.seed = true
+	f.mu.Unlock()
+	for range 3 {
+		clk.advance(DefaultAnnounceInterval)
+		a.step(ctx)
+	}
+	var events []AnnounceEvent
+	for _, c := range f.takeCalls() {
+		events = append(events, c.req.Event)
+	}
+	want := []AnnounceEvent{EventStarted, EventStarted, EventNone, EventNone} // BEP 3: first saw a seed
+	if !slices.Equal(events, want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+// "r" while an announce is still running must not queue a second announce
+// to the same tracker right after it.
+func TestReannounceSkipsInFlightAnnounce(t *testing.T) {
+	f := &fakeTrackers{block: map[string]bool{"a": true}}
+	a, _ := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	stepped := make(chan struct{})
+	go func() { a.step(ctx); close(stepped) }()
+	for len(f.take()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if retryAfter, ok := a.Reannounce(); ok || retryAfter <= 0 {
+		t.Fatalf("Reannounce during an announce = %v, %v; want a wait, false", retryAfter, ok)
+	}
+	cancel()
+	<-stepped
+	a.step(context.Background())
+	if got := f.take(); len(got) != 0 {
+		t.Fatalf("announced %v again straight after the in-flight one", got)
+	}
+}
+
+// While Event is still sending "completed", a regular announce to the same
+// tracker must not send it a second time.
+func TestCompletedNotSentTwiceDuringEvent(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {}}}
+	a, clk := newTestAnnouncer([][]string{{"a"}}, false, f)
+	a.step(context.Background()) // started
+	f.takeCalls()
+	f.mu.Lock()
+	f.block = map[string]bool{"a": true}
+	f.mu.Unlock()
+	waitCalls := func(n int) []call {
+		for {
+			f.mu.Lock()
+			c := slices.Clone(f.calls)
+			f.mu.Unlock()
+			if len(c) >= n {
+				return c
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	evCtx, cancelEv := context.WithCancel(context.Background())
+	evDone := make(chan struct{})
+	go func() { a.Event(evCtx, EventCompleted); close(evDone) }()
+	waitCalls(1)
+	clk.advance(DefaultAnnounceInterval)
+	stepCtx, cancelStep := context.WithCancel(context.Background())
+	stepDone := make(chan struct{})
+	go func() { a.step(stepCtx); close(stepDone) }()
+	calls := waitCalls(2)
+	cancelEv()
+	cancelStep()
+	<-evDone
+	<-stepDone
+	if calls[0].req.Event != EventCompleted || calls[1].req.Event == EventCompleted {
+		t.Fatalf("events = %v, %v; want completed once", calls[0].req.Event, calls[1].req.Event)
+	}
+}
+
+// If sending "completed" fails, the tracker's next announce carries it.
+func TestCompletedRetriedAfterFailedEvent(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {}}, fail: map[string]bool{}}
+	a, clk := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx := context.Background()
+	a.step(ctx) // started
+	f.mu.Lock()
+	f.fail["a"] = true
+	f.mu.Unlock()
+	a.Event(ctx, EventCompleted) // fails
+	f.mu.Lock()
+	f.fail["a"] = false
+	f.mu.Unlock()
+	f.takeCalls()
+	clk.advance(DefaultAnnounceInterval)
+	a.step(ctx)
+	if c := f.takeCalls(); len(c) != 1 || c[0].req.Event != EventCompleted {
+		t.Fatalf("next announce = %v, want completed", c)
+	}
+}
+
+// An announce cut short by our own shutdown is not the tracker's error, so
+// it is not reported as one.
+func TestShutdownIsNotATrackerError(t *testing.T) {
+	f := &fakeTrackers{block: map[string]bool{"a": true}}
+	a, _ := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	stepped := make(chan struct{})
+	go func() { a.step(ctx); close(stepped) }()
+	for len(f.take()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-stepped
+	if err := a.Snapshot()[0].Err; err != nil {
+		t.Fatalf("Err after shutdown = %v, want nil", err)
+	}
+}
+
+// A "started" sent while downloading that is answered only after the
+// download finished: the tracker saw a leecher, so it is owed "completed".
+func TestCompletedForStartedInFlightAtCompletion(t *testing.T) {
+	f := &fakeTrackers{reply: map[string]AnnounceResponse{"a": {}}, gate: make(chan struct{})}
+	a, clk := newTestAnnouncer([][]string{{"a"}}, false, f)
+	ctx := context.Background()
+	stepped := make(chan struct{})
+	go func() { a.step(ctx); close(stepped) }() // started, left>0, in flight
+	for {
+		f.mu.Lock()
+		n := len(f.calls)
+		f.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.mu.Lock()
+	f.seed = true
+	f.mu.Unlock()
+	a.Event(ctx, EventCompleted) // a has not answered yet
+	f.mu.Lock()
+	gate := f.gate
+	f.gate = nil
+	f.mu.Unlock()
+	close(gate)
+	<-stepped
+	f.takeCalls()
+	clk.advance(DefaultAnnounceInterval)
+	a.step(ctx)
+	if c := f.takeCalls(); len(c) != 1 || c[0].req.Event != EventCompleted {
+		t.Fatalf("next announce = %v, want completed", c)
 	}
 }

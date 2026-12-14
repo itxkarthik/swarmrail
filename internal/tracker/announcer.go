@@ -63,6 +63,9 @@ type Announcer struct {
 	wake  chan struct{}
 	mu    sync.Mutex
 	units []*unit // public: one per tracker; private: one holding every tier
+	// completed: the download finished; trackers that have not had
+	// "completed" get it on their next announce.
+	completed bool
 }
 
 // unit is one schedule. Announcing it walks its tiers and stops at the first
@@ -75,6 +78,7 @@ type unit struct {
 	failures    int
 	answered    bool // the last announce succeeded
 	force       bool // manual reannounce pending
+	inFlight    bool // being announced now; lastAt is not updated yet
 }
 
 type trackerState struct {
@@ -82,6 +86,8 @@ type trackerState struct {
 	tier        int
 	started     bool // has accepted "started"
 	answered    bool // ever answered: gets completed/stopped
+	completed   bool // has accepted "completed"
+	leeching    bool // accepted "started" with left > 0: owed "completed" (BEP 3)
 	interval    time.Duration
 	minInterval time.Duration
 	peers       int
@@ -150,8 +156,8 @@ func (a *Announcer) step(ctx context.Context) time.Time {
 	a.mu.Lock()
 	var due []*unit
 	for _, u := range a.units {
-		if u.force || !now.Before(a.dueAt(u)) {
-			u.force = false
+		if !u.inFlight && (u.force || !now.Before(a.dueAt(u))) {
+			u.force, u.inFlight = false, true
 			due = append(due, u)
 		}
 	}
@@ -189,20 +195,29 @@ func (a *Announcer) announce(ctx context.Context, u *unit, now time.Time) {
 		for i, t := range tier {
 			a.mu.Lock()
 			ev, id := EventNone, t.id
-			if !t.started {
+			switch {
+			case !t.started:
 				ev = EventStarted
+			case a.completed && t.leeching && !t.completed:
+				ev = EventCompleted // missed when the download finished
 			}
 			a.mu.Unlock()
 			req := a.cfg.Request(ev)
 			req.TrackerID = id
 			resp, err := a.send(ctx, t.url, req)
 			a.mu.Lock()
-			t.err = err
+			if err == nil || ctx.Err() == nil { // our own shutdown is not the tracker's error
+				t.err = err
+			}
 			if err != nil {
 				a.mu.Unlock()
 				continue
 			}
 			t.started, t.answered = true, true
+			t.completed = t.completed || ev == EventCompleted
+			if ev == EventStarted {
+				t.leeching = req.Left > 0
+			}
 			t.interval, t.minInterval, t.peers = resp.Interval, resp.MinInterval, len(resp.Peers)
 			if resp.TrackerID != "" {
 				t.id = resp.TrackerID
@@ -213,7 +228,7 @@ func (a *Announcer) announce(ctx context.Context, u *unit, now time.Time) {
 			if interval <= 0 {
 				interval = DefaultAnnounceInterval
 			}
-			u.lastAt, u.answered, u.failures = now, true, 0
+			u.lastAt, u.answered, u.failures, u.inFlight = now, true, 0, false
 			u.wait = max(interval, resp.MinInterval, minReannounce)
 			u.minInterval = resp.MinInterval
 			a.mu.Unlock()
@@ -224,7 +239,7 @@ func (a *Announcer) announce(ctx context.Context, u *unit, now time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	u.failures++
-	u.lastAt, u.answered = now, false
+	u.lastAt, u.answered, u.inFlight = now, false, false
 	u.wait = maxBackoff
 	if shift := u.failures - 1; shift < 5 { // 1 min << 5 is past the cap
 		u.wait = min(minReannounce<<shift, maxBackoff)
@@ -239,14 +254,19 @@ func (a *Announcer) send(ctx context.Context, url string, req AnnounceRequest) (
 
 // Reannounce asks for an announce now to every tracker whose min interval
 // (at least one minute) has passed since its last announce. If none has,
-// it returns how long until the first one will.
+// it returns how long until the first one will; 0 when there are none.
 func (a *Announcer) Reannounce() (retryAfter time.Duration, ok bool) {
 	now := a.cfg.Now()
 	a.mu.Lock()
-	retryAfter = maxBackoff
 	for _, u := range a.units {
-		if wait := u.lastAt.Add(max(u.minInterval, minReannounce)).Sub(now); wait > 0 {
-			retryAfter = min(retryAfter, wait)
+		wait := u.lastAt.Add(max(u.minInterval, minReannounce)).Sub(now)
+		if u.inFlight { // lastAt becomes now when it returns
+			wait = max(u.minInterval, minReannounce)
+		}
+		if wait > 0 {
+			if retryAfter == 0 || wait < retryAfter {
+				retryAfter = wait
+			}
 			continue
 		}
 		u.force, ok = true, true
@@ -263,15 +283,25 @@ func (a *Announcer) Reannounce() (retryAfter time.Duration, ok bool) {
 }
 
 // Event sends ev (completed or stopped) to every tracker that has answered,
-// all at once, and returns when they have replied or ctx ends.
+// all at once, and returns when they have replied or ctx ends. A tracker
+// that has not answered yet, or misses "completed" here, gets "completed"
+// on its next regular announce.
 func (a *Announcer) Event(ctx context.Context, ev AnnounceEvent) {
-	ids := map[string]string{} // url -> tracker id, for trackers that answered
+	var targets []*trackerState
+	ids := map[*trackerState]string{}
 	a.mu.Lock()
+	if ev == EventCompleted {
+		a.completed = true
+	}
 	for _, u := range a.units {
 		for _, tier := range u.tiers {
 			for _, t := range tier {
-				if t.answered {
-					ids[t.url] = t.id
+				if t.answered && (ev != EventCompleted || t.leeching && !t.completed) {
+					targets = append(targets, t)
+					ids[t] = t.id
+					if ev == EventCompleted {
+						t.completed = true // now, so a concurrent announce skips it
+					}
 				}
 			}
 		}
@@ -279,10 +309,16 @@ func (a *Announcer) Event(ctx context.Context, ev AnnounceEvent) {
 	a.mu.Unlock()
 	req := a.cfg.Request(ev)
 	var wg sync.WaitGroup
-	for url, id := range ids {
+	for _, t := range targets {
 		r := req
-		r.TrackerID = id
-		wg.Go(func() { _, _ = a.cfg.Send(ctx, url, r) })
+		r.TrackerID = ids[t]
+		wg.Go(func() {
+			if _, err := a.cfg.Send(ctx, t.url, r); err != nil && ev == EventCompleted {
+				a.mu.Lock()
+				t.completed = false // the next regular announce sends it
+				a.mu.Unlock()
+			}
+		})
 	}
 	wg.Wait()
 }
