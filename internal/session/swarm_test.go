@@ -208,7 +208,7 @@ func TestListenerRejectsAtMaxPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = peer.Handshake(conn, tf.InfoHash, [20]byte{3})
+	_, _, _ = peer.Handshake(conn, tf.InfoHash, [20]byte{3})
 	eventually(t, "the inbound peer to be rejected", func() bool { return listener.Snapshot().Rejected == 1 })
 	if n := m.PeerCount(); n != maxPeers {
 		t.Fatalf("PeerCount = %d, want %d", n, maxPeers)

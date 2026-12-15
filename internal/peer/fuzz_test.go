@@ -37,3 +37,31 @@ func FuzzReadMessage(f *testing.F) {
 		}
 	})
 }
+
+// FuzzParseExtHandshake checks that a remote's extended handshake never
+// panics and never yields out-of-range values.
+func FuzzParseExtHandshake(f *testing.F) {
+	for _, seed := range []string{
+		"d1:md11:ut_metadatai1eee",
+		"d1:md6:ut_pexi300ee13:metadata_sizei-1e1:pi70000ee",
+		"d1:m99999999999999999999:",
+		"d13:metadata_sizei9223372036854775808ee",
+		"d1:md11:ut_metadatai-9223372036854775808eee",
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		h, err := ParseExtHandshake(data)
+		if err != nil {
+			return
+		}
+		for name, id := range h.M {
+			if id < 1 || id > 255 {
+				t.Fatalf("m[%q] = %d", name, id)
+			}
+		}
+		if h.MetadataSize < 0 {
+			t.Fatalf("metadata_size = %d", h.MetadataSize)
+		}
+	})
+}

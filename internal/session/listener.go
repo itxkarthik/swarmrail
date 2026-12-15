@@ -32,6 +32,7 @@ type PeerListener struct {
 	peerID   peer.PeerID
 	manager  *piece.Manager
 	sem      chan struct{}
+	opts     peer.Options // set before Run
 
 	mu       sync.Mutex
 	snapshot ListenerSnapshot
@@ -48,12 +49,18 @@ func NewPeerListener(address string, tf *torrent.TorrentFile, peerID peer.PeerID
 		torrent:  tf,
 		peerID:   peerID,
 		manager:  manager,
+		opts:     peer.Options{First: manager.BitfieldMessage},
 		sem:      make(chan struct{}, maxInboundHandshakes),
 		snapshot: ListenerSnapshot{Address: listener.Addr().String()},
 	}, nil
 }
 
 func (l *PeerListener) Addr() net.Addr { return l.listener.Addr() }
+
+// SetOptions sets how accepted connections are launched; the default sends
+// only the manager's bitfield. Call it before Run: our extended handshake
+// names the listen port, known only once the listener exists.
+func (l *PeerListener) SetOptions(opts peer.Options) { l.opts = opts }
 
 // Close releases the socket of a listener that was never Run; Run closes
 // it itself when its context ends.
@@ -139,7 +146,7 @@ func (l *PeerListener) handle(ctx context.Context, conn net.Conn) {
 	}()
 
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	remoteID, err := peer.AcceptHandshake(conn, l.torrent.InfoHash, l.peerID)
+	remoteID, reserved, err := peer.AcceptHandshake(conn, l.torrent.InfoHash, l.peerID)
 	if err != nil {
 		stopCancel()
 		l.reject(conn, err)
@@ -158,9 +165,10 @@ func (l *PeerListener) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	connection := peer.NewInboundPeerConnection(conn, remoteID)
+	connection.SetExtensions(reserved)
 	connection.ConfigureTorrent(len(l.torrent.PieceHashes), l.torrent.PieceLength, l.torrent.Length)
 	connection.SetBitfield(make([]bool, len(l.torrent.PieceHashes)))
-	connection.Start(l.manager.BitfieldMessage())
+	connection.Launch(l.opts)
 	if l.manager.AddPeers([]*peer.PeerConnection{connection}) != 1 {
 		connection.Close()
 		l.recordRejected(errors.New("duplicate or closed inbound peer"))

@@ -29,6 +29,8 @@ const (
 	// trackerEventTimeout bounds the completed and stopped announces, so an
 	// unreachable tracker cannot hold up completion or shutdown.
 	trackerEventTimeout = 2 * time.Second
+	// clientVersion is the "v" of our BEP 10 handshake.
+	clientVersion = "SwarmRail 0.1"
 )
 
 // Config sets up a Torrent.
@@ -226,10 +228,12 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 		t.store.Close()
 		return nil, fmt.Errorf("listening for inbound peers on port %d: %w", cfg.Port, err)
 	}
+	opts := t.peerOptions()
+	t.listener.SetOptions(opts)
 	book := session.NewAddrBook(time.Now)
 	t.m.SetBanHook(book.BanIP)
 	t.swarm = session.NewSwarm(book, t.m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
-		return peer.Dial(ctx, tf, ap, peerID, t.m.BitfieldMessage)
+		return peer.Dial(ctx, tf, ap, peerID, opts)
 	})
 	t.ann = tracker.NewAnnouncer(tracker.AnnouncerConfig{
 		Tiers:   tf.AnnounceTiers,
@@ -246,6 +250,19 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	})
 	t.refresh(StateDownloading)
 	return t, nil
+}
+
+// peerOptions launches every connection: our availability message, then
+// our extended handshake.
+func (t *Torrent) peerOptions() peer.Options {
+	m := map[string]int{"ut_metadata": int(peer.ExtMetadataID)}
+	if !t.tf.Private {
+		m["ut_pex"] = int(peer.ExtPEXID) // BEP 27: no PEX on private torrents
+	}
+	return peer.Options{
+		First:     t.m.BitfieldMessage,
+		Handshake: peer.ExtHandshake{M: m, Port: t.listener.Port(), Version: clientVersion},
+	}
 }
 
 // Start begins downloading or seeding in the background. It does nothing

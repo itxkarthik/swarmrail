@@ -13,55 +13,69 @@ var ErrInvalidHandshake = errors.New("invalid handshake")
 
 const handshakeLength = 68
 
+// Reserved is the handshake's 8 reserved bytes, where peers flag extensions.
+type Reserved [8]byte
+
+// Extended reports the BEP 10 extension protocol bit.
+func (r Reserved) Extended() bool { return r[5]&0x10 != 0 }
+
+// Fast reports the BEP 6 Fast extension bit.
+func (r Reserved) Fast() bool { return r[7]&0x04 != 0 }
+
 func buildHandshake(infoHash torrent.InfoHash, peerID PeerID) []byte {
 	buf := make([]byte, handshakeLength)
 	buf[0] = 19
 	copy(buf[1:20], []byte("BitTorrent protocol"))
+	buf[25] |= 0x10 // BEP 10
+	buf[27] |= 0x04 // BEP 6
 	copy(buf[28:48], infoHash[:])
 	copy(buf[48:68], peerID[:])
 	return buf
 }
 
-func readHandshake(conn net.Conn, expectedInfoHash torrent.InfoHash) (remotePeerID PeerID, err error) {
+func readHandshake(conn net.Conn, expectedInfoHash torrent.InfoHash) (remotePeerID PeerID, reserved Reserved, err error) {
 	resp := make([]byte, handshakeLength)
 	if _, err = io.ReadFull(conn, resp); err != nil {
-		return remotePeerID, err
+		return remotePeerID, reserved, err
 	}
 	const protocol = "BitTorrent protocol"
 	if resp[0] != byte(len(protocol)) || string(resp[1:20]) != protocol {
-		return remotePeerID, ErrInvalidHandshake
+		return remotePeerID, reserved, ErrInvalidHandshake
 	}
 	var receivedInfoHash torrent.InfoHash
 	copy(receivedInfoHash[:], resp[28:48])
 	if receivedInfoHash != expectedInfoHash {
-		return remotePeerID, ErrInvalidHandshake
+		return remotePeerID, reserved, ErrInvalidHandshake
 	}
+	copy(reserved[:], resp[20:28])
 	copy(remotePeerID[:], resp[48:68])
-	return remotePeerID, nil
+	return remotePeerID, reserved, nil
 }
 
-// Handshake sends a handshake message to an outbound peer and validates its response.
-func Handshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (remotePeerID PeerID, err error) {
+// Handshake sends a handshake message to an outbound peer and validates its
+// response. It returns the remote's ID and reserved bytes.
+func Handshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (remotePeerID PeerID, reserved Reserved, err error) {
 	if err = conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return remotePeerID, err
+		return remotePeerID, reserved, err
 	}
 	defer conn.SetDeadline(time.Time{})
 	if _, err = conn.Write(buildHandshake(infoHash, peerID)); err != nil {
-		return remotePeerID, err
+		return remotePeerID, reserved, err
 	}
 	return readHandshake(conn, infoHash)
 }
 
-// AcceptHandshake validates an inbound peer before returning this client's handshake.
-func AcceptHandshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (remotePeerID PeerID, err error) {
+// AcceptHandshake validates an inbound peer before returning this client's
+// handshake. It returns the remote's ID and reserved bytes.
+func AcceptHandshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (remotePeerID PeerID, reserved Reserved, err error) {
 	if err = conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return remotePeerID, err
+		return remotePeerID, reserved, err
 	}
 	defer conn.SetDeadline(time.Time{})
-	remotePeerID, err = readHandshake(conn, infoHash)
+	remotePeerID, reserved, err = readHandshake(conn, infoHash)
 	if err != nil {
-		return remotePeerID, err
+		return remotePeerID, reserved, err
 	}
 	_, err = conn.Write(buildHandshake(infoHash, peerID))
-	return remotePeerID, err
+	return remotePeerID, reserved, err
 }

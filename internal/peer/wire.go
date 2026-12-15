@@ -20,6 +20,16 @@ const (
 	MsgRequest       MessageID = 6
 	MsgPiece         MessageID = 7
 	MsgCancel        MessageID = 8
+
+	// BEP 6 Fast extension.
+	MsgSuggest     MessageID = 0x0D
+	MsgHaveAll     MessageID = 0x0E
+	MsgHaveNone    MessageID = 0x0F
+	MsgReject      MessageID = 0x10
+	MsgAllowedFast MessageID = 0x11
+
+	// MsgExtended carries BEP 10 extension messages.
+	MsgExtended MessageID = 20
 )
 
 const (
@@ -77,16 +87,16 @@ func ValidateMessage(msg *Message, totalPieces int) error {
 		return fmt.Errorf("%w: %s", ErrInvalidMessage, fmt.Sprintf(format, args...))
 	}
 	switch msg.ID {
-	case MsgChoke, MsgUnchoke, MsgInterested, MsgNotInterested:
+	case MsgChoke, MsgUnchoke, MsgInterested, MsgNotInterested, MsgHaveAll, MsgHaveNone:
 		if len(msg.Payload) != 0 {
 			return invalid("message %d has %d-byte payload", msg.ID, len(msg.Payload))
 		}
-	case MsgHave:
+	case MsgHave, MsgSuggest, MsgAllowedFast:
 		if len(msg.Payload) != 4 {
-			return invalid("have payload is %d bytes", len(msg.Payload))
+			return invalid("message %d payload is %d bytes", msg.ID, len(msg.Payload))
 		}
 		if totalPieces > 0 && binary.BigEndian.Uint32(msg.Payload) >= uint32(totalPieces) {
-			return invalid("have piece index out of range")
+			return invalid("message %d piece index out of range", msg.ID)
 		}
 	case MsgBitfield:
 		if totalPieces > 0 {
@@ -97,7 +107,7 @@ func ValidateMessage(msg *Message, totalPieces int) error {
 				return invalid("bitfield sets bits beyond piece %d", totalPieces-1)
 			}
 		}
-	case MsgRequest, MsgCancel:
+	case MsgRequest, MsgCancel, MsgReject:
 		if len(msg.Payload) != 12 {
 			return invalid("message %d payload is %d bytes", msg.ID, len(msg.Payload))
 		}
@@ -178,6 +188,13 @@ func BuildPiece(index, begin uint32, data []byte) *Message {
 	binary.BigEndian.PutUint32(payload[4:8], begin)
 	copy(payload[8:], data)
 	return &Message{ID: MsgPiece, Payload: payload}
+}
+
+// BuildReject constructs a BEP 6 RejectRequest naming exactly w.
+func BuildReject(w PieceWork) *Message {
+	msg := BuildRequest(w.Index, w.Begin, w.Length)
+	msg.ID = MsgReject
+	return msg
 }
 
 // BuildHave constructs a MsgHave for the given piece index.

@@ -161,12 +161,18 @@ func (m *Manager) initPeerUpload(p *peer.PeerConnection) {
 	}
 }
 
-// BitfieldMessage returns our bitfield as the first message to send on a new
-// connection, or nil when we have no verified pieces (the bitfield is then
-// optional under BEP 3).
-func (m *Manager) BitfieldMessage() *peer.Message {
+// BitfieldMessage returns the first message to send on a new connection.
+// Without Fast it is our bitfield, or nil when we have no verified pieces
+// (the bitfield is then optional under BEP 3). With Fast one is mandatory:
+// HaveNone, HaveAll, or the bitfield.
+func (m *Manager) BitfieldMessage(fast bool) *peer.Message {
 	completed := m.Completed()
-	if CountCompleted(completed) == 0 {
+	switch n := CountCompleted(completed); {
+	case fast && n == 0:
+		return &peer.Message{ID: peer.MsgHaveNone} // BEP 6: one is mandatory
+	case fast && n == len(completed):
+		return &peer.Message{ID: peer.MsgHaveAll}
+	case n == 0:
 		return nil
 	}
 	return &peer.Message{ID: peer.MsgBitfield, Payload: peer.BuildBitfieldBytes(completed)}
