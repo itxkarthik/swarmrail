@@ -75,7 +75,7 @@ go test ./... -race -count=1
 go test ./internal/bencode -run '^$' -fuzz '^FuzzDecode$' -fuzztime=1m
 ```
 
-Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `tracker.FuzzParseHTTPResponse`, and `tracker.FuzzParseUDPAnnounce`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
+Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, and `tracker.FuzzParseUDPAnnounce`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
 
 ## Architecture
 
@@ -119,6 +119,8 @@ The client uses one peer ID for tracker announces and all handshakes, and reject
 
 Choking is a normal state change. While a peer chokes us, its worker waits; on unchoke it requests again. Up to 32 block requests are kept in flight per peer. A choke, a 60-second snub timeout, or the piece completing elsewhere releases the piece, and outstanding requests are cancelled. Only blocks that answer a request we sent are accepted. The writer sends a keep-alive after 90 seconds of silence, and the reader drops a peer after 3 minutes without any frame.
 
+On public torrents, peers exchange addresses with PEX (BEP 11): once a minute each peer that supports it hears which peers we connected to or dropped, at most 50 of each, and a peer sending more often than every 45 seconds is ignored. Only peers we are actually connected to are advertised, and addresses learned by PEX are dialled after tracker and magnet-link addresses that are equally due. Private torrents never use PEX. When two peers dial each other at once, both keep the connection opened by the lower peer ID.
+
 When the last piece verifies, SwarmRail announces `completed`; on exit it announces `stopped`, with a 2-second limit so an unreachable tracker cannot delay shutdown.
 
 Torrent metadata, tracker replies, and peer messages are treated as untrusted input. Bencode is decoded strictly: string lengths cannot overflow, non-canonical integers, lengths, and duplicate keys are rejected, and nesting is limited to 64 levels. Names and multi-file path components cannot select absolute or parent paths, file-length arithmetic is checked for overflow, peer message allocation is capped, fixed-shape payloads are validated, and upload requests cannot cross a verified piece boundary or exceed 16 KiB.
@@ -128,7 +130,6 @@ Progress and throughput are intentionally separate: verified piece bytes drive c
 ## Not Yet Supported
 
 - DHT
-- PEX
 - BitTorrent v2
 - uTP
 - rate limiting

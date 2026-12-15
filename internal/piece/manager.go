@@ -39,6 +39,7 @@ type Manager struct {
 	totalLength  uint64
 	pieceHashes  [][20]byte
 	peers        []*peer.PeerConnection
+	localID      peer.PeerID         // ours; zero if unknown
 	uploadedGone uint64              // bytes uploaded to peers since pruned; guarded by mu
 	banned       map[netip.Addr]bool // peers that kept sending bad pieces; guarded by mu
 	banHook      func(netip.Addr)    // told about each new ban; guarded by mu
@@ -238,16 +239,54 @@ func (m *Manager) PeerCount() int {
 // MaxPeers caps open peer connections, inbound and outbound together (#19).
 const MaxPeers = 60
 
+// SetLocalID tells the manager our peer ID, to settle simultaneous opens.
+// Call it before AddPeers.
+func (m *Manager) SetLocalID(id peer.PeerID) { m.localID = id }
+
+// simultaneousOpenWindow is how young an existing connection must be for a
+// second one to the same peer to count as both of us dialling at once.
+// shortcut: each side judges age on its own clock, so dials landing about
+// this far apart can be settled differently and both close; upgrade to a
+// rule both sides compute the same way if that shows up in practice.
+var simultaneousOpenWindow = 10 * time.Second
+
+// staleAfter is how long an existing connection may be silent before a new
+// one from the same peer replaces it: past every keep-alive interval (BEP
+// 3 says two minutes), so the old one is presumed dead, e.g. dropped by a
+// NAT without a FIN, before our reader's own idle timeout notices.
+var staleAfter = 150 * time.Second
+
+// prefer reports whether candidate should replace existing, a connection to
+// the same peer. A silent existing connection is presumed dead. When two
+// peers dial each other at once, both keep the connection opened by the
+// lower peer ID, so they keep the same one; otherwise the existing
+// connection stays, so a working one is never cut.
+func (m *Manager) prefer(candidate, existing *peer.PeerConnection) bool {
+	if candidate.AddrPort().Addr() != existing.AddrPort().Addr() {
+		return false // peer IDs are self-declared: only the same host may take over
+	}
+	if time.Since(existing.LastRead()) > staleAfter {
+		return true
+	}
+	if m.localID == (peer.PeerID{}) || candidate.Direction() == existing.Direction() ||
+		time.Since(existing.Created()) > simultaneousOpenWindow {
+		return false
+	}
+	remote := candidate.PeerID()
+	outboundWins := bytes.Compare(m.localID[:], remote[:]) < 0
+	return (candidate.Direction() == peer.DirectionOutbound) == outboundWins
+}
+
 // AddPeers appends newly discovered connections and starts workers immediately
 // when a download is active. It returns the number of accepted connections.
 func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 	m.mu.Lock()
-	seenIDs := make(map[peer.PeerID]struct{}, len(m.peers)+len(peers))
+	seenIDs := make(map[peer.PeerID]*peer.PeerConnection, len(m.peers)+len(peers))
 	seenEndpoints := make(map[netip.AddrPort]struct{}, len(m.peers)+len(peers))
 	for _, existing := range m.peers {
 		if existing != nil && existing.Active() { // a closed one may reconnect
 			if existing.PeerID() != (peer.PeerID{}) {
-				seenIDs[existing.PeerID()] = struct{}{}
+				seenIDs[existing.PeerID()] = existing
 			}
 			if ap := existing.AddrPort(); ap.IsValid() {
 				seenEndpoints[ap] = struct{}{}
@@ -260,15 +299,19 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 			continue
 		}
 		id := candidate.PeerID()
+		var replaced *peer.PeerConnection // closed only if candidate gets in
 		if id != (peer.PeerID{}) {
-			if _, duplicate := seenIDs[id]; duplicate {
-				candidate.Close()
-				continue
+			if existing, duplicate := seenIDs[id]; duplicate {
+				if !m.prefer(candidate, existing) {
+					candidate.Close()
+					continue
+				}
+				replaced = existing
 			}
-			seenIDs[id] = struct{}{}
 		}
 		if endpoint := candidate.AddrPort(); endpoint.IsValid() {
-			if _, duplicate := seenEndpoints[endpoint]; duplicate {
+			_, duplicate := seenEndpoints[endpoint]
+			if duplicate && (replaced == nil || replaced.AddrPort() != endpoint) { // replacing frees it
 				candidate.Close()
 				continue
 			}
@@ -278,9 +321,23 @@ func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 			candidate.Close()
 			continue
 		}
-		if len(m.peers)+len(valid) >= MaxPeers {
+		freed := 0
+		if replaced != nil {
+			freed = 1
+		}
+		if len(m.peers)+len(valid)-freed >= MaxPeers {
 			candidate.Close()
 			continue
+		}
+		if replaced != nil {
+			// Its watcher drops it from m.peers and banks its upload bytes
+			// together, so the upload total never dips; the cap check above
+			// already discounted it. One from this batch is just unlisted.
+			replaced.Close()
+			valid = slices.DeleteFunc(valid, func(q *peer.PeerConnection) bool { return q == replaced })
+		}
+		if id != (peer.PeerID{}) {
+			seenIDs[id] = candidate
 		}
 		valid = append(valid, candidate)
 	}

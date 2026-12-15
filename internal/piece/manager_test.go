@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -548,4 +549,237 @@ func TestBitfieldMessageFast(t *testing.T) {
 	check(peer.MsgBitfield)
 	m.SetCompleted([]bool{true, true, true})
 	check(peer.MsgHaveAll)
+}
+
+// When two peers dial each other at once, both must keep the same TCP
+// connection: the one opened by the lower peer ID.
+func TestAddPeersSimultaneousOpenTieBreak(t *testing.T) {
+	remote := peer.PeerID{5}
+	for _, tc := range []struct {
+		local        peer.PeerID
+		keepOutbound bool
+	}{{peer.PeerID{1}, true}, {peer.PeerID{9}, false}} {
+		inConn, inRemote := net.Pipe()
+		outConn, outRemote := net.Pipe()
+		inbound := peer.NewInboundPeerConnection(inConn, remote)
+		outbound := peer.NewPeerConnection(outConn, remote)
+		m := NewManager(&torrent.TorrentFile{Name: "tie", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+		m.SetLocalID(tc.local)
+		m.AddPeers([]*peer.PeerConnection{inbound})
+		m.AddPeers([]*peer.PeerConnection{outbound})
+		kept, dropped := inbound, outbound
+		if tc.keepOutbound {
+			kept, dropped = outbound, inbound
+		}
+		if !kept.Active() || dropped.Active() {
+			t.Errorf("local %x: kept outbound=%v active=%v, other active=%v", tc.local[0], tc.keepOutbound, kept.Active(), dropped.Active())
+		}
+		inbound.Close()
+		outbound.Close()
+		inRemote.Close()
+		outRemote.Close()
+	}
+}
+
+// A second connection to a peer we have been talking to for a while is not
+// a simultaneous open: the working connection stays.
+func TestAddPeersKeepsEstablishedConnection(t *testing.T) {
+	defer func(d time.Duration) { simultaneousOpenWindow = d }(simultaneousOpenWindow)
+	simultaneousOpenWindow = 0 // every existing connection counts as established
+	inConn, inRemote := net.Pipe()
+	outConn, outRemote := net.Pipe()
+	defer inRemote.Close()
+	defer outRemote.Close()
+	inbound := peer.NewInboundPeerConnection(inConn, peer.PeerID{5})
+	outbound := peer.NewPeerConnection(outConn, peer.PeerID{5})
+	defer inbound.Close()
+	defer outbound.Close()
+	m := NewManager(&torrent.TorrentFile{Name: "old", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.SetLocalID(peer.PeerID{1}) // would prefer the outbound one in a race
+	m.AddPeers([]*peer.PeerConnection{inbound})
+	if m.AddPeers([]*peer.PeerConnection{outbound}) != 0 || !inbound.Active() || outbound.Active() {
+		t.Fatalf("inbound active=%v outbound active=%v; want the old inbound kept", inbound.Active(), outbound.Active())
+	}
+}
+
+// Replacing a connection at the peer cap must not close both.
+func TestAddPeersReplacesAtCap(t *testing.T) {
+	m := NewManager(&torrent.TorrentFile{Name: "cap", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.SetLocalID(peer.PeerID{1})
+	var all []*peer.PeerConnection
+	for i := range MaxPeers {
+		c, r := net.Pipe()
+		defer r.Close()
+		id := peer.PeerID{2, byte(i)}
+		pc := peer.NewInboundPeerConnection(c, id)
+		defer pc.Close()
+		all = append(all, pc)
+	}
+	if n := m.AddPeers(all); n != MaxPeers {
+		t.Fatalf("filled %d of %d", n, MaxPeers)
+	}
+	c, r := net.Pipe()
+	defer r.Close()
+	outbound := peer.NewPeerConnection(c, all[0].PeerID()) // we dialled the same peer at once
+	defer outbound.Close()
+	if m.AddPeers([]*peer.PeerConnection{outbound}) != 1 || !outbound.Active() {
+		t.Fatal("the preferred connection was dropped at the cap; now neither is open")
+	}
+}
+
+// A candidate that wins the tie-break but is then refused (here: banned
+// IP) must not have closed the connection it would have replaced.
+func TestAddPeersRefusedWinnerKeepsExisting(t *testing.T) {
+	inConn, inRemote := net.Pipe()
+	defer inRemote.Close()
+	existing := peer.NewInboundPeerConnection(inConn, peer.PeerID{5})
+	defer existing.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	candidate := peer.NewPeerConnection(c, peer.PeerID{5})
+	defer candidate.Close()
+	m := NewManager(&torrent.TorrentFile{Name: "ban", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.SetLocalID(peer.PeerID{1}) // the outbound candidate would win
+	m.AddPeers([]*peer.PeerConnection{existing})
+	m.ban(netip.MustParseAddr("127.0.0.1"))
+	if m.AddPeers([]*peer.PeerConnection{candidate}) != 0 || !existing.Active() {
+		t.Fatalf("existing active=%v after a refused replacement", existing.Active())
+	}
+}
+
+// An old connection that has gone silent (NAT dropped it without a FIN) is
+// presumed dead: the peer's fresh connection replaces it.
+func TestAddPeersReplacesSilentConnection(t *testing.T) {
+	defer func(w, s time.Duration) { simultaneousOpenWindow, staleAfter = w, s }(simultaneousOpenWindow, staleAfter)
+	simultaneousOpenWindow, staleAfter = 0, 0 // old, and silent past the limit
+	oldConn, oldRemote := net.Pipe()
+	newConn, newRemote := net.Pipe()
+	defer oldRemote.Close()
+	defer newRemote.Close()
+	old := peer.NewPeerConnection(oldConn, peer.PeerID{5})
+	fresh := peer.NewInboundPeerConnection(newConn, peer.PeerID{5})
+	defer old.Close()
+	defer fresh.Close()
+	m := NewManager(&torrent.TorrentFile{Name: "stale", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.AddPeers([]*peer.PeerConnection{old})
+	time.Sleep(time.Millisecond)
+	if m.AddPeers([]*peer.PeerConnection{fresh}) != 1 || old.Active() {
+		t.Fatalf("fresh accepted=%v, old active=%v; want the silent one replaced", fresh.Active(), old.Active())
+	}
+}
+
+// A silent connection is replaced even when the fresh one comes from the
+// same ip:port (a NAT that keeps the port).
+func TestAddPeersReplacesSilentConnectionSameEndpoint(t *testing.T) {
+	defer func(s time.Duration) { staleAfter = s }(staleAfter)
+	staleAfter = 0
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dial := func() *peer.PeerConnection {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close() })
+		pc := peer.NewPeerConnection(c, peer.PeerID{5})
+		t.Cleanup(func() { pc.Close() })
+		return pc
+	}
+	old, fresh := dial(), dial()
+	if old.AddrPort() != fresh.AddrPort() {
+		t.Fatal("test setup: endpoints differ")
+	}
+	m := NewManager(&torrent.TorrentFile{Name: "nat", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.AddPeers([]*peer.PeerConnection{old})
+	time.Sleep(time.Millisecond)
+	if m.AddPeers([]*peer.PeerConnection{fresh}) != 1 || old.Active() {
+		t.Fatalf("fresh active=%v old active=%v; want the silent one replaced", fresh.Active(), old.Active())
+	}
+}
+
+// Peer IDs are self-declared: a silent connection is only replaced by one
+// from the same IP, never by another host claiming the ID.
+func TestAddPeersSilentConnectionNeedsSameIP(t *testing.T) {
+	defer func(s time.Duration) { staleAfter = s }(staleAfter)
+	staleAfter = 0
+	dialTo := func(host string) *peer.PeerConnection {
+		ln, err := net.Listen("tcp", host+":0")
+		if err != nil {
+			t.Skipf("no %s: %v", host, err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close() })
+		pc := peer.NewPeerConnection(c, peer.PeerID{5})
+		t.Cleanup(func() { pc.Close() })
+		return pc
+	}
+	old, impostor := dialTo("127.0.0.1"), dialTo("127.0.0.2")
+	m := NewManager(&torrent.TorrentFile{Name: "ip", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.AddPeers([]*peer.PeerConnection{old})
+	time.Sleep(time.Millisecond)
+	if m.AddPeers([]*peer.PeerConnection{impostor}) != 0 || !old.Active() {
+		t.Fatalf("impostor accepted; old active=%v", old.Active())
+	}
+}
+
+// The simultaneous-open tie-break never lets another host take over: peer
+// IDs are self-declared, and both ends of a real simultaneous open share
+// one IP.
+func TestAddPeersTieBreakNeedsSameIP(t *testing.T) {
+	conn := func(host string, inbound bool) *peer.PeerConnection {
+		ln, err := net.Listen("tcp", host+":0")
+		if err != nil {
+			t.Skipf("no %s: %v", host, err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close() })
+		pc := peer.NewPeerConnection(c, peer.PeerID{5})
+		if inbound {
+			pc = peer.NewInboundPeerConnection(c, peer.PeerID{5})
+		}
+		t.Cleanup(func() { pc.Close() })
+		return pc
+	}
+	outbound, impostor := conn("127.0.0.1", false), conn("127.0.0.2", true)
+	m := NewManager(&torrent.TorrentFile{Name: "tie", Length: 1, PieceLength: 1, PieceHashes: make([][20]byte, 1)}, nil)
+	m.SetLocalID(peer.PeerID{9}) // higher than the remote's: inbound would win
+	m.AddPeers([]*peer.PeerConnection{outbound})
+	if m.AddPeers([]*peer.PeerConnection{impostor}) != 0 || !outbound.Active() {
+		t.Fatalf("an inbound from another IP won the tie-break; outbound active=%v", outbound.Active())
+	}
 }

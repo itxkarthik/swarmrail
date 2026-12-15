@@ -50,6 +50,7 @@ jobs:
             peer:FuzzParseExtHandshake \
             magnet:FuzzParse \
             metadata:FuzzDecodeMsg \
+            pex:FuzzDecode \
             tracker:FuzzParseHTTPResponse \
             tracker:FuzzParseUDPAnnounce; do
             pkg="${target%%:*}"
