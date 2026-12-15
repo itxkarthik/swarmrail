@@ -1,11 +1,13 @@
 package torrent
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 )
@@ -38,6 +40,9 @@ type TorrentFile struct {
 	Name          string
 	Files         []FileEntry
 	Private       bool // BEP 27: use only the torrent's trackers (no DHT, PEX or LSD)
+	// Info is the exact bencoded info dictionary: what InfoHash hashes and
+	// what BEP 9 serves. Never re-encode it.
+	Info []byte
 }
 
 // Parse decodes and validates a .torrent file.
@@ -80,7 +85,7 @@ func ParseInfo(info []byte) (*TorrentFile, error) {
 
 // parseInfo validates infoMap, decoded from the raw bytes infoRaw.
 func parseInfo(infoRaw []byte, infoMap map[string]any) (*TorrentFile, error) {
-	tf := new(TorrentFile)
+	tf := &TorrentFile{Info: bytes.Clone(infoRaw)}
 	tf.computeInfoHash(infoRaw)
 
 	pieceLength, ok := infoMap["piece length"].(int64)
@@ -156,6 +161,59 @@ func parseInfo(infoRaw []byte, infoMap map[string]any) (*TorrentFile, error) {
 	tf.Private = private == 1
 
 	return tf, nil
+}
+
+// MarshalMetainfo encodes tf as a .torrent file: its trackers, webseeds and
+// its Info bytes copied verbatim, so the info hash cannot change.
+func MarshalMetainfo(tf *TorrentFile) ([]byte, error) {
+	if len(tf.Info) == 0 {
+		return nil, fmt.Errorf("torrent %s has no info dictionary", tf.InfoHash)
+	}
+	// Keys in sorted order (BEP 3): announce, announce-list, info, url-list.
+	out := []byte{'d'}
+	add := func(key string, v any) error {
+		enc, err := bencode.Marshal(v)
+		if err != nil {
+			return err
+		}
+		out = fmt.Appendf(out, "%d:%s", len(key), key)
+		out = append(out, enc...)
+		return nil
+	}
+	announce := tf.Announce
+	if announce == "" && len(tf.AnnounceTiers) > 0 && len(tf.AnnounceTiers[0]) > 0 {
+		announce = tf.AnnounceTiers[0][0]
+	}
+	if announce != "" {
+		if err := add("announce", announce); err != nil {
+			return nil, err
+		}
+	}
+	if len(tf.AnnounceTiers) > 1 || len(tf.AnnounceTiers) == 1 && len(tf.AnnounceTiers[0]) > 1 {
+		tiers := make([]any, 0, len(tf.AnnounceTiers))
+		for _, tier := range tf.AnnounceTiers {
+			urls := make([]any, 0, len(tier))
+			for _, u := range tier {
+				urls = append(urls, u)
+			}
+			tiers = append(tiers, urls)
+		}
+		if err := add("announce-list", tiers); err != nil {
+			return nil, err
+		}
+	}
+	out = append(out, "4:info"...)
+	out = append(out, tf.Info...)
+	if len(tf.URLList) > 0 {
+		urls := make([]any, 0, len(tf.URLList))
+		for _, u := range tf.URLList {
+			urls = append(urls, u)
+		}
+		if err := add("url-list", urls); err != nil {
+			return nil, err
+		}
+	}
+	return append(out, 'e'), nil
 }
 
 // extractAnnounce returns the primary announce URL and the BEP 12 tiers
@@ -338,4 +396,17 @@ func splitPieceHashes(pieces []byte) ([][20]byte, error) {
 		hashes = append(hashes, hash)
 	}
 	return hashes, nil
+}
+
+// Printable returns s for display on a terminal, with control characters
+// (escape sequences) and bidi overrides replaced by '?'. Names come from
+// untrusted metadata and magnet links; use this only for display, never
+// for paths.
+func Printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return '?'
+		}
+		return r
+	}, s)
 }

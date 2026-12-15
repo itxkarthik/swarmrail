@@ -1,10 +1,12 @@
 package torrent
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -243,5 +245,75 @@ func TestInfoHashString(t *testing.T) {
 	h[0], h[19] = 0xAB, 0x01
 	if got, want := h.String(), "ab"+strings.Repeat("0", 36)+"01"; got != want {
 		t.Fatalf("String() = %q, want %q", got, want)
+	}
+}
+
+func TestParseKeepsRawInfo(t *testing.T) {
+	data, err := os.ReadFile("testdata/big-buck-bunny.torrent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha1.Sum(tf.Info) != tf.InfoHash {
+		t.Fatal("sha1(Info) != InfoHash after Parse")
+	}
+	again, err := ParseInfo(tf.Info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha1.Sum(again.Info) != tf.InfoHash || !bytes.Equal(again.Info, tf.Info) {
+		t.Fatal("ParseInfo did not keep the raw info bytes")
+	}
+}
+
+func TestMarshalMetainfoRoundTrip(t *testing.T) {
+	// Keys out of order: re-encoding the info dict would change its hash.
+	info := "d6:pieces20:" + strings.Repeat("x", 20) + "4:name1:a12:piece lengthi4e6:lengthi3ee"
+	tf, err := ParseInfo([]byte(info))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf.AnnounceTiers = [][]string{{"udp://a:1"}, {"http://b/ann?k=1"}}
+	tf.Announce = "udp://a:1"
+	tf.URLList = []string{"https://ws/f"}
+	raw, err := MarshalMetainfo(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse(MarshalMetainfo) = %v\n%s", err, raw)
+	}
+	if got.InfoHash != tf.InfoHash || !bytes.Equal(got.Info, []byte(info)) {
+		t.Fatal("info bytes changed in the round trip")
+	}
+	if !reflect.DeepEqual(got.AnnounceTiers, tf.AnnounceTiers) || !reflect.DeepEqual(got.URLList, tf.URLList) || got.Name != "a" {
+		t.Fatalf("round trip = tiers %v urls %v name %q", got.AnnounceTiers, got.URLList, got.Name)
+	}
+
+	bare, _ := ParseInfo([]byte(info))
+	raw, err = MarshalMetainfo(bare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Parse(raw); err != nil || got.InfoHash != tf.InfoHash || len(got.AnnounceTiers) != 0 {
+		t.Fatalf("trackerless round trip = %+v, %v", got, err)
+	}
+	if _, err := MarshalMetainfo(&TorrentFile{}); err == nil {
+		t.Fatal("MarshalMetainfo without Info succeeded")
+	}
+}
+
+// Names come from untrusted metadata and links: shown raw, escape codes in
+// them would rewrite the user's terminal.
+func TestPrintable(t *testing.T) {
+	if got := Printable("a\x1b]0;pwned\x07\x1b[2Jb\u202e.mp4\tz"); got != "a?]0;pwned??[2Jb?.mp4?z" {
+		t.Fatalf("Printable = %q", got)
+	}
+	if got := Printable("Übung 1 – ok"); got != "Übung 1 – ok" {
+		t.Fatalf("Printable changed a normal name: %q", got)
 	}
 }

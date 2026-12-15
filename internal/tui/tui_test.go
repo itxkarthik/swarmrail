@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"github.com/itxkarthik/swarmrail/internal/tracker"
 	"math"
 	"strings"
 	"testing"
@@ -154,5 +155,14 @@ func TestUpdateDownloadRateFallsToZeroWithoutRecentTraffic(t *testing.T) {
 
 	if m.downloadRate != 0 {
 		t.Fatalf("downloadRate = %.2f, want 0", m.downloadRate)
+	}
+}
+
+// Tracker replies are untrusted: their failure text must not reach the
+// terminal with escape codes intact.
+func TestTrackerLineStripsControlCharacters(t *testing.T) {
+	line := trackerLine([]tracker.TrackerStatus{{Err: errors.New("bad\x1b[2Jtracker")}})
+	if strings.ContainsRune(line, '\x1b') {
+		t.Fatalf("trackerLine = %q", line)
 	}
 }

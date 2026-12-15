@@ -58,7 +58,12 @@ go build -o swarmrail ./cmd/swarmrail
 
 # Let the operating system choose an available listen port
 ./swarmrail --port 0 --output /downloads path/to/file.torrent
+
+# Magnet link (quote it: it contains &)
+./swarmrail --output /downloads 'magnet:?xt=urn:btih:...&tr=udp://tracker.example:1337'
 ```
+
+A magnet link needs at least one tracker (`tr=`) or peer (`x.pe=`): SwarmRail fetches the metadata from peers (BEP 9) and has no DHT yet. The fetched metadata is cached as `<infohash>.torrent` in the output directory and reused on the next start; trackers and webseeds in the link replace the cached ones. While fetching, SwarmRail announces a placeholder `left` of 16 KiB, because the size is not known yet.
 
 ## Test
 
@@ -70,7 +75,7 @@ go test ./... -race -count=1
 go test ./internal/bencode -run '^$' -fuzz '^FuzzDecode$' -fuzztime=1m
 ```
 
-Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `tracker.FuzzParseHTTPResponse`, and `tracker.FuzzParseUDPAnnounce`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
+Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `tracker.FuzzParseHTTPResponse`, and `tracker.FuzzParseUDPAnnounce`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
 
 ## Architecture
 
@@ -124,7 +129,6 @@ Progress and throughput are intentionally separate: verified piece bytes drive c
 
 - DHT
 - PEX
-- magnet links
 - BitTorrent v2
 - uTP
 - rate limiting

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 	"github.com/itxkarthik/swarmrail/internal/client"
+	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
 
 func TestFlagsRejectNegativeSeedRatio(t *testing.T) {
@@ -104,5 +106,72 @@ func TestRunCtrlCDuringCheckIsClean(t *testing.T) {
 	}
 	if err := run(); err != nil {
 		t.Fatalf("run after Ctrl-C = %v, want nil", err)
+	}
+}
+
+func TestLoadTorrentMagnet(t *testing.T) {
+	cfg := client.Config{OutputDir: t.TempDir()}
+	_, _, err := loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20), cfg, io.Discard, false)
+	if err == nil || !strings.Contains(err.Error(), "DHT is not supported yet") {
+		t.Fatalf("magnet without sources: %v", err)
+	}
+	if _, _, err := loadTorrent(t.Context(), "magnet:?dn=x", cfg, io.Discard, false); err == nil || !strings.Contains(err.Error(), "info hash") {
+		t.Fatalf("magnet without a hash: %v", err)
+	}
+	_, _, err = loadTorrent(t.Context(), filepath.Join(t.TempDir(), "missing.torrent"), cfg, io.Discard, false)
+	if err == nil || !strings.Contains(err.Error(), "reading torrent file") {
+		t.Fatalf("missing file: %v", err)
+	}
+}
+
+func TestUsageMentionsMagnet(t *testing.T) {
+	var out strings.Builder
+	parseFlags(nil, &out)
+	if !strings.Contains(out.String(), "Usage: swarmrail [flags] <torrent-file|magnet-link>") {
+		t.Fatalf("usage = %q", out.String())
+	}
+}
+
+func TestLoadTorrentMagnetKeepsLinkPeers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // no fetch: only the parse result matters
+	_, peers, _ := loadTorrent(ctx, "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20)+"&x.pe=127.0.0.1:1", client.Config{OutputDir: t.TempDir()}, io.Discard, false)
+	if len(peers) != 1 || peers[0].String() != "127.0.0.1:1" {
+		t.Fatalf("peers = %v", peers)
+	}
+}
+
+// A cached magnet whose metadata has no trackers, opened from a link with
+// no tr= or x.pe=, has no way to find peers: fail instead of waiting forever.
+func TestLoadTorrentCachedMagnetWithoutSources(t *testing.T) {
+	dir := t.TempDir()
+	info, err := bencode.Marshal(map[string]any{"length": 1, "name": "a", "piece length": 16384, "pieces": strings.Repeat("x", 20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf, err := torrent.ParseInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := torrent.MarshalMetainfo(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(client.CachePath(dir, tf.InfoHash), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), client.Config{OutputDir: dir}, io.Discard, false)
+	if err == nil || !strings.Contains(err.Error(), "no tracker") {
+		t.Fatalf("err = %v, want the no-tracker error", err)
+	}
+}
+
+// Errors can carry a torrent's raw name; printing them must not let escape
+// codes in it reach the terminal.
+func TestPrintErrorStripsControlCharacters(t *testing.T) {
+	var out strings.Builder
+	printError(&out, errors.New("payload \"x\x1b[2J\" is already there"))
+	if strings.ContainsRune(out.String(), '\x1b') || !strings.HasPrefix(out.String(), "Error: ") {
+		t.Fatalf("printed %q", out.String())
 	}
 }

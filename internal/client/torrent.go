@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/session"
@@ -45,6 +46,8 @@ type Config struct {
 	// Storage holds the payload; nil opens the files under OutputDir. The
 	// Torrent closes it.
 	Storage piece.Storage
+	// Peers are dialled besides the trackers' peers, e.g. a magnet's x.pe.
+	Peers []netip.AddrPort
 }
 
 // State is where a Torrent is in its life.
@@ -62,7 +65,7 @@ func (s State) String() string {
 
 // Stats is a read-only snapshot of a Torrent. Never modify one.
 type Stats struct {
-	Name                                          string
+	Name                                          string // for display: control characters replaced
 	State                                         State
 	TotalLength, Completed, Uploaded, Transferred uint64
 	PiecesDone, PiecesTotal                       int
@@ -235,6 +238,7 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	t.swarm = session.NewSwarm(book, t.m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
 		return peer.Dial(ctx, tf, ap, peerID, opts)
 	})
+	t.swarm.Add(cfg.Peers)
 	t.ann = tracker.NewAnnouncer(tracker.AnnouncerConfig{
 		Tiers:   tf.AnnounceTiers,
 		Private: tf.Private,
@@ -259,9 +263,17 @@ func (t *Torrent) peerOptions() peer.Options {
 	if !t.tf.Private {
 		m["ut_pex"] = int(peer.ExtPEXID) // BEP 27: no PEX on private torrents
 	}
+	meta := metadata.NewServer(t.tf.Info)
 	return peer.Options{
-		First:     t.m.BitfieldMessage,
-		Handshake: peer.ExtHandshake{M: m, Port: t.listener.Port(), Version: clientVersion},
+		First: t.m.BitfieldMessage,
+		Handshake: peer.ExtHandshake{
+			M: m, MetadataSize: len(t.tf.Info), Port: t.listener.Port(), Version: clientVersion,
+		},
+		OnExtended: func(pc *peer.PeerConnection, id uint8, payload []byte) {
+			if id == peer.ExtMetadataID {
+				meta.Handle(pc, payload)
+			}
+		},
 	}
 }
 
@@ -379,7 +391,7 @@ func (t *Torrent) seedLimitReached() bool {
 func (t *Torrent) refresh(state State) {
 	completed := t.m.Completed()
 	t.stats.Store(&Stats{
-		Name: t.m.TorrentName(), State: state,
+		Name: torrent.Printable(t.m.TorrentName()), State: state,
 		TotalLength: t.m.TotalLength(), Completed: t.m.CompletedBytes(),
 		Uploaded: t.m.UploadedBytes(), Transferred: t.m.TransferredBytes(),
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
