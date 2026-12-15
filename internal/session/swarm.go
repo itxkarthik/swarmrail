@@ -43,9 +43,9 @@ func NewSwarm(book *AddrBook, m *piece.Manager, dial DialFunc) *Swarm {
 	return &Swarm{book: book, m: m, dial: dial, tick: 5 * time.Second, wake: make(chan struct{}, 1)}
 }
 
-// Add records addresses (from a tracker reply, say) and wakes the loop.
-func (s *Swarm) Add(addrs []netip.AddrPort) {
-	s.book.Add(addrs)
+// Add records addresses heard from src and wakes the loop.
+func (s *Swarm) Add(addrs []netip.AddrPort, src Source) {
+	s.book.Add(addrs, src)
 	s.signal()
 }
 

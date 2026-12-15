@@ -18,6 +18,9 @@ const (
 	// counts as a normal disconnect rather than a failure. It cannot tell
 	// who closed the connection, so our own early closes count too.
 	stableConnection = time.Minute
+	// maxPEXEntries caps addresses known only through PEX: any peer can
+	// make them up, and the book never forgets an address.
+	maxPEXEntries = 2000
 )
 
 type addrState uint8
@@ -29,7 +32,27 @@ const (
 	stateBanned
 )
 
+// Source says where an address came from; an entry keeps every source it
+// was added from.
+type Source uint8
+
+const (
+	SourceTracker Source = 1 << iota
+	SourceLink           // a magnet link's x.pe
+	SourcePEX
+)
+
+// rank orders equally overdue addresses: ones a tracker or link vouched
+// for before ones only other peers told us about.
+func (s Source) rank() int {
+	if s&(SourceTracker|SourceLink) != 0 {
+		return 0
+	}
+	return 1
+}
+
 type addrEntry struct {
+	sources  Source
 	state    addrState
 	failures int
 	due      time.Time // earliest next dial while idle
@@ -43,6 +66,7 @@ type AddrBook struct {
 	now     func() time.Time
 	mu      sync.Mutex
 	entries map[netip.AddrPort]*addrEntry
+	pexOnly int                 // entries whose only source is SourcePEX
 	banned  map[netip.Addr]bool // whole IPs, from BanIP
 }
 
@@ -51,12 +75,13 @@ func NewAddrBook(now func() time.Time) *AddrBook {
 	return &AddrBook{now: now, entries: make(map[netip.AddrPort]*addrEntry)}
 }
 
-// Add records addresses and returns how many were new. Invalid, port-0,
-// unspecified and banned addresses are ignored; known ones keep their state.
-func (b *AddrBook) Add(addrs []netip.AddrPort) int {
+// Add records addresses heard from src and returns how many were new.
+// Invalid, port-0, unspecified and banned addresses are ignored; known ones
+// keep their state and gain src.
+func (b *AddrBook) Add(addrs []netip.AddrPort, src Source) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	added := 0
+	added, noRoom := 0, false
 	for _, ap := range addrs {
 		if !ap.IsValid() || ap.Port() == 0 || ap.Addr().IsUnspecified() {
 			continue
@@ -65,17 +90,49 @@ func (b *AddrBook) Add(addrs []netip.AddrPort) int {
 		if b.banned[ap.Addr()] {
 			continue
 		}
-		if _, known := b.entries[ap]; known {
+		if e, known := b.entries[ap]; known {
+			if e.sources == SourcePEX && src != SourcePEX {
+				b.pexOnly--
+			}
+			e.sources |= src
 			continue
 		}
-		b.entries[ap] = &addrEntry{}
+		if src == SourcePEX {
+			if b.pexOnly >= maxPEXEntries && (noRoom || !b.evictPEX()) {
+				noRoom = true // nothing dies during this call: scan once, not per address
+				continue
+			}
+			b.pexOnly++
+		}
+		b.entries[ap] = &addrEntry{sources: src}
 		added++
 	}
 	return added
 }
 
+// evictPEX forgets one PEX-only address that is dead: idle after a failed
+// dial, or banned by IP (BanIP still refuses it if it comes back). It
+// reports whether it found one. Called with b.mu held.
+// shortcut: a failed address forgets its backoff, so if PEX names it again
+// it is dialled as new; wasted dials only once the cap is full. Keep a
+// small evicted-address record if that dial churn shows up.
+func (b *AddrBook) evictPEX() bool {
+	for ap, e := range b.entries {
+		if e.sources != SourcePEX {
+			continue
+		}
+		if (e.state == stateIdle && e.failures > 0) || (e.state == stateBanned && b.banned[ap.Addr()]) {
+			delete(b.entries, ap)
+			b.pexOnly--
+			return true
+		}
+	}
+	return false
+}
+
 // Candidates returns up to limit idle addresses that are due, never-tried
-// and least recently tried first, and marks them as dialling.
+// and least recently tried first, tracker and link addresses before PEX
+// ones on a tie, and marks them as dialling.
 func (b *AddrBook) Candidates(limit int) []netip.AddrPort {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -87,7 +144,11 @@ func (b *AddrBook) Candidates(limit int) []netip.AddrPort {
 		}
 	}
 	slices.SortFunc(due, func(x, y netip.AddrPort) int {
-		if c := b.entries[x].lastTry.Compare(b.entries[y].lastTry); c != 0 {
+		ex, ey := b.entries[x], b.entries[y]
+		if c := ex.lastTry.Compare(ey.lastTry); c != 0 {
+			return c
+		}
+		if c := ex.sources.rank() - ey.sources.rank(); c != 0 {
 			return c
 		}
 		return x.Compare(y) // stable order for equal times
@@ -155,7 +216,11 @@ func (b *AddrBook) Ban(ap netip.AddrPort) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	b.entries[ap] = &addrEntry{state: stateBanned}
+	e := &addrEntry{state: stateBanned}
+	if old, ok := b.entries[ap]; ok {
+		e.sources = old.sources // keeps the pexOnly count right
+	}
+	b.entries[ap] = e
 }
 
 // BanIP stops every port of ip from being dialled, now and when it is

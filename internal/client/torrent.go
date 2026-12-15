@@ -18,6 +18,7 @@ import (
 
 	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/peer"
+	"github.com/itxkarthik/swarmrail/internal/pex"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
@@ -226,6 +227,7 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	t.complete = t.m.CompletedBytes() == t.m.TotalLength()
 
 	peerID := peer.GeneratePeerID()
+	t.m.SetLocalID(peerID)
 	t.listener, err = session.NewPeerListener(net.JoinHostPort("", strconv.Itoa(cfg.Port)), tf, peerID, t.m)
 	if err != nil {
 		t.store.Close()
@@ -238,7 +240,7 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	t.swarm = session.NewSwarm(book, t.m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
 		return peer.Dial(ctx, tf, ap, peerID, opts)
 	})
-	t.swarm.Add(cfg.Peers)
+	t.swarm.Add(cfg.Peers, session.SourceLink)
 	t.ann = tracker.NewAnnouncer(tracker.AnnouncerConfig{
 		Tiers:   tf.AnnounceTiers,
 		Private: tf.Private,
@@ -249,12 +251,15 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
 			}
 		},
-		Peers:   t.swarm.Add,
+		Peers:   func(a []netip.AddrPort) { t.swarm.Add(a, session.SourceTracker) },
 		Starved: t.starved,
 	})
 	t.refresh(StateDownloading)
 	return t, nil
 }
+
+// pexInterval is how often peers hear about our connections (BEP 11).
+var pexInterval = time.Minute
 
 // peerOptions launches every connection: our availability message, then
 // our extended handshake.
@@ -264,14 +269,21 @@ func (t *Torrent) peerOptions() peer.Options {
 		m["ut_pex"] = int(peer.ExtPEXID) // BEP 27: no PEX on private torrents
 	}
 	meta := metadata.NewServer(t.tf.Info)
+	var pexIn *pex.Receiver
+	if !t.tf.Private {
+		pexIn = pex.NewReceiver(func(a []netip.AddrPort) { t.swarm.Add(a, session.SourcePEX) }, time.Now)
+	}
 	return peer.Options{
 		First: t.m.BitfieldMessage,
 		Handshake: peer.ExtHandshake{
 			M: m, MetadataSize: len(t.tf.Info), Port: t.listener.Port(), Version: clientVersion,
 		},
 		OnExtended: func(pc *peer.PeerConnection, id uint8, payload []byte) {
-			if id == peer.ExtMetadataID {
+			switch {
+			case id == peer.ExtMetadataID:
 				meta.Handle(pc, payload)
+			case id == peer.ExtPEXID && pexIn != nil:
+				pexIn.Handle(pc, payload)
 			}
 		},
 	}
@@ -324,6 +336,9 @@ func (t *Torrent) run(ctx context.Context) {
 	})
 	wg.Go(func() { t.swarm.Run(ctx) })
 	wg.Go(func() { t.ann.Run(ctx) })
+	if !t.tf.Private {
+		wg.Go(func() { pex.Run(ctx, t.m.Peers, pexInterval) })
+	}
 	completed := make(chan struct{}, 1)
 	runErr := make(chan error, 1)
 	go func() { runErr <- t.m.Run(ctx, t.store, func() { completed <- struct{}{} }) }()

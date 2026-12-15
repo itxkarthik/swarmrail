@@ -92,7 +92,7 @@ func TestSwarmCapsConcurrentDials(t *testing.T) {
 		current.Add(-1)
 		return nil, errors.New("refused")
 	})
-	s.Add(addrList(200))
+	s.Add(addrList(200), SourceTracker)
 	runSwarm(t, s)
 	eventually(t, "32 dials in flight", func() bool { return peak.Load() == maxDials })
 	time.Sleep(50 * time.Millisecond) // several ticks: still capped
@@ -110,7 +110,7 @@ func TestSwarmHandsOffConnectionsAsTheyComplete(t *testing.T) {
 		<-ctx.Done() // the slow majority
 		return nil, ctx.Err()
 	})
-	s.Add(addrList(200))
+	s.Add(addrList(200), SourceTracker)
 	runSwarm(t, s)
 	eventually(t, "the fast peer to reach the manager", func() bool { return m.PeerCount() == 1 })
 }
@@ -122,11 +122,11 @@ func TestSwarmBansSelfConnection(t *testing.T) {
 		dials.Add(1)
 		return nil, peer.ErrSelfConnection
 	})
-	s.Add([]netip.AddrPort{self})
+	s.Add([]netip.AddrPort{self}, SourceTracker)
 	runSwarm(t, s)
 	eventually(t, "the first dial", func() bool { return dials.Load() == 1 })
 	clock.advance(time.Hour)
-	s.Add([]netip.AddrPort{self})
+	s.Add([]netip.AddrPort{self}, SourceTracker)
 	time.Sleep(50 * time.Millisecond)
 	if n := dials.Load(); n != 1 {
 		t.Fatalf("own address dialled %d times, want 1", n)
@@ -144,7 +144,7 @@ func TestSwarmRedialsAfterDisconnect(t *testing.T) {
 		}
 		return pc, nil
 	})
-	s.Add([]netip.AddrPort{a})
+	s.Add([]netip.AddrPort{a}, SourceTracker)
 	runSwarm(t, s)
 	pc := <-first
 	eventually(t, "the first connection", func() bool { return m.PeerCount() == 1 })
@@ -161,7 +161,7 @@ func TestSwarmStopsAtMaxPeers(t *testing.T) {
 		dials.Add(1)
 		return pipeConn(t, ap), nil
 	})
-	s.Add(addrList(100))
+	s.Add(addrList(100), SourceTracker)
 	runSwarm(t, s)
 	eventually(t, "the peer cap", func() bool { return m.PeerCount() == maxPeers })
 	time.Sleep(50 * time.Millisecond)
@@ -179,7 +179,7 @@ func TestSwarmRunWaitsForInFlightDials(t *testing.T) {
 		finished.Store(true)
 		return nil, ctx.Err()
 	})
-	s.Add([]netip.AddrPort{addrN(1)})
+	s.Add([]netip.AddrPort{addrN(1)}, SourceTracker)
 	stop := runSwarm(t, s)
 	eventually(t, "the dial to start", started.Load)
 	stop()
@@ -226,7 +226,7 @@ func TestSwarmBacksOffDuplicatePeer(t *testing.T) {
 		return pipeConn(t, ap), nil // same peer ID as the registered one
 	})
 	m.AddPeers([]*peer.PeerConnection{pipeConn(t, a)})
-	s.Add([]netip.AddrPort{a})
+	s.Add([]netip.AddrPort{a}, SourceTracker)
 	runSwarm(t, s)
 	// Wait for the failure to be recorded, not just the dial: the retry
 	// time is computed from the clock at that moment.
@@ -256,7 +256,7 @@ func TestSwarmRetriesAtCapWithoutBackoff(t *testing.T) {
 		}
 		return pipeConn(t, ap), nil
 	})
-	s.Add([]netip.AddrPort{a})
+	s.Add([]netip.AddrPort{a}, SourceTracker)
 	runSwarm(t, s)
 	eventually(t, "the rejected first dial", func() bool { return dials.Load() == 1 && m.PeerCount() == maxPeers })
 	time.Sleep(50 * time.Millisecond)

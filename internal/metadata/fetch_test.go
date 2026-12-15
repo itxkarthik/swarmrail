@@ -151,7 +151,7 @@ func fetchConfig(ih torrent.InfoHash, fakes ...*fakePeer) (Config, []netip.AddrP
 		real[ap] = f.ln.Addr().(*net.TCPAddr).AddrPort()
 		addrs = append(addrs, ap)
 	}
-	book.Add(addrs)
+	book.Add(addrs, session.SourceTracker)
 	return Config{
 		InfoHash: ih,
 		Book:     book,
@@ -174,7 +174,7 @@ func TestFetchSkipsBadPeers(t *testing.T) {
 	if err != nil || !bytes.Equal(info, testInfo) {
 		t.Fatalf("Fetch = %d bytes, %v; want the info", len(info), err)
 	}
-	if cfg.Book.Add(addrs[:1]) != 0 {
+	if cfg.Book.Add(addrs[:1], session.SourceTracker) != 0 {
 		t.Fatal("wrong-hash peer was not banned")
 	}
 	if cfg.Book.Len() != len(addrs) {
@@ -196,7 +196,7 @@ func TestFetchRefusesHugeMetadata(t *testing.T) {
 	if info, err := Fetch(context.Background(), cfg); err != nil || !bytes.Equal(info, testInfo) {
 		t.Fatalf("Fetch = %d bytes, %v", len(info), err)
 	}
-	if cfg.Book.Add(addrs[:2]) != 0 {
+	if cfg.Book.Add(addrs[:2], session.SourceTracker) != 0 {
 		t.Fatal("a failed peer was banned or forgotten; only a wrong hash bans")
 	}
 }

@@ -92,7 +92,7 @@ func fetchMetadata(ctx context.Context, link magnet.Link, port int, progress fun
 		ln.Close()
 	}
 	book := session.NewAddrBook(time.Now)
-	book.Add(link.Peers)
+	book.Add(link.Peers, session.SourceLink)
 	peerID := peer.GeneratePeerID()
 	tiers := make([][]string, 0, len(link.Trackers))
 	for _, tr := range link.Trackers {
@@ -103,7 +103,7 @@ func fetchMetadata(ctx context.Context, link magnet.Link, port int, progress fun
 		Request: func(ev tracker.AnnounceEvent) tracker.AnnounceRequest {
 			return tracker.AnnounceRequest{InfoHash: link.InfoHash, PeerID: peerID, Port: uint16(port), Left: provisionalLeft, Event: ev}
 		},
-		Peers: func(addrs []netip.AddrPort) { book.Add(addrs) },
+		Peers: func(addrs []netip.AddrPort) { book.Add(addrs, session.SourceTracker) },
 	})
 	annCtx, stopAnn := context.WithCancel(ctx)
 	var wg sync.WaitGroup

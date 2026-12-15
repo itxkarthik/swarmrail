@@ -63,6 +63,8 @@ type PeerConnection struct {
 	cancel       context.CancelFunc
 	closeOnce    sync.Once
 	direction    Direction
+	created      time.Time
+	lastRead     atomic.Int64                         // unix nanoseconds of the last frame, keep-alives included
 	extended     bool                                 // BEP 10 on both sides; set before Start
 	fast         bool                                 // BEP 6 on both sides; set before Start
 	onExtended   func(*PeerConnection, uint8, []byte) // set before Start
@@ -136,6 +138,7 @@ func newPeerConnection(conn net.Conn, peerID PeerID, direction Direction) *PeerC
 		cancel:       cancel,
 		direction:    direction,
 		stateChanged: make(chan struct{}, 1),
+		created:      time.Now(),
 
 		keepAliveInterval: keepAliveInterval,
 		idleTimeout:       idleTimeout,
@@ -223,6 +226,7 @@ func (pc *PeerConnection) reader() {
 		if err != nil {
 			return // connection lost
 		}
+		pc.lastRead.Store(time.Now().UnixNano())
 		if msg == nil {
 			continue // keep-alive
 		}
@@ -700,7 +704,18 @@ func (pc *PeerConnection) Extended() bool { return pc.extended }
 // Fast reports whether both sides support the BEP 6 Fast extension.
 func (pc *PeerConnection) Fast() bool { return pc.fast }
 
-func (pc *PeerConnection) Direction() Direction  { return pc.direction }
+func (pc *PeerConnection) Direction() Direction { return pc.direction }
+
+// Created is when the connection finished its handshake.
+func (pc *PeerConnection) Created() time.Time { return pc.created }
+
+// LastRead is when the last frame arrived, or Created if none has.
+func (pc *PeerConnection) LastRead() time.Time {
+	if n := pc.lastRead.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return pc.created
+}
 func (pc *PeerConnection) PeerID() PeerID        { return pc.peerID }
 func (pc *PeerConnection) UploadedBytes() uint64 { return pc.uploaded.Load() }
 func (pc *PeerConnection) Active() bool          { return pc.ctx.Err() == nil }
