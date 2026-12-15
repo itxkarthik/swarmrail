@@ -20,7 +20,7 @@ func TestAcceptHandshakeValidatesThenResponds(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		id, err := AcceptHandshake(server, infoHash, localID)
+		id, _, err := AcceptHandshake(server, infoHash, localID)
 		done <- result{id: id, err: err}
 	}()
 
@@ -45,7 +45,7 @@ func TestAcceptHandshakeRejectsWrongInfoHashWithoutResponding(t *testing.T) {
 	defer client.Close()
 	done := make(chan error, 1)
 	go func() {
-		_, err := AcceptHandshake(server, [20]byte{1}, [20]byte{2})
+		_, _, err := AcceptHandshake(server, [20]byte{1}, [20]byte{2})
 		done <- err
 	}()
 	if _, err := client.Write(buildHandshake([20]byte{9}, [20]byte{3})); err != nil {
@@ -116,7 +116,7 @@ func TestHandshake_Success(t *testing.T) {
 	var myPeerID [20]byte
 	copy(myPeerID[:], []byte("cccccccccccccccccccc"))
 
-	remoteID, err := Handshake(conn, infoHash, myPeerID)
+	remoteID, _, err := Handshake(conn, infoHash, myPeerID)
 	if err != nil {
 		t.Fatalf("Handshake returned error: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestHandshake_WrongProtocol(t *testing.T) {
 	var myPeerID [20]byte
 	copy(myPeerID[:], []byte("cccccccccccccccccccc"))
 
-	_, err = Handshake(conn, infoHash, myPeerID)
+	_, _, err = Handshake(conn, infoHash, myPeerID)
 	if err != ErrInvalidHandshake {
 		t.Fatalf("expected ErrInvalidHandshake, got %v", err)
 	}
@@ -193,7 +193,7 @@ func TestHandshake_WrongInfoHash(t *testing.T) {
 	var myPeerID [20]byte
 	copy(myPeerID[:], []byte("dddddddddddddddddddd"))
 
-	_, err = Handshake(conn, infoHash, myPeerID)
+	_, _, err = Handshake(conn, infoHash, myPeerID)
 	if err != ErrInvalidHandshake {
 		t.Fatalf("expected ErrInvalidHandshake, got %v", err)
 	}
@@ -240,7 +240,7 @@ func TestHandshake_ShortResponse(t *testing.T) {
 	var infoHash [20]byte
 	var peerID [20]byte
 
-	_, err = Handshake(conn, infoHash, peerID)
+	_, _, err = Handshake(conn, infoHash, peerID)
 	if err == nil {
 		t.Fatal("expected error from short response")
 	}

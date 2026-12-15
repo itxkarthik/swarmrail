@@ -232,7 +232,7 @@ func TestConnectToPeersWithIDUsesAnnouncedPeerID(t *testing.T) {
 		Name:        "test.torrent",
 	}
 	addr := listener.Addr().(*net.TCPAddr)
-	pc, err := Dial(context.Background(), tf, addr.AddrPort(), announcedPeerID, nil)
+	pc, err := Dial(context.Background(), tf, addr.AddrPort(), announcedPeerID, Options{})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestConnectToPeersSendsBitfieldFirstAndNoInterested(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		if _, err := AcceptHandshake(conn, infoHash, [20]byte{7}); err != nil {
+		if _, _, err := AcceptHandshake(conn, infoHash, [20]byte{7}); err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
@@ -383,17 +383,18 @@ func TestConnectToPeersSendsBitfieldFirstAndNoInterested(t *testing.T) {
 
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 8), PieceLength: 4, Length: 32}
 	addr := listener.Addr().(*net.TCPAddr)
-	bitfield := func() *Message { return &Message{ID: MsgBitfield, Payload: []byte{0x80}} }
+	bitfield := func(bool) *Message { return &Message{ID: MsgBitfield, Payload: []byte{0x80}} }
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if pc, err := Dial(ctx, tf, addr.AddrPort(), [20]byte{8}, bitfield); err == nil {
+	if pc, err := Dial(ctx, tf, addr.AddrPort(), [20]byte{8}, Options{First: bitfield}); err == nil {
 		defer pc.Close()
 	}
 
 	select {
 	case ids := <-received:
-		if len(ids) != 1 || ids[0] != MsgBitfield {
-			t.Fatalf("remote received %v, want only [bitfield]", ids)
+		// The remote negotiates BEP 10, so our extended handshake follows.
+		if len(ids) != 2 || ids[0] != MsgBitfield || ids[1] != MsgExtended {
+			t.Fatalf("remote received %v, want [bitfield extended]", ids)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("remote did not finish reading")
@@ -414,13 +415,13 @@ func TestConnectToPeersRejectsSelfConnection(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = AcceptHandshake(conn, infoHash, localID) // echoes our own ID back
+		_, _, _ = AcceptHandshake(conn, infoHash, localID) // echoes our own ID back
 		time.Sleep(100 * time.Millisecond)
 	}()
 
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 1, Length: 1}
 	addr := listener.Addr().(*net.TCPAddr)
-	pc, err := Dial(context.Background(), tf, addr.AddrPort(), localID, nil)
+	pc, err := Dial(context.Background(), tf, addr.AddrPort(), localID, Options{})
 	if pc != nil || !errors.Is(err, ErrSelfConnection) {
 		t.Fatalf("Dial = %v, %v; want nil, ErrSelfConnection", pc, err)
 	}
@@ -451,7 +452,7 @@ func TestGeneratePeerIDAlphabetUniform(t *testing.T) {
 func connectAll(tf *torrent.TorrentFile, peers []netip.AddrPort) []*PeerConnection {
 	var connections []*PeerConnection
 	for _, ap := range peers {
-		if pc, err := Dial(context.Background(), tf, ap, GeneratePeerID(), nil); err == nil {
+		if pc, err := Dial(context.Background(), tf, ap, GeneratePeerID(), Options{}); err == nil {
 			connections = append(connections, pc)
 		}
 	}
@@ -473,14 +474,14 @@ func TestDialReturnsPromptlyFromSilentPeer(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		if _, err := AcceptHandshake(conn, infoHash, PeerID{9}); err != nil {
+		if _, _, err := AcceptHandshake(conn, infoHash, PeerID{9}); err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, conn) // silent until closed
 	}()
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 16384, Length: 16384}
 	start := time.Now()
-	pc, err := Dial(t.Context(), tf, listener.Addr().(*net.TCPAddr).AddrPort(), PeerID{8}, nil)
+	pc, err := Dial(t.Context(), tf, listener.Addr().(*net.TCPAddr).AddrPort(), PeerID{8}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

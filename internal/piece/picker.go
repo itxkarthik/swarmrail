@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"math/rand/v2"
 	"slices"
+	"time"
 )
 
 // peerKey identifies a download source to the picker. The owner hands them
@@ -45,11 +46,15 @@ type picker struct {
 	hasCount                 map[peerKey]int // pieces in has[key]
 	wanted                   map[peerKey]int // pieces a peer has that we lack
 	outstanding              map[peerKey]map[Block]struct{}
-	pieces                   map[int]*pieceState
-	active                   []int        // started pieces in start order
-	unrequested              int          // missing blocks with no requester
-	paroled                  map[int]bool // pieces whose next attempt must have one source
-	rng                      *rand.Rand
+	// rejected holds when each peer refused a block (BEP 6 Reject). Next
+	// and NextIn skip the block for that peer for rejectBackoff, so it is
+	// never asked again in a loop yet still gets other work.
+	rejected    map[peerKey]map[Block]time.Time
+	pieces      map[int]*pieceState
+	active      []int        // started pieces in start order
+	unrequested int          // missing blocks with no requester
+	paroled     map[int]bool // pieces whose next attempt must have one source
+	rng         *rand.Rand
 }
 
 func newPicker(pieceLength, totalLength int64, completed []bool, rng *rand.Rand) *picker {
@@ -64,6 +69,7 @@ func newPicker(pieceLength, totalLength int64, completed []bool, rng *rand.Rand)
 		paroled:     map[int]bool{},
 		wanted:      map[peerKey]int{},
 		outstanding: map[peerKey]map[Block]struct{}{},
+		rejected:    map[peerKey]map[Block]time.Time{},
 		pieces:      map[int]*pieceState{},
 		rng:         rng,
 	}
@@ -134,6 +140,7 @@ func (pk *picker) PeerGone(key peerKey) []Block {
 	slices.SortFunc(out, func(x, y Block) int { return cmp.Or(x.Piece-y.Piece, x.Begin-y.Begin) })
 	pk.PeerChoked(key) // releases out and restarts the paroled pieces key owns
 	delete(pk.outstanding, key)
+	delete(pk.rejected, key)
 	return out
 }
 
@@ -167,7 +174,7 @@ func (pk *picker) Next(key peerKey, n int) []Block {
 	var out []Block
 	take := func(i int, endgame bool) {
 		ps := pk.pieces[i]
-		if pk.paroled[i] && ps != nil && ps.owner != key {
+		if pk.paroled[i] && (ps != nil && ps.owner != key || ps == nil && pk.rejectedIn(key, i)) {
 			return
 		}
 		for b := 0; b < pk.numBlocks(i) && len(out) < n; b++ {
@@ -178,6 +185,9 @@ func (pk *picker) Next(key peerKey, n int) []Block {
 				continue
 			}
 			blk := pk.block(i, b)
+			if pk.isRejected(key, blk) {
+				continue
+			}
 			pk.requestFor(key, blk)
 			ps = pk.pieces[i]
 			out = append(out, blk)
@@ -188,12 +198,29 @@ func (pk *picker) Next(key peerKey, n int) []Block {
 			take(i, false)
 		}
 	}
+	var skip map[int]bool // unstarted pieces with a block key rejected
+	for blk, at := range pk.rejected[key] {
+		if time.Since(at) >= rejectBackoff {
+			delete(pk.rejected[key], blk) // expired
+			continue
+		}
+		if pk.pieces[blk.Piece] == nil {
+			if skip == nil {
+				skip = map[int]bool{}
+			}
+			skip[blk.Piece] = true
+		}
+	}
 	for len(out) < n {
-		i := pk.pickNew(has)
+		i := pk.pickNew(has, skip)
 		if i < 0 {
 			break
 		}
+		before := len(out)
 		take(i, false)
+		if len(out) == before {
+			break // cannot happen for an eligible piece; never spin
+		}
 	}
 	if len(out) < n && pk.Endgame() {
 		for _, i := range slices.Clone(pk.active) {
@@ -205,11 +232,13 @@ func (pk *picker) Next(key peerKey, n int) []Block {
 	return out
 }
 
-// pickNew returns a piece key has that is neither verified nor started, or
-// -1: random while fewer than randomFirstPieces are verified, else rarest
+// pickNew returns a piece key has that is neither verified, started nor in
+// skip, or -1: random while fewer than randomFirstPieces are verified, else rarest
 // with random tie-breaks.
-func (pk *picker) pickNew(has []bool) int {
-	eligible := func(i int) bool { return has[i] && !pk.verifiedSet[i] && pk.pieces[i] == nil }
+func (pk *picker) pickNew(has []bool, skip map[int]bool) int {
+	eligible := func(i int) bool {
+		return has[i] && !pk.verifiedSet[i] && pk.pieces[i] == nil && (skip == nil || !skip[i])
+	}
 	start := pk.rng.IntN(pk.numPieces)
 	if pk.verified < randomFirstPieces {
 		for k := range pk.numPieces {
@@ -275,6 +304,79 @@ func (pk *picker) Received(key peerKey, blk Block) (accepted bool, others []peer
 	ps.received[b] = true
 	ps.nReceived++
 	return true, others, ps.nReceived == len(ps.received)
+}
+
+// Rejected handles a BEP 6 Reject of blk from key: it releases blk only if
+// it is outstanding to key, and reports whether it was. key is not offered
+// blk again for rejectBackoff or until ClearRejected. A rejected block of
+// a paroled piece key owns restarts the piece, as Release does.
+func (pk *picker) Rejected(key peerKey, blk Block) bool {
+	if _, ok := pk.outstanding[key][blk]; !ok {
+		return false
+	}
+	if pk.rejected[key] == nil {
+		pk.rejected[key] = map[Block]time.Time{}
+	}
+	pk.rejected[key][blk] = time.Now()
+	pk.Release(key, []Block{blk})
+	return true
+}
+
+// rejectedIn reports whether key rejected a block of piece i. Such a peer
+// may not become the sole source of a paroled piece: it would never be
+// asked for that block, and nobody else could fetch it.
+func (pk *picker) rejectedIn(key peerKey, i int) bool {
+	for blk := range pk.rejected[key] {
+		if blk.Piece == i && pk.isRejected(key, blk) {
+			return true
+		}
+	}
+	return false
+}
+
+// rejectBackoff is how long a peer is not asked again for a block it
+// rejected: long enough to never loop, short enough that a sole source
+// whose queue was full is asked again (the loop's tick refills idle peers).
+var rejectBackoff = 5 * time.Second
+
+// isRejected reports that key rejected blk within rejectBackoff.
+func (pk *picker) isRejected(key peerKey, blk Block) bool {
+	at, ok := pk.rejected[key][blk]
+	return ok && time.Since(at) < rejectBackoff
+}
+
+// ClearRejected lets key be asked for the blocks it rejected again, once it
+// unchokes us; otherwise they expire after rejectBackoff.
+func (pk *picker) ClearRejected(key peerKey) { delete(pk.rejected, key) }
+
+// NextIn is Next limited to pieces, the ones key allows us to request while
+// it chokes us (BEP 6 Allowed Fast). Blocks already requested are never
+// requested again.
+func (pk *picker) NextIn(key peerKey, n int, pieces []int) []Block {
+	has := pk.has[key]
+	var out []Block
+	for _, i := range pieces {
+		if len(out) >= n || has == nil || !has[i] || pk.verifiedSet[i] {
+			continue
+		}
+		ps := pk.pieces[i]
+		if pk.paroled[i] && (ps != nil && ps.owner != key || ps == nil && pk.rejectedIn(key, i)) {
+			continue
+		}
+		for b := 0; b < pk.numBlocks(i) && len(out) < n; b++ {
+			if ps != nil && (ps.received[b] || len(ps.requesters[b]) > 0) {
+				continue
+			}
+			blk := pk.block(i, b)
+			if pk.isRejected(key, blk) {
+				continue
+			}
+			pk.requestFor(key, blk)
+			ps = pk.pieces[i]
+			out = append(out, blk)
+		}
+	}
+	return out
 }
 
 // Release returns blocks requested from key to the pool, on a choke, a snub
@@ -367,6 +469,11 @@ func (pk *picker) PieceFailed(i int) {
 // so they would freeze while key keeps us choked.
 func (pk *picker) PeerChoked(key peerKey) {
 	pk.Release(key, pk.outstandingBlocks(key))
+	pk.RestartParoled(key)
+}
+
+// RestartParoled restarts the paroled pieces key owns, for a BEP 3 choke.
+func (pk *picker) RestartParoled(key peerKey) {
 	for i := range pk.paroled {
 		// A piece with every block in is being stored; its result decides.
 		if ps := pk.pieces[i]; ps != nil && ps.owner == key && ps.nReceived < len(ps.received) {

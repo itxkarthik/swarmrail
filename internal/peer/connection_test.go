@@ -843,7 +843,7 @@ func TestEventsSkipUploadTraffic(t *testing.T) {
 			}
 		}
 	}()
-	for _, msg := range []*Message{BuildRequest(0, 0, 4), buildCancel(0, 0, 4), {ID: 20, Payload: []byte{0}}, BuildHave(1)} {
+	for _, msg := range []*Message{BuildRequest(0, 0, 4), buildCancel(0, 0, 4), {ID: 21, Payload: []byte{0}}, BuildHave(1)} {
 		if err := WriteMessage(server, msg); err != nil {
 			t.Fatal(err)
 		}

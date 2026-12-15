@@ -66,7 +66,20 @@ func newTCPScriptedPeerFrom(t *testing.T, tf *torrent.TorrentFile, ip string) (*
 
 func newScriptedPeerOn(t *testing.T, tf *torrent.TorrentFile, client, server net.Conn) (*peer.PeerConnection, *scriptedPeer) {
 	t.Helper()
+	return newScriptedPeerExt(t, tf, client, server, peer.Reserved{})
+}
+
+// newFastScriptedPeer is newScriptedPeer with BEP 6 negotiated.
+func newFastScriptedPeer(t *testing.T, tf *torrent.TorrentFile) (*peer.PeerConnection, *scriptedPeer) {
+	t.Helper()
+	client, server := net.Pipe()
+	return newScriptedPeerExt(t, tf, client, server, peer.Reserved{7: 0x04})
+}
+
+func newScriptedPeerExt(t *testing.T, tf *torrent.TorrentFile, client, server net.Conn, reserved peer.Reserved) (*peer.PeerConnection, *scriptedPeer) {
+	t.Helper()
 	pc := peer.NewPeerConnection(client, [20]byte{9})
+	pc.SetExtensions(reserved)
 	pc.ConfigureTorrent(len(tf.PieceHashes), tf.PieceLength, tf.Length)
 	pc.SetBitfield(make([]bool, len(tf.PieceHashes)))
 	pc.Start(nil)

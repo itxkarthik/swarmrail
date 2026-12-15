@@ -30,7 +30,7 @@ func TestPeerListenerAcceptsInboundPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	remoteID := [20]byte{3}
-	if _, err := peer.Handshake(conn, tf.InfoHash, remoteID); err != nil {
+	if _, _, err := peer.Handshake(conn, tf.InfoHash, remoteID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,7 +70,7 @@ func TestPeerListenerRejectsSelfConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = peer.Handshake(conn, tf.InfoHash, localID)
+	_, _, _ = peer.Handshake(conn, tf.InfoHash, localID)
 	conn.Close()
 	deadline := time.Now().Add(time.Second)
 	for listener.Snapshot().Rejected != 1 && time.Now().Before(deadline) {
@@ -134,7 +134,7 @@ func TestInboundPeerCompletesWaitingDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := peer.Handshake(conn, tf.InfoHash, [20]byte{3}); err != nil {
+	if _, _, err := peer.Handshake(conn, tf.InfoHash, [20]byte{3}); err != nil {
 		t.Fatal(err)
 	}
 	if err := peer.WriteMessage(conn, &peer.Message{ID: peer.MsgBitfield, Payload: []byte{0x80}}); err != nil {
@@ -198,7 +198,7 @@ func TestInboundPeerReceivesBitfieldFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := peer.Handshake(conn, tf.InfoHash, [20]byte{3}); err != nil {
+	if _, _, err := peer.Handshake(conn, tf.InfoHash, [20]byte{3}); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
@@ -206,7 +206,9 @@ func TestInboundPeerReceivesBitfieldFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msg.ID != peer.MsgBitfield || len(msg.Payload) != 1 || msg.Payload[0] != 0x80 {
-		t.Fatalf("first message = %+v, want bitfield 0x80", msg)
+	// peer.Handshake negotiates Fast, and we hold every piece: BEP 6
+	// replaces the full bitfield with HaveAll.
+	if msg.ID != peer.MsgHaveAll {
+		t.Fatalf("first message = %+v, want HaveAll", msg)
 	}
 }

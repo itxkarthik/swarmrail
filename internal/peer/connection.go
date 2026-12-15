@@ -48,6 +48,7 @@ type PeerConnection struct {
 	amChoking    atomic.Bool // BEP 3 am_choking: we refuse the remote's requests
 	peerInterest atomic.Bool // BEP 3 peer_interested: the remote wants our data
 	bitfield     []bool      // pieces the remote has
+	allowed      []int       // BEP 6 Allowed Fast pieces; guarded by bitfieldMu
 	// sendQueue holds messages for the writer in order. Send never blocks
 	// the caller; past maxSendQueue the peer is disconnected instead. sendReady has a
 	// buffer of one and wakes the writer.
@@ -62,6 +63,11 @@ type PeerConnection struct {
 	cancel       context.CancelFunc
 	closeOnce    sync.Once
 	direction    Direction
+	extended     bool                                 // BEP 10 on both sides; set before Start
+	fast         bool                                 // BEP 6 on both sides; set before Start
+	onExtended   func(*PeerConnection, uint8, []byte) // set before Start
+	extMu        sync.RWMutex
+	remoteExt    ExtHandshake // latest from the remote; guarded by extMu
 	uploaded     atomic.Uint64
 	totalPieces  int
 	pieceLength  int64
@@ -75,7 +81,8 @@ type PeerConnection struct {
 
 	// advertised is the bitfield payload written as the first message, or
 	// nil. It is set before the goroutines start and never changes.
-	advertised []byte
+	advertised    []byte
+	advertisedAll bool // first message was HaveAll (BEP 6)
 
 	// eventsMu guards the owner attachment. readerDone is set when the
 	// reader exits, after which no owner can attach.
@@ -174,8 +181,12 @@ func (pc *PeerConnection) owner() (chan<- Event, <-chan struct{}) {
 // as BEP 3 requires, it is the first message after the handshake. Pass nil
 // when we have no pieces: an all-zero bitfield is optional.
 func (pc *PeerConnection) Start(first *Message) {
-	if first != nil && first.ID == MsgBitfield {
+	switch {
+	case first == nil:
+	case first.ID == MsgBitfield:
 		pc.advertised = first.Payload
+	case first.ID == MsgHaveAll:
+		pc.advertisedAll = true
 	}
 	go pc.reader()
 	go pc.writer(first)
@@ -196,7 +207,10 @@ func (pc *PeerConnection) reader() {
 			}
 		}
 	}()
-	seenMessage := false
+	// BEP 3/BEP 6: one availability message (Bitfield, HaveAll or
+	// HaveNone), before any other message. Extended messages may come
+	// first: clients often send their extension handshake before it.
+	seenAvailability, seenOther := false, false
 	// One buffered reader per connection: most frames arrive in a few
 	// syscalls instead of two each. The read deadline still applies to conn.
 	in := bufio.NewReaderSize(pc.conn, 64<<10)
@@ -216,11 +230,20 @@ func (pc *PeerConnection) reader() {
 		if err := ValidateMessage(msg, totalPieces); err != nil {
 			return
 		}
-		// BEP 3: bitfield is only ever sent as the first message.
-		if msg.ID == MsgBitfield && seenMessage {
+		switch msg.ID {
+		case MsgBitfield, MsgHaveAll, MsgHaveNone:
+			if seenAvailability || seenOther {
+				return
+			}
+			seenAvailability = true
+		case MsgExtended:
+		default:
+			seenOther = true
+		}
+		// BEP 6: Fast messages from a peer that did not negotiate it.
+		if msg.ID >= MsgSuggest && msg.ID <= MsgAllowedFast && !pc.Fast() {
 			return
 		}
-		seenMessage = true
 
 		// Fold protocol state into the connection here and forward only the
 		// messages a download worker consumes. Anything else on the incoming
@@ -240,19 +263,26 @@ func (pc *PeerConnection) reader() {
 				Begin:  int(binary.BigEndian.Uint32(msg.Payload[4:8])),
 				Length: int(binary.BigEndian.Uint32(msg.Payload[8:12])),
 			}
-			// BEP 3: requests from a peer we choke are discarded.
+			// BEP 3: requests from a peer we choke are discarded; BEP 6
+			// rejects them instead.
 			if pc.AmChoking() || !ValidateRequest(work, totalPieces, pieceLength, totalLength) {
+				pc.reject(work)
 				continue
 			}
 			if !pc.queueUpload(work) {
 				return // flooding: more than maxUploadQueue outstanding
 			}
 		case MsgCancel:
-			pc.cancelUpload(PieceWork{
+			work := PieceWork{
 				Index:  int(binary.BigEndian.Uint32(msg.Payload[0:4])),
 				Begin:  int(binary.BigEndian.Uint32(msg.Payload[4:8])),
 				Length: int(binary.BigEndian.Uint32(msg.Payload[8:12])),
-			})
+			}
+			// BEP 6: a cancelled request still gets a Piece or a Reject. One
+			// already being read goes out as the Piece.
+			if pc.cancelUpload(work) {
+				pc.reject(work)
+			}
 		case MsgInterested:
 			pc.peerInterest.Store(true) // the owner's choker decides when to unchoke
 		case MsgNotInterested:
@@ -262,10 +292,28 @@ func (pc *PeerConnection) reader() {
 			pc.signalStateChange()
 		case MsgHave:
 			pc.MarkPieceAvailable(binary.BigEndian.Uint32(msg.Payload))
+		case MsgAllowedFast:
+			pc.allowFast(int(binary.BigEndian.Uint32(msg.Payload)))
+		case MsgExtended:
+			if !pc.extended || !pc.handleExtended(msg.Payload) {
+				return // BEP 10 not negotiated, or a malformed handshake
+			}
+		case MsgHaveAll:
+			all := make([]bool, totalPieces)
+			for i := range all {
+				all[i] = true
+			}
+			pc.SetBitfield(all)
+			pc.signalStateChange()
+			// The owner handles it as the equivalent bitfield.
+			msg = &Message{ID: MsgBitfield, Payload: BuildBitfieldBytes(all)}
 		}
-		// Upload traffic (Request, Cancel) and extension messages stay here:
-		// a request flood must not clog the owner's shared channel.
-		if msg.ID == MsgRequest || msg.ID == MsgCancel || msg.ID > MsgCancel {
+		// Upload traffic (Request, Cancel), HaveNone, Suggest, extension and
+		// unknown messages stay here: a request flood must not clog the
+		// owner's shared channel.
+		switch msg.ID {
+		case MsgChoke, MsgUnchoke, MsgInterested, MsgNotInterested, MsgHave, MsgBitfield, MsgPiece, MsgReject, MsgAllowedFast:
+		default:
 			continue
 		}
 		if events, done := pc.owner(); events != nil {
@@ -281,19 +329,31 @@ func (pc *PeerConnection) reader() {
 
 // SetChoking chokes or unchokes the remote. Choke or Unchoke is sent only
 // when the state changes, and choking discards the queued upload requests,
-// as BEP 3 allows.
+// as BEP 3 allows; with Fast, each is answered with a Reject.
 func (pc *PeerConnection) SetChoking(choking bool) {
 	if !pc.amChoking.CompareAndSwap(!choking, choking) {
 		return
 	}
-	id := MsgUnchoke
-	if choking {
-		id = MsgChoke
-		pc.uploadMu.Lock()
-		pc.uploads = nil
-		pc.uploadMu.Unlock()
+	if !choking {
+		pc.Send(&Message{ID: MsgUnchoke})
+		return
 	}
-	pc.Send(&Message{ID: id})
+	pc.uploadMu.Lock()
+	dropped := pc.uploads
+	pc.uploads = nil
+	pc.uploadMu.Unlock()
+	pc.Send(&Message{ID: MsgChoke})
+	for _, w := range dropped {
+		pc.reject(w) // BEP 6: every discarded request is rejected
+	}
+}
+
+// reject answers w with a Reject when Fast is on; without it, discarded
+// requests go unanswered (BEP 3).
+func (pc *PeerConnection) reject(w PieceWork) {
+	if pc.fast {
+		pc.Send(BuildReject(w))
+	}
 }
 
 // PeerInterested reports whether the remote last told us it is interested.
@@ -317,10 +377,14 @@ func (pc *PeerConnection) queueUpload(work PieceWork) bool {
 	return true
 }
 
-func (pc *PeerConnection) cancelUpload(work PieceWork) {
+// cancelUpload removes queued requests equal to work and reports whether
+// there were any.
+func (pc *PeerConnection) cancelUpload(work PieceWork) bool {
 	pc.uploadMu.Lock()
 	defer pc.uploadMu.Unlock()
+	n := len(pc.uploads)
 	pc.uploads = slices.DeleteFunc(pc.uploads, func(w PieceWork) bool { return w == work })
+	return len(pc.uploads) < n
 }
 
 func (pc *PeerConnection) popUpload() (PieceWork, bool) {
@@ -358,6 +422,7 @@ func (pc *PeerConnection) uploader() {
 			data, ok := pc.pieceData(work)
 			// A choke while the block was being read discards it too.
 			if !ok || len(data) == 0 || pc.AmChoking() {
+				pc.reject(work)
 				continue
 			}
 			select {
@@ -445,9 +510,12 @@ func (pc *PeerConnection) SetInterested(interested bool) {
 	pc.Send(&Message{ID: id})
 }
 
-// AdvertisedHas reports whether the bitfield sent as the first message
+// AdvertisedHas reports whether the first message (a bitfield or HaveAll)
 // included piece index.
 func (pc *PeerConnection) AdvertisedHas(index int) bool {
+	if pc.advertisedAll {
+		return index >= 0
+	}
 	byteIndex := index / 8
 	return index >= 0 && byteIndex < len(pc.advertised) && pc.advertised[byteIndex]&(0x80>>(index%8)) != 0
 }
@@ -493,8 +561,14 @@ func (pc *PeerConnection) writer(first *Message) {
 			}
 
 		case msg := <-pc.pieces:
-			// A choke after the block was queued discards it.
+			// A choke after the block was queued discards it; with Fast it
+			// still needs an answer.
 			if pc.AmChoking() {
+				pc.reject(PieceWork{
+					Index:  int(binary.BigEndian.Uint32(msg.Payload[0:4])),
+					Begin:  int(binary.BigEndian.Uint32(msg.Payload[4:8])),
+					Length: len(msg.Payload) - 8,
+				})
 				continue
 			}
 			if err := write(msg); err != nil {
@@ -592,6 +666,39 @@ func (pc *PeerConnection) torrentMetadata() (int, int64, int64) {
 	defer pc.metadataMu.RUnlock()
 	return pc.totalPieces, pc.pieceLength, pc.totalLength
 }
+
+// maxAllowedFast caps the Allowed Fast set kept per peer; BEP 6 suggests 10.
+const maxAllowedFast = 64
+
+// allowFast records piece i as Allowed Fast unless it is already there or
+// the set is full. ValidateMessage has checked the range.
+func (pc *PeerConnection) allowFast(i int) {
+	pc.bitfieldMu.Lock()
+	defer pc.bitfieldMu.Unlock()
+	if len(pc.allowed) < maxAllowedFast && !slices.Contains(pc.allowed, i) {
+		pc.allowed = append(pc.allowed, i)
+	}
+}
+
+// AllowedFast returns the pieces the remote lets us request while it chokes
+// us (BEP 6), at most maxAllowedFast.
+func (pc *PeerConnection) AllowedFast() []int {
+	pc.bitfieldMu.RLock()
+	defer pc.bitfieldMu.RUnlock()
+	return slices.Clone(pc.allowed)
+}
+
+// SetExtensions records the remote's reserved bytes. We always set both
+// bits, so the remote's bits alone decide. Call it before Start.
+func (pc *PeerConnection) SetExtensions(r Reserved) {
+	pc.extended, pc.fast = r.Extended(), r.Fast()
+}
+
+// Extended reports whether both sides support BEP 10.
+func (pc *PeerConnection) Extended() bool { return pc.extended }
+
+// Fast reports whether both sides support the BEP 6 Fast extension.
+func (pc *PeerConnection) Fast() bool { return pc.fast }
 
 func (pc *PeerConnection) Direction() Direction  { return pc.direction }
 func (pc *PeerConnection) PeerID() PeerID        { return pc.peerID }

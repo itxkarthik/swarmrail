@@ -531,3 +531,21 @@ func TestWebseedGetsBlocksFromSnubbedPeer(t *testing.T) {
 	}
 	waitDownload(t, done, dir, tf, payload) // the peer never answers
 }
+
+func TestBitfieldMessageFast(t *testing.T) {
+	m := NewManager(&torrent.TorrentFile{Name: "f", Length: 3, PieceLength: 1, PieceHashes: make([][20]byte, 3)}, nil)
+	if msg := m.BitfieldMessage(false); msg != nil {
+		t.Fatalf("no pieces, no Fast: got %v, want nil", msg.ID)
+	}
+	check := func(want peer.MessageID) {
+		t.Helper()
+		if msg := m.BitfieldMessage(true); msg == nil || msg.ID != want {
+			t.Fatalf("BitfieldMessage(true) = %v, want message %d", msg, want)
+		}
+	}
+	check(peer.MsgHaveNone)
+	m.SetCompleted([]bool{true, false, false})
+	check(peer.MsgBitfield)
+	m.SetCompleted([]bool{true, true, true})
+	check(peer.MsgHaveAll)
+}

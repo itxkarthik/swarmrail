@@ -52,6 +52,31 @@ type loopPeer struct {
 	sent        uint64    // pc.UploadedBytes() at the last tick
 	connectedAt time.Time
 	snubbed     bool
+	allowed     []int // BEP 6 Allowed Fast pieces, from pc.AllowedFast
+	rejects     int   // Rejects while unchoked since it last served a block or unchoked us
+	limit       int   // requests it holds at most, learned from its Rejects; 0 = unknown
+}
+
+// maxRejectStreak is how many requests in a row a peer that unchokes us may
+// reject without serving one before we drop it: it is no use to us, and
+// every Reject grows the set of blocks the picker must skip for it. Rejects
+// while it chokes us are BEP 6 bookkeeping and do not count. It is above
+// maxQueue so one full queue rejected by a short-queued peer never trips it.
+var maxRejectStreak = 2 * maxQueue
+
+// lowerLimit returns a peer's request limit after a Reject with outstanding
+// requests left, and whether the Reject meant a full queue. Only a pipeline
+// at least half full (of the known limit, else of our queue) says so; a lone
+// refused block, such as a piece it cannot read, leaves the limit as it was.
+func lowerLimit(limit, queue, outstanding int) (int, bool) {
+	window := queue
+	if limit > 0 {
+		window = limit
+	}
+	if outstanding == 0 || 2*outstanding < window {
+		return limit, false
+	}
+	return outstanding, true
 }
 
 type pieceDone struct {
@@ -252,6 +277,7 @@ func (l *loop) attach(p *peer.PeerConnection) {
 		queue:       initialQueue,
 		connectedAt: now,
 		lastBlock:   now,
+		allowed:     p.AllowedFast(), // may have arrived before we attached
 	}
 	l.nextKey++
 	l.peers[p] = lp
@@ -281,12 +307,44 @@ func (l *loop) handle(ev peer.Event) {
 	}
 	switch ev.Msg.ID {
 	case peer.MsgChoke:
-		// BEP 3: a choke discards every outstanding request.
 		lp.choked = true
-		l.pk.PeerChoked(lp.key)
+		// BEP 6 keeps requests valid until served or rejected; a Reject or
+		// the snub timeout restarts a paroled piece, as for any request.
+		if !lp.pc.Fast() {
+			// BEP 3: a choke discards every outstanding request.
+			l.pk.PeerChoked(lp.key)
+		}
 		l.refill()
+	case peer.MsgReject:
+		blk := Block{
+			Piece:  int(binary.BigEndian.Uint32(ev.Msg.Payload[0:4])),
+			Begin:  int(binary.BigEndian.Uint32(ev.Msg.Payload[4:8])),
+			Length: int(binary.BigEndian.Uint32(ev.Msg.Payload[8:12])),
+		}
+		if _, ok := l.pk.outstanding[lp.key][blk]; ok {
+			full := false
+			if !lp.choked {
+				lp.rejects++
+				lp.limit, full = lowerLimit(lp.limit, lp.queue, l.pk.outstandingCount(lp.key)-1)
+			}
+			if full {
+				l.pk.Release(lp.key, []Block{blk}) // no room, not a refusal: ask again later
+			} else {
+				l.pk.Rejected(lp.key, blk)
+			}
+			if lp.rejects >= maxRejectStreak {
+				lp.pc.Close() // the loop sees it go like any disconnect
+				return
+			}
+			l.refill()
+		}
+	case peer.MsgAllowedFast:
+		lp.allowed = lp.pc.AllowedFast()
+		l.fill(lp)
 	case peer.MsgUnchoke:
 		lp.choked = false
+		lp.rejects, lp.limit = 0, 0
+		l.pk.ClearRejected(lp.key)
 		l.fill(lp)
 	case peer.MsgInterested:
 		l.fillSlot(lp)
@@ -314,6 +372,10 @@ func (l *loop) handle(ev peer.Event) {
 			lp.got += uint64(blk.Length)
 			lp.lastBlock = time.Now()
 			lp.snubbed = false
+			lp.rejects = 0
+			if lp.limit > 0 {
+				lp.limit++ // probe for room; the next Reject lowers it again
+			}
 		}
 		l.fill(lp)
 	}
@@ -364,11 +426,21 @@ func cancelMessage(b Block) *peer.Message {
 
 // fill tops up lp's requests to its queue target.
 func (l *loop) fill(lp *loopPeer) {
-	if lp.choked || l.inStore >= maxStoring {
+	if (lp.choked && len(lp.allowed) == 0) || l.inStore >= maxStoring {
 		return
 	}
+	want := lp.queue
+	if lp.limit > 0 {
+		want = min(want, lp.limit)
+	}
 	outstanding := l.pk.outstandingCount(lp.key)
-	blocks := l.pk.Next(lp.key, lp.queue-outstanding)
+	want -= outstanding
+	var blocks []Block
+	if lp.choked {
+		blocks = l.pk.NextIn(lp.key, want, lp.allowed)
+	} else {
+		blocks = l.pk.Next(lp.key, want)
+	}
 	for _, b := range blocks {
 		lp.pc.Send(peer.BuildRequest(b.Piece, b.Begin, b.Length))
 	}
@@ -518,6 +590,15 @@ func (l *loop) tick(now time.Time, every time.Duration) {
 	}
 	if freed {
 		l.refill()
+		return
+	}
+	if l.seeding() {
+		return // nothing left to ask anyone for
+	}
+	for _, lp := range l.peers {
+		if l.pk.outstandingCount(lp.key) == 0 {
+			l.fill(lp) // idle: rejections may have expired
+		}
 	}
 }
 
