@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/client"
+	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
 
 	"charm.land/bubbles/v2/help"
@@ -195,7 +196,7 @@ func (m *Model) refreshSources(width int) {
 		case "outbound":
 			kind = "peer/out"
 		}
-		rows = append(rows, table.Row{kind, source.Endpoint, source.State})
+		rows = append(rows, table.Row{kind, torrent.Printable(source.Endpoint), source.State})
 	}
 	if len(rows) == 0 {
 		rows = append(rows, table.Row{"—", "Waiting for sources", "idle"})
@@ -254,7 +255,7 @@ func (m Model) View() tea.View {
 	case !m.ready:
 		content = m.status()
 	case s.State == client.StateDone && s.Err != nil:
-		content = m.wrap(ErrorStyle.Render(fmt.Sprintf("Stopped: %v", s.Err)) + "\n\nPress q to exit")
+		content = m.wrap(ErrorStyle.Render("Stopped: "+torrent.Printable(s.Err.Error())) + "\n\nPress q to exit")
 	case s.State == client.StateDone:
 		content = m.wrap(lipgloss.NewStyle().Foreground(green).Bold(true).Render("Finished  "+s.Name) +
 			fmt.Sprintf("\n\nUploaded %s · ratio %.2f\n\nPress q to exit", formatBytes(s.Uploaded), ratio(s)))
@@ -322,7 +323,7 @@ func trackerLine(trackers []tracker.TrackerStatus) string {
 		line += fmt.Sprintf(" · next announce in %s", wait.Round(time.Second))
 	}
 	if lastErr != nil {
-		line += " · " + lastErr.Error()
+		line += " · " + torrent.Printable(lastErr.Error()) // tracker text is untrusted
 	}
 	return line
 }

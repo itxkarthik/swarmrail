@@ -1,0 +1,174 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/itxkarthik/swarmrail/internal/magnet"
+	"github.com/itxkarthik/swarmrail/internal/metadata"
+	"github.com/itxkarthik/swarmrail/internal/peer"
+	"github.com/itxkarthik/swarmrail/internal/session"
+	"github.com/itxkarthik/swarmrail/internal/torrent"
+	"github.com/itxkarthik/swarmrail/internal/tracker"
+)
+
+// provisionalLeft is the "left" we announce while the size is unknown: not
+// download progress, only non-zero so trackers don't treat us as a seed and
+// withhold seeds.
+const provisionalLeft = 16384
+
+// magnetFetchTimeout bounds the metadata fetch; 0 = metadata's default.
+var magnetFetchTimeout time.Duration
+
+var errNoSources = errors.New("cannot fetch magnet metadata: no trackers or peers in the link, and DHT is not supported yet")
+
+// CachePath is where OpenMagnet keeps a magnet's metadata as a .torrent.
+func CachePath(dir string, ih torrent.InfoHash) string {
+	return filepath.Join(dir, ih.String()+".torrent")
+}
+
+// OpenMagnet returns the link's torrent: from the cached .torrent in
+// cfg.OutputDir if it is valid, else fetched from the link's peers and
+// trackers and then cached. The link's trackers and webseeds, where it has
+// any, replace the cached ones. progress, if not nil, hears how many peers
+// have been tried; it may be called concurrently.
+func OpenMagnet(ctx context.Context, link magnet.Link, cfg Config, progress func(tried int)) (*torrent.TorrentFile, error) {
+	dir := cfg.OutputDir
+	if dir == "" {
+		dir = "."
+	}
+	log := cfg.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	path := CachePath(dir, link.InfoHash)
+	if data, err := os.ReadFile(path); err == nil {
+		tf, err := torrent.Parse(data)
+		if err == nil && tf.InfoHash == link.InfoHash {
+			applyLink(tf, link)
+			return tf, nil
+		}
+		log.Warn("ignoring cached metadata that does not match the magnet link", "path", path, "err", err)
+	}
+	if len(link.Trackers) == 0 && len(link.Peers) == 0 {
+		return nil, errNoSources
+	}
+	info, err := fetchMetadata(ctx, link, cfg.Port, progress)
+	if err != nil {
+		return nil, err
+	}
+	tf, err := torrent.ParseInfo(info)
+	if err != nil {
+		return nil, err // hashes right but invalid: nothing to download
+	}
+	applyLink(tf, link)
+	if err := writeCache(path, tf); err != nil {
+		log.Warn("could not cache the magnet's metadata", "path", path, "err", err)
+	}
+	return tf, nil
+}
+
+// fetchMetadata runs the trackers and the fetcher until the info dictionary
+// arrives or ctx ends, then tells the trackers we stopped.
+func fetchMetadata(ctx context.Context, link magnet.Link, port int, progress func(int)) ([]byte, error) {
+	if port == 0 {
+		// -port 0: no listener exists yet, and many trackers refuse port 0.
+		// Borrow a free port to announce. shortcut: nothing listens on any
+		// port during the fetch (as with a fixed -port); peers reach us
+		// once the download starts.
+		ln, err := net.Listen("tcp", ":0")
+		if err != nil {
+			return nil, fmt.Errorf("choosing a port to announce: %w", err)
+		}
+		port = ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+	}
+	book := session.NewAddrBook(time.Now)
+	book.Add(link.Peers)
+	peerID := peer.GeneratePeerID()
+	tiers := make([][]string, 0, len(link.Trackers))
+	for _, tr := range link.Trackers {
+		tiers = append(tiers, []string{tr})
+	}
+	ann := tracker.NewAnnouncer(tracker.AnnouncerConfig{
+		Tiers: tiers,
+		Request: func(ev tracker.AnnounceEvent) tracker.AnnounceRequest {
+			return tracker.AnnounceRequest{InfoHash: link.InfoHash, PeerID: peerID, Port: uint16(port), Left: provisionalLeft, Event: ev}
+		},
+		Peers: func(addrs []netip.AddrPort) { book.Add(addrs) },
+	})
+	annCtx, stopAnn := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { ann.Run(annCtx) })
+	info, err := metadata.Fetch(ctx, metadata.Config{
+		InfoHash: link.InfoHash,
+		Book:     book,
+		Dial: func(ctx context.Context, ap netip.AddrPort) (net.Conn, peer.Reserved, error) {
+			conn, _, r, err := peer.DialHandshake(ctx, link.InfoHash, ap, peerID)
+			return conn, r, err
+		},
+		Timeout:  magnetFetchTimeout,
+		Progress: progress,
+	})
+	stopAnn()
+	wg.Wait()
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trackerEventTimeout)
+	defer cancel()
+	ann.Event(stopCtx, tracker.EventStopped)
+	return info, err
+}
+
+// applyLink gives tf the link's trackers (one tier each) and webseeds,
+// where the link has any.
+func applyLink(tf *torrent.TorrentFile, link magnet.Link) {
+	if len(link.Trackers) > 0 {
+		tf.Announce = link.Trackers[0]
+		tf.AnnounceTiers = nil
+		for _, tr := range link.Trackers {
+			tf.AnnounceTiers = append(tf.AnnounceTiers, []string{tr})
+		}
+	}
+	if len(link.WebSeeds) > 0 {
+		tf.URLList = link.WebSeeds
+	}
+}
+
+// writeCache writes tf to path atomically: a reader sees the old file or
+// the whole new one, and a failure leaves no temporary file behind.
+func writeCache(path string, tf *torrent.TorrentFile) (err error) {
+	raw, err := torrent.MarshalMetainfo(tf)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".swarmrail-*.torrent")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+	if _, err = f.Write(raw); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}

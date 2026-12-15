@@ -47,6 +47,9 @@ jobs:
             bencode:FuzzDecode \
             torrent:FuzzParse \
             peer:FuzzReadMessage \
+            peer:FuzzParseExtHandshake \
+            magnet:FuzzParse \
+            metadata:FuzzDecodeMsg \
             tracker:FuzzParseHTTPResponse \
             tracker:FuzzParseUDPAnnounce; do
             pkg="${target%%:*}"

@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/client"
+	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tui"
 )
@@ -36,7 +40,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	fs.DurationVar(&o.cfg.SeedTime, "seed-time", 0, "stop seeding after this long, e.g. 2h (0 = no limit)")
 	fs.BoolVar(&o.cfg.NoSeed, "no-seed", false, "exit as soon as the download completes")
 	fs.Usage = func() {
-		fmt.Fprintln(out, "Usage: swarmrail [flags] <torrent-file>\n\nSeeds after downloading until Ctrl-C or a -seed-* limit.\n\nFlags:")
+		fmt.Fprintln(out, "Usage: swarmrail [flags] <torrent-file|magnet-link>\n\nSeeds after downloading until Ctrl-C or a -seed-* limit.\n\nFlags:")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -68,17 +72,6 @@ func run() (err error) {
 	ctx, stop := signalNotifyContext(context.Background())
 	defer stop()
 
-	data, err := os.ReadFile(o.torrentPath)
-	if err != nil {
-		return fmt.Errorf("reading torrent file: %w", err)
-	}
-	tf, err := torrent.Parse(data)
-	if err != nil {
-		return fmt.Errorf("parsing torrent file: %w", err)
-	}
-	if len(tf.AnnounceTiers) == 0 && len(tf.URLList) == 0 && len(tf.HTTPSeeds) == 0 {
-		return fmt.Errorf("torrent has no tracker announce URL or webseed URL")
-	}
 	tty := isTerminal(os.Stderr)
 	if !o.tui {
 		var w io.Writer = os.Stderr
@@ -87,7 +80,15 @@ func run() (err error) {
 		}
 		o.cfg.Logger = slog.New(slog.NewTextHandler(w, nil))
 	}
-	fmt.Fprintf(os.Stderr, "Opening %s: checking any data already on disk (Ctrl-C stops)...\n", tf.Name)
+	tf, peers, err := loadTorrent(ctx, o.torrentPath, o.cfg, os.Stderr, tty)
+	if err != nil {
+		if ctx.Err() != nil { // Ctrl-C while fetching metadata: a clean stop
+			return nil
+		}
+		return err
+	}
+	o.cfg.Peers = peers
+	fmt.Fprintf(os.Stderr, "Opening %s: checking any data already on disk (Ctrl-C stops)...\n", torrent.Printable(tf.Name))
 	t, err := client.New(ctx, tf, o.cfg)
 	if err != nil {
 		if ctx.Err() != nil { // Ctrl-C during the check: a clean stop, as later on
@@ -108,7 +109,7 @@ func run() (err error) {
 
 	t.Start(ctx)
 	s := t.Stats()
-	fmt.Printf("%s: %d/%d pieces on disk, listening on port %d\n", tf.Name, s.PiecesDone, s.PiecesTotal, s.Port)
+	fmt.Printf("%s: %d/%d pieces on disk, listening on port %d\n", torrent.Printable(tf.Name), s.PiecesDone, s.PiecesTotal, s.Port)
 	done := make(chan error, 1)
 	go func() { done <- t.Wait() }()
 	tick := time.NewTicker(time.Second)
@@ -125,6 +126,67 @@ func run() (err error) {
 			prev = s
 		}
 	}
+}
+
+// loadTorrent reads a .torrent file, or for a magnet link opens its cached
+// metadata or fetches it, reporting progress to out. peers are the link's
+// x.pe addresses.
+func loadTorrent(ctx context.Context, arg string, cfg client.Config, out io.Writer, tty bool) (_ *torrent.TorrentFile, peers []netip.AddrPort, _ error) {
+	if !strings.HasPrefix(arg, "magnet:") {
+		data, err := os.ReadFile(arg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading torrent file: %w", err)
+		}
+		tf, err := torrent.Parse(data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parsing torrent file: %w", err)
+		}
+		if !hasSources(tf, nil) {
+			return nil, nil, errNoSources
+		}
+		return tf, nil, nil
+	}
+	link, err := magnet.Parse(arg)
+	if err != nil {
+		return nil, nil, err
+	}
+	name := torrent.Printable(link.Name)
+	if name == "" {
+		name = link.InfoHash.String()
+	}
+	var mu sync.Mutex
+	shown := 0
+	progress := func(tried int) { // workers call this concurrently
+		mu.Lock()
+		defer mu.Unlock()
+		if tried <= shown {
+			return
+		}
+		shown = tried
+		line := fmt.Sprintf("Fetching metadata for %s: %d peers tried", name, tried)
+		if tty {
+			fmt.Fprint(out, "\r"+line+"\x1b[K")
+		} else {
+			fmt.Fprintln(out, line)
+		}
+	}
+	tf, err := client.OpenMagnet(ctx, link, cfg, progress)
+	mu.Lock()
+	if tty && shown > 0 {
+		fmt.Fprintln(out)
+	}
+	mu.Unlock()
+	if err == nil && !hasSources(tf, link.Peers) { // cached metadata without trackers
+		return nil, nil, errNoSources
+	}
+	return tf, link.Peers, err
+}
+
+var errNoSources = errors.New("torrent has no tracker announce URL or webseed URL")
+
+// hasSources reports whether a download of tf can find any peer or data.
+func hasSources(tf *torrent.TorrentFile, peers []netip.AddrPort) bool {
+	return len(tf.AnnounceTiers) > 0 || len(tf.URLList) > 0 || len(tf.HTTPSeeds) > 0 || len(peers) > 0
 }
 
 // statusOutput is what to write each second for s. On a terminal it
@@ -214,7 +276,13 @@ func main() {
 		case errors.Is(err, errUsage):
 			os.Exit(2)
 		}
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		printError(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// printError writes err for the user. Errors can quote a torrent's name,
+// which is untrusted, so control characters are replaced.
+func printError(w io.Writer, err error) {
+	fmt.Fprintf(w, "Error: %s\n", torrent.Printable(err.Error()))
 }
