@@ -71,14 +71,17 @@ func TestAnnounceUDPBothFamilies(t *testing.T) {
 func TestAnnounceHTTPBothFamilies(t *testing.T) {
 	dualLocalhost(t)
 	var hits4, hits6 atomic.Int32
+	var port4, port6 atomic.Value
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ap := netip.MustParseAddrPort(r.RemoteAddr)
 		peer := "\xc0\x00\x02\x01\x1a\xe1" // 192.0.2.1:6881
 		key := "peers"
 		if ap.Addr().Is4() || ap.Addr().Is4In6() {
 			hits4.Add(1)
+			port4.Store(r.URL.Query().Get("port"))
 		} else {
 			hits6.Add(1)
+			port6.Store(r.URL.Query().Get("port"))
 			peer, key = "\x20\x01\x0d\xb8"+string(make([]byte, 11))+"\x01\x1a\xe1", "peers6" // [2001:db8::1]:6881
 		}
 		body, _ := bencode.Marshal(map[string]any{"interval": 1800, key: peer})
@@ -103,12 +106,16 @@ func TestAnnounceHTTPBothFamilies(t *testing.T) {
 		}
 		break
 	}
-	resp, err := announceOne(context.Background(), fmt.Sprintf("http://localhost:%d/announce", port), AnnounceRequest{Port: 6881})
+	// The router mapped 6881 to 51413 for IPv4; IPv6 has no NAT.
+	resp, err := announceOne(context.Background(), fmt.Sprintf("http://localhost:%d/announce", port), AnnounceRequest{Port: 51413, Port6: 6881})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hits4.Load() != 1 || hits6.Load() != 1 {
 		t.Fatalf("announces: IPv4 %d, IPv6 %d; want one each", hits4.Load(), hits6.Load())
+	}
+	if port4.Load() != "51413" || port6.Load() != "6881" {
+		t.Fatalf("ports announced: IPv4 %v, IPv6 %v; want 51413 and 6881", port4.Load(), port6.Load())
 	}
 	if len(resp.Peers) != 2 {
 		t.Fatalf("peers = %v, want one from each family", resp.Peers)
@@ -225,5 +232,13 @@ func TestAnnounceSilentFamilyDoesNotStall(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("announce took %v waiting on the silent family", took)
+	}
+}
+
+// One lost datagram on the slower family is retransmitted within the grace,
+// so the tracker still learns both our addresses.
+func TestFamilyGraceCoversOneRetransmit(t *testing.T) {
+	if familyGrace <= udpBaseTimeout || familyGrace >= defaultAnnounceTimeout {
+		t.Fatalf("familyGrace %v: want above one retransmit (%v) and below the announce timeout (%v)", familyGrace, udpBaseTimeout, defaultAnnounceTimeout)
 	}
 }

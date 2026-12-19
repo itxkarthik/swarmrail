@@ -39,6 +39,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	fs.Float64Var(&o.cfg.SeedRatio, "seed-ratio", 0, "stop seeding once uploaded reaches this multiple of the torrent size (0 = no limit)")
 	fs.DurationVar(&o.cfg.SeedTime, "seed-time", 0, "stop seeding after this long, e.g. 2h (0 = no limit)")
 	fs.BoolVar(&o.cfg.NoSeed, "no-seed", false, "exit as soon as the download completes")
+	noPortMap := fs.Bool("no-portmap", false, "do not open the listen port on the router (PCP, NAT-PMP, UPnP)")
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: swarmrail [flags] <torrent-file|magnet-link>\n\nSeeds after downloading until Ctrl-C or a -seed-* limit.\n\nFlags:")
 		fs.PrintDefaults()
@@ -60,6 +61,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	case o.cfg.SeedTime < 0:
 		return o, fmt.Errorf("-seed-time must not be negative, got %v", o.cfg.SeedTime)
 	}
+	o.cfg.PortMap = !*noPortMap
 	o.torrentPath = fs.Arg(0)
 	return o, nil
 }
