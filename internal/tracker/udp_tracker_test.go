@@ -110,7 +110,11 @@ func (f *fakeUDPTracker) serve() {
 
 func udpAnnounce(t *testing.T, f *fakeUDPTracker, baseTimeout time.Duration) (AnnounceResponse, error) {
 	t.Helper()
-	addr, err := resolveUDPAddrContext(context.Background(), f.hostPort())
+	family := "ip4"
+	if f.ipv6 {
+		family = "ip6"
+	}
+	addr, err := resolveUDPAddr(context.Background(), family, f.hostPort())
 	if err != nil {
 		t.Fatal(err)
 	}

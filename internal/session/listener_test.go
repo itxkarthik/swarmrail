@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -210,5 +211,44 @@ func TestInboundPeerReceivesBitfieldFirst(t *testing.T) {
 	// replaces the full bitfield with HaveAll.
 	if msg.ID != peer.MsgHaveAll {
 		t.Fatalf("first message = %+v, want HaveAll", msg)
+	}
+}
+
+// The client listens on ":port": one socket takes peers of both families
+// (BEP 7), so IPv6 peers can reach us as well as IPv4 ones.
+func TestPeerListenerAcceptsBothFamilies(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "dual", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
+	manager := piece.NewManager(tf, nil)
+	listener, err := NewPeerListener(":0", tf, [20]byte{2}, manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- listener.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	port := listener.Addr().(*net.TCPAddr).Port
+	for i, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err != nil {
+			if host == "::1" {
+				t.Skipf("no IPv6 loopback: %v", err)
+			}
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, _, err := peer.Handshake(conn, tf.InfoHash, [20]byte{byte(3 + i)}); err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for listener.Snapshot().Accepted != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := listener.Snapshot().Accepted; got != 2 {
+		t.Fatalf("accepted %d, want one IPv4 and one IPv6 peer", got)
 	}
 }

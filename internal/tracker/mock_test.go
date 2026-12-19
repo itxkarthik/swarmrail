@@ -99,7 +99,7 @@ func TestAnnounceHTTP_HTTP500(t *testing.T) {
 func announceStarted(announceURL string, infoHash, peerID [20]byte, port uint16, totalLength int64) ([]netip.AddrPort, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultAnnounceTimeout)
 	defer cancel()
-	response, err := announceHTTP(ctx, announceURL, AnnounceRequest{
+	response, err := announceHTTP(ctx, httpClients["ip4"], announceURL, AnnounceRequest{
 		InfoHash: infoHash, PeerID: peerID, Port: port, Left: uint64(totalLength), Event: EventStarted,
 	})
 	return response.Peers, err

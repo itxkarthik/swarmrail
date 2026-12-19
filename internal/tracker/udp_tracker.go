@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -233,8 +233,8 @@ func sanitizeTrackerText(b []byte) string {
 	return strconv.Quote(string(b))
 }
 
-func announceUDP(ctx context.Context, hostPort string, request AnnounceRequest) (AnnounceResponse, error) {
-	addr, err := resolveUDPAddrContext(ctx, hostPort)
+func announceUDP(ctx context.Context, family, hostPort string, request AnnounceRequest) (AnnounceResponse, error) {
+	addr, err := resolveUDPAddr(ctx, family, hostPort)
 	if err != nil {
 		return AnnounceResponse{}, fmt.Errorf("resolving UDP tracker address: %w", err)
 	}
@@ -243,16 +243,22 @@ func announceUDP(ctx context.Context, hostPort string, request AnnounceRequest) 
 		return AnnounceResponse{}, fmt.Errorf("opening UDP tracker socket: %w", err)
 	}
 	defer t.Close()
+	defer context.AfterFunc(ctx, func() { t.Close() })() // a cancel wakes a blocked read
 
 	response, err := t.announce(ctx, request)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return AnnounceResponse{}, fmt.Errorf("udp tracker: %w", err)
 	}
 	return response, nil
 }
 
-func resolveUDPAddrContext(ctx context.Context, address string) (*net.UDPAddr, error) {
-	host, portText, err := net.SplitHostPort(address)
+// resolveUDPAddr returns the tracker's first address of family ("ip4" or
+// "ip6"), or errNoFamily.
+func resolveUDPAddr(ctx context.Context, family, hostPort string) (*net.UDPAddr, error) {
+	host, portText, err := net.SplitHostPort(hostPort)
 	if err != nil {
 		return nil, err
 	}
@@ -260,24 +266,13 @@ func resolveUDPAddrContext(ctx context.Context, address string) (*net.UDPAddr, e
 	if err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid UDP tracker port %q", portText)
 	}
-
-	zone := ""
-	if zoneIndex := strings.LastIndexByte(host, '%'); zoneIndex >= 0 {
-		zone = host[zoneIndex+1:]
-		host = host[:zoneIndex]
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return &net.UDPAddr{IP: ip, Port: port, Zone: zone}, nil
-	}
-
-	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	// shortcut: UDP takes the first address, as a dead one shows only as a
+	// timeout; try the next on errUDPTimeout if trackers need it.
+	addrs, err := familyAddrs(ctx, family, host)
 	if err != nil {
 		return nil, err
 	}
-	if len(addresses) == 0 {
-		return nil, fmt.Errorf("no addresses found for %s", host)
-	}
-	return &net.UDPAddr{IP: addresses[0].IP, Port: port, Zone: addresses[0].Zone}, nil
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(addrs[0], uint16(port))), nil
 }
 
 func operationDeadline(ctx context.Context, fallback time.Duration) time.Time {

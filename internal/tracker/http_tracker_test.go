@@ -103,7 +103,7 @@ func TestHTTPAnnounceInfoHashRoundTripsThroughServer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, err := announceHTTP(context.Background(), server.URL+"/announce", AnnounceRequest{InfoHash: infoHash, PeerID: peerID, Port: 6881}); err != nil {
+	if _, err := announceHTTP(context.Background(), httpClients["ip4"], server.URL+"/announce", AnnounceRequest{InfoHash: infoHash, PeerID: peerID, Port: 6881}); err != nil {
 		t.Fatal(err)
 	}
 	if gotHash != string(infoHash[:]) {
@@ -199,7 +199,7 @@ func TestAnnounceHTTPLimitsBody(t *testing.T) {
 		w.Write([]byte("e"))
 	}))
 	defer server.Close()
-	if _, err := announceHTTP(context.Background(), server.URL, AnnounceRequest{Port: 6881}); err == nil {
+	if _, err := announceHTTP(context.Background(), httpClients["ip4"], server.URL, AnnounceRequest{Port: 6881}); err == nil {
 		t.Fatal("oversized tracker reply was accepted")
 	}
 }
@@ -215,7 +215,7 @@ func TestAnnounceHTTPSendsNumwantAndUserAgent(t *testing.T) {
 		w.Write([]byte("d5:peers0:e"))
 	}))
 	defer server.Close()
-	if _, err := announceHTTP(context.Background(), server.URL, AnnounceRequest{Port: 6881}); err != nil {
+	if _, err := announceHTTP(context.Background(), httpClients["ip4"], server.URL, AnnounceRequest{Port: 6881}); err != nil {
 		t.Fatal(err)
 	}
 }

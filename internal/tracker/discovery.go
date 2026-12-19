@@ -1,11 +1,14 @@
 package tracker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
@@ -83,12 +86,108 @@ func announceByScheme(ctx context.Context, announceURL string, request AnnounceR
 		return AnnounceResponse{}, fmt.Errorf("parsing tracker URL: %w", err)
 	}
 
+	var send func(ctx context.Context, family string) (AnnounceResponse, error)
 	switch parsed.Scheme {
 	case "http", "https":
-		return announceHTTP(ctx, announceURL, request)
+		send = func(ctx context.Context, family string) (AnnounceResponse, error) {
+			return announceHTTP(ctx, httpClients[family], announceURL, request)
+		}
 	case "udp":
-		return announceUDP(ctx, parsed.Host, request)
+		send = func(ctx context.Context, family string) (AnnounceResponse, error) {
+			return announceUDP(ctx, family, parsed.Host, request)
+		}
 	default:
 		return AnnounceResponse{}, fmt.Errorf("unsupported tracker scheme %q", parsed.Scheme)
 	}
+	// BEP 7: announce on each family the tracker has, so it learns both our
+	// addresses; many trackers only return peers of the asking family.
+	// Once one family has answered, the other gets familyGrace: a family
+	// that drops packets must not hold every announce to its timeout.
+	fctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answered := sync.OnceFunc(func() { time.AfterFunc(familyGrace, cancel) })
+	results := make([]familyResult, len(families))
+	var wg sync.WaitGroup
+	for i, family := range families {
+		wg.Go(func() {
+			results[i].resp, results[i].err = send(fctx, family)
+			if results[i].err == nil {
+				answered()
+			}
+		})
+	}
+	wg.Wait()
+	return combineFamilies(results)
+}
+
+// familyGrace is how long the other family may still take once one has
+// answered.
+var familyGrace = 2 * time.Second
+
+// families are the address families an announce goes out on, as the
+// resolver names them.
+var families = []string{"ip4", "ip6"}
+
+// errNoFamily: the tracker has no address of this family.
+var errNoFamily = errors.New("tracker has no address of this family")
+
+type familyResult struct {
+	resp AnnounceResponse
+	err  error
+}
+
+// combineFamilies merges the per-family replies: every peer, the longest
+// interval and min interval (never announce sooner than any reply asked).
+// It fails only when every family did, with the first real failure.
+func combineFamilies(results []familyResult) (AnnounceResponse, error) {
+	var out AnnounceResponse
+	ok := false
+	var failure error
+	for _, r := range results {
+		if r.err != nil {
+			if failure == nil && !errors.Is(r.err, errNoFamily) {
+				failure = r.err
+			}
+			continue
+		}
+		if !ok {
+			out, ok = r.resp, true
+			continue
+		}
+		out.Peers = MergePeers(out.Peers, r.resp.Peers)
+		out.Interval = max(out.Interval, r.resp.Interval)
+		out.MinInterval = max(out.MinInterval, r.resp.MinInterval)
+		out.TrackerID = cmp.Or(out.TrackerID, r.resp.TrackerID)
+		out.Warning = cmp.Or(out.Warning, r.resp.Warning)
+	}
+	switch {
+	case ok:
+		return out, nil
+	case failure != nil:
+		return AnnounceResponse{}, failure
+	}
+	return AnnounceResponse{}, errNoFamily
+}
+
+// familyAddrs returns host's addresses of family ("ip4" or "ip6"), or
+// errNoFamily. An IP literal is its own only address.
+func familyAddrs(ctx context.Context, family, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Unmap().Is4() != (family == "ip4") {
+			return nil, errNoFamily
+		}
+		return []netip.Addr{ip.Unmap().WithZone(ip.Zone())}, nil
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, family, host)
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound || err == nil && len(addrs) == 0 {
+		return nil, errNoFamily
+	}
+	if err != nil {
+		return nil, err
+	}
+	for i := range addrs {
+		addrs[i] = addrs[i].Unmap()
+	}
+	return addrs, nil
 }
