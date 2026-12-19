@@ -235,12 +235,12 @@ func TestSourceNeverDowngrades(t *testing.T) {
 // Peers can make up PEX addresses without end; only they are capped.
 func TestPEXAddressesCapped(t *testing.T) {
 	book, _ := newTestBook()
-	pexAddrs := make([]netip.AddrPort, maxPEXEntries+10)
+	pexAddrs := make([]netip.AddrPort, maxUnverified+10)
 	for i := range pexAddrs {
 		pexAddrs[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 6881)
 	}
-	if n := book.Add(pexAddrs, SourcePEX); n != maxPEXEntries {
-		t.Fatalf("added %d PEX addresses, want the cap %d", n, maxPEXEntries)
+	if n := book.Add(pexAddrs, SourcePEX); n != maxUnverified {
+		t.Fatalf("added %d PEX addresses, want the cap %d", n, maxUnverified)
 	}
 	tracker := netip.MustParseAddrPort("10.2.0.1:6881")
 	if n := book.Add([]netip.AddrPort{tracker}, SourceTracker); n != 1 {
@@ -252,7 +252,7 @@ func TestPEXAddressesCapped(t *testing.T) {
 // so PEX keeps finding live peers on a long run.
 func TestPEXCapEvictsFailedAddress(t *testing.T) {
 	book, _ := newTestBook()
-	pexAddrs := make([]netip.AddrPort, maxPEXEntries)
+	pexAddrs := make([]netip.AddrPort, maxUnverified)
 	for i := range pexAddrs {
 		pexAddrs[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 6881)
 	}
@@ -263,10 +263,34 @@ func TestPEXCapEvictsFailedAddress(t *testing.T) {
 	if n := book.Add([]netip.AddrPort{fresh}, SourcePEX); n != 1 {
 		t.Fatal("new PEX address refused although a failed one could go")
 	}
-	if book.Len() != maxPEXEntries {
-		t.Fatalf("book has %d entries, want %d", book.Len(), maxPEXEntries)
+	if book.Len() != maxUnverified {
+		t.Fatalf("book has %d entries, want %d", book.Len(), maxUnverified)
 	}
 	if n := book.Add([]netip.AddrPort{netip.MustParseAddrPort("10.3.0.2:6881")}, SourcePEX); n != 0 {
 		t.Fatal("added past the cap with nothing to evict")
+	}
+}
+
+// Anyone on the DHT can make up addresses too: DHT and PEX addresses
+// share one cap, and a tracker vouching for one takes it off the count.
+func TestDHTAddressesShareTheCap(t *testing.T) {
+	book, _ := newTestBook()
+	addrs := make([]netip.AddrPort, maxUnverified)
+	for i := range addrs {
+		addrs[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 6881)
+	}
+	half := maxUnverified / 2
+	book.Add(addrs[:half], SourcePEX)
+	book.Add(addrs[half:], SourceDHT)
+	extra := netip.MustParseAddrPort("10.3.0.1:6881")
+	if n := book.Add([]netip.AddrPort{extra}, SourceDHT); n != 0 {
+		t.Fatal("DHT address added past the shared cap")
+	}
+	book.Add(addrs[:1], SourceTracker) // now vouched for: frees a place
+	if n := book.Add([]netip.AddrPort{extra}, SourceDHT); n != 1 {
+		t.Fatal("no room after a tracker vouched for a capped address")
+	}
+	if n := book.Add(addrs[1:2], SourceDHT); n != 0 { // PEX and DHT: still unverified
+		t.Fatal("re-adding a known address counted as new")
 	}
 }

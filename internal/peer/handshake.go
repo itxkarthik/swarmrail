@@ -22,12 +22,18 @@ func (r Reserved) Extended() bool { return r[5]&0x10 != 0 }
 // Fast reports the BEP 6 Fast extension bit.
 func (r Reserved) Fast() bool { return r[7]&0x04 != 0 }
 
+// DHT reports the BEP 5 bit: the peer runs a DHT node and takes PORT.
+func (r Reserved) DHT() bool { return r[7]&0x01 != 0 }
+
 func buildHandshake(infoHash torrent.InfoHash, peerID PeerID) []byte {
 	buf := make([]byte, handshakeLength)
 	buf[0] = 19
 	copy(buf[1:20], []byte("BitTorrent protocol"))
 	buf[25] |= 0x10 // BEP 10
 	buf[27] |= 0x04 // BEP 6
+	// BEP 5. Set on every torrent: a PORT from a peer is ignored where we
+	// run no DHT (private torrents, -no-dht).
+	buf[27] |= 0x01
 	copy(buf[28:48], infoHash[:])
 	copy(buf[48:68], peerID[:])
 	return buf

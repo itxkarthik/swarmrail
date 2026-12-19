@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/netaddr"
 	"github.com/itxkarthik/swarmrail/internal/peer"
 )
 
@@ -41,44 +42,10 @@ func (r *Receiver) Handle(pc *peer.PeerConnection, payload []byte) {
 		return
 	}
 	from := pc.AddrPort().Addr()
-	addrs = slices.DeleteFunc(addrs, func(ap netip.AddrPort) bool { return !usable(from, ap.Addr()) })
+	addrs = slices.DeleteFunc(addrs, func(ap netip.AddrPort) bool { return !netaddr.Usable(from, ap.Addr()) })
 	if len(addrs) > 0 {
 		r.add(addrs)
 	}
-}
-
-// special are IPv4 ranges that are no public peer's address: "this
-// network", carrier-grade NAT (shared between an ISP's customers) and the
-// reserved block, broadcast included.
-var special = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-}
-
-// usable reports whether a peer at from may point us at ip. Multicast and
-// unspecified addresses are never a peer; loopback, link-local, private
-// and special addresses only make sense from a peer on the same machine,
-// link or network, and from anyone else would steer our dials at local
-// services.
-func usable(from, ip netip.Addr) bool {
-	ip, from = ip.Unmap(), from.Unmap()
-	for _, p := range special {
-		if p.Contains(ip) {
-			return p.Contains(from) && p.Bits() == 10 // only CGNAT neighbours are real peers
-		}
-	}
-	switch {
-	case ip.IsMulticast() || ip.IsUnspecified():
-		return false
-	case ip.IsPrivate():
-		return from.IsPrivate() || from.IsLoopback() || from.IsLinkLocalUnicast()
-	case ip.IsLoopback():
-		return from.IsLoopback()
-	case ip.IsLinkLocalUnicast():
-		return from.IsLinkLocalUnicast() || from.IsLoopback()
-	}
-	return true
 }
 
 func (r *Receiver) accept(pc *peer.PeerConnection) bool {
@@ -131,7 +98,7 @@ func Advertised(pc *peer.PeerConnection) (netip.AddrPort, byte, bool) {
 func visibleTo(current map[netip.AddrPort]byte, to netip.Addr) map[netip.AddrPort]byte {
 	out := make(map[netip.AddrPort]byte, len(current))
 	for ap, flags := range current {
-		if usable(to, ap.Addr()) {
+		if netaddr.Usable(to, ap.Addr()) {
 			out[ap] = flags
 		}
 	}

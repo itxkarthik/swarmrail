@@ -7,15 +7,18 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/client"
+	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tui"
@@ -24,6 +27,7 @@ import (
 type options struct {
 	torrentPath string
 	tui         bool
+	dht         bool
 	cfg         client.Config
 }
 
@@ -40,6 +44,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	fs.DurationVar(&o.cfg.SeedTime, "seed-time", 0, "stop seeding after this long, e.g. 2h (0 = no limit)")
 	fs.BoolVar(&o.cfg.NoSeed, "no-seed", false, "exit as soon as the download completes")
 	noPortMap := fs.Bool("no-portmap", false, "do not open the listen port on the router (PCP, NAT-PMP, UPnP)")
+	noDHT := fs.Bool("no-dht", false, "do not use the DHT to find peers (never used on private torrents)")
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: swarmrail [flags] <torrent-file|magnet-link>\n\nSeeds after downloading until Ctrl-C or a -seed-* limit.\n\nFlags:")
 		fs.PrintDefaults()
@@ -61,7 +66,10 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	case o.cfg.SeedTime < 0:
 		return o, fmt.Errorf("-seed-time must not be negative, got %v", o.cfg.SeedTime)
 	}
-	o.cfg.PortMap = !*noPortMap
+	o.cfg.PortMap, o.dht = !*noPortMap, !*noDHT
+	if dir, err := os.UserCacheDir(); err == nil && o.cfg.PortMap {
+		o.cfg.PortMapKey = filepath.Join(dir, "swarmrail", "pcp.key")
+	}
 	o.torrentPath = fs.Arg(0)
 	return o, nil
 }
@@ -82,12 +90,40 @@ func run() (err error) {
 		}
 		o.cfg.Logger = slog.New(slog.NewTextHandler(w, nil))
 	}
-	tf, peers, err := loadTorrent(ctx, o.torrentPath, o.cfg, os.Stderr, tty)
+	keepState := o.cfg.Port != 0 // a random port is a new DHT node each run
+	if o.cfg.Port == 0 && o.dht {
+		// One number for the listener and the DHT, so the router maps both.
+		if o.cfg.Port, err = freePort(); err != nil {
+			return err
+		}
+	}
+	// The DHT node outlives the torrent: stopped last, it saves its state.
+	var stopDHT func()
+	defer func() {
+		if stopDHT != nil {
+			stopDHT()
+		}
+	}()
+	isMagnet := strings.HasPrefix(o.torrentPath, "magnet:")
+	if o.dht && isMagnet {
+		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, keepState)
+	}
+	tf, peers, err := loadTorrent(ctx, o.torrentPath, o.cfg, o.dht, os.Stderr, tty)
 	if err != nil {
 		if ctx.Err() != nil { // Ctrl-C while fetching metadata: a clean stop
 			return nil
 		}
 		return err
+	}
+	switch {
+	case tf.Private && stopDHT != nil: // fetched as a magnet: BEP 27 says no DHT from here on
+		stopDHT()
+		o.cfg.DHT, stopDHT = nil, nil
+	case o.dht && !tf.Private && o.cfg.DHT == nil:
+		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, keepState)
+	}
+	if o.cfg.DHT == nil && !hasSources(tf, peers, false) { // the DHT it relied on did not start
+		return errNoSources
 	}
 	o.cfg.Peers = peers
 	fmt.Fprintf(os.Stderr, "Opening %s: checking any data already on disk (Ctrl-C stops)...\n", torrent.Printable(tf.Name))
@@ -130,10 +166,52 @@ func run() (err error) {
 	}
 }
 
+// startDHT runs a DHT node on cfg.Port until ctx ends or stop is called;
+// stop waits for it to save its state, when keepState. Without a node (the
+// port is taken) it logs why and returns nil.
+func startDHT(ctx context.Context, cfg client.Config, keepState bool) (_ *dht.Server, stop func()) {
+	statePath := ""
+	if dir, err := os.UserCacheDir(); err == nil && keepState {
+		// One file per port: two copies running on different ports are
+		// different nodes and must not share an ID.
+		statePath = filepath.Join(dir, "swarmrail", fmt.Sprintf("dht-%d.dat", cfg.Port))
+	}
+	d, err := dht.New(dht.Config{Port: cfg.Port, StatePath: statePath, Bootstrap: dht.DefaultBootstrap, Logger: cfg.Logger})
+	if err != nil {
+		if cfg.Logger != nil {
+			cfg.Logger.Warn("DHT off: cannot listen", "port", cfg.Port, "err", err)
+		}
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { d.Run(ctx); close(done) }()
+	return d, func() { cancel(); <-done }
+}
+
+// freePort finds a port number free for both TCP and UDP. shortcut:
+// another program may take it before we listen; -port then fails clearly.
+func freePort() (int, error) {
+	for range 20 {
+		ln, err := net.Listen("tcp", ":0")
+		if err != nil {
+			return 0, err
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		pc, err := net.ListenPacket("udp", ln.Addr().String())
+		ln.Close()
+		if err == nil {
+			pc.Close()
+			return port, nil
+		}
+	}
+	return 0, errors.New("no port free for both TCP and UDP")
+}
+
 // loadTorrent reads a .torrent file, or for a magnet link opens its cached
 // metadata or fetches it, reporting progress to out. peers are the link's
-// x.pe addresses.
-func loadTorrent(ctx context.Context, arg string, cfg client.Config, out io.Writer, tty bool) (_ *torrent.TorrentFile, peers []netip.AddrPort, _ error) {
+// x.pe addresses. With useDHT a public torrent needs no other source.
+func loadTorrent(ctx context.Context, arg string, cfg client.Config, useDHT bool, out io.Writer, tty bool) (_ *torrent.TorrentFile, peers []netip.AddrPort, _ error) {
 	if !strings.HasPrefix(arg, "magnet:") {
 		data, err := os.ReadFile(arg)
 		if err != nil {
@@ -143,7 +221,7 @@ func loadTorrent(ctx context.Context, arg string, cfg client.Config, out io.Writ
 		if err != nil {
 			return nil, nil, fmt.Errorf("parsing torrent file: %w", err)
 		}
-		if !hasSources(tf, nil) {
+		if !hasSources(tf, nil, useDHT) {
 			return nil, nil, errNoSources
 		}
 		return tf, nil, nil
@@ -178,17 +256,17 @@ func loadTorrent(ctx context.Context, arg string, cfg client.Config, out io.Writ
 		fmt.Fprintln(out)
 	}
 	mu.Unlock()
-	if err == nil && !hasSources(tf, link.Peers) { // cached metadata without trackers
+	if err == nil && !hasSources(tf, link.Peers, useDHT) { // cached metadata without trackers
 		return nil, nil, errNoSources
 	}
 	return tf, link.Peers, err
 }
 
-var errNoSources = errors.New("torrent has no tracker announce URL or webseed URL")
+var errNoSources = errors.New("torrent has no tracker announce URL or webseed URL, and cannot use the DHT")
 
 // hasSources reports whether a download of tf can find any peer or data.
-func hasSources(tf *torrent.TorrentFile, peers []netip.AddrPort) bool {
-	return len(tf.AnnounceTiers) > 0 || len(tf.URLList) > 0 || len(tf.HTTPSeeds) > 0 || len(peers) > 0
+func hasSources(tf *torrent.TorrentFile, peers []netip.AddrPort, useDHT bool) bool {
+	return len(tf.AnnounceTiers) > 0 || len(tf.URLList) > 0 || len(tf.HTTPSeeds) > 0 || len(peers) > 0 || useDHT && !tf.Private
 }
 
 // statusOutput is what to write each second for s. On a terminal it

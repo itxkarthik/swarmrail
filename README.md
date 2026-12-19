@@ -17,6 +17,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - choke-aware, pipelined block requests with snub timeouts and keep-alives
 - inbound TCP peer acceptance on the tracker-announced listen port
 - automatic port mapping on the home router with PCP, NAT-PMP, or UPnP IGD
+- DHT (BEP 5) over IPv4 and IPv6 (BEP 32): trackerless torrents and magnet links, PORT messages
 - rarest-first piece selection with endgame fallback
 - SHA1 verification and disk writes
 - resume state saved as `.gtstate`
@@ -37,6 +38,8 @@ internal/peer/        Handshake, wire messages, and peer connections
 internal/piece/       Scheduling, verification, writer, and resume state
 internal/session/     Periodic discovery and live peer injection
 internal/portmap/     PCP, NAT-PMP, and UPnP IGD port mapping
+internal/dht/         DHT node: routing table, lookups, announces
+internal/netaddr/     Rules for peer addresses learned from other peers
 internal/webseed/     HTTP WebSeed sources
 internal/tui/         Bubble Tea UI
 ```
@@ -65,11 +68,14 @@ go build -o swarmrail ./cmd/swarmrail
 # Leave the router alone: no PCP, NAT-PMP, or UPnP port mapping
 ./swarmrail --no-portmap --output /downloads path/to/file.torrent
 
+# Find peers through trackers only, not the DHT
+./swarmrail --no-dht --output /downloads path/to/file.torrent
+
 # Magnet link (quote it: it contains &)
 ./swarmrail --output /downloads 'magnet:?xt=urn:btih:...&tr=udp://tracker.example:1337'
 ```
 
-A magnet link needs at least one tracker (`tr=`) or peer (`x.pe=`): SwarmRail fetches the metadata from peers (BEP 9) and has no DHT yet. The fetched metadata is cached as `<infohash>.torrent` in the output directory and reused on the next start; trackers and webseeds in the link replace the cached ones. While fetching, SwarmRail announces a placeholder `left` of 16 KiB, because the size is not known yet.
+A magnet link needs no tracker: SwarmRail finds peers through the DHT, the link's trackers (`tr=`), and its peers (`x.pe=`), and fetches the metadata from them (BEP 9). With `--no-dht` it needs a tracker or a peer. The fetched metadata is cached as `<infohash>.torrent` in the output directory and reused on the next start; trackers and webseeds in the link replace the cached ones. While fetching, SwarmRail announces a placeholder `left` of 16 KiB, because the size is not known yet.
 
 ## Test
 
@@ -81,7 +87,7 @@ go test ./... -race -count=1
 go test ./internal/bencode -run '^$' -fuzz '^FuzzDecode$' -fuzztime=1m
 ```
 
-Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, and `tracker.FuzzParseUDPAnnounce`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
+Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, `tracker.FuzzParseUDPAnnounce`, and `dht.FuzzHandle`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
 
 ## Architecture
 
@@ -115,7 +121,9 @@ Tracker announces return candidate addresses, not guaranteed connections. SwarmR
 
 Before announcing, SwarmRail binds the configured TCP listen port, for IPv4 and IPv6 peers alike, and reports the actual bound port to trackers. Each tracker is announced to over every address family it has (BEP 7), at the same time, so it learns both our addresses; the replies' peers are merged, the longest interval wins, and the announce fails only if every family did. Inbound handshakes have a fixed deadline and bounded concurrency; connections with the wrong info hash, the local peer ID, or a duplicate peer identity or endpoint are rejected. Accepted inbound peers enter the same piece manager as outbound peers and can join a download that is waiting without any usable startup connection.
 
-Behind a home router, peers on the internet cannot reach the listen port until the router forwards it. SwarmRail asks the router to: first with PCP (RFC 6887) at the default gateway, falling back to NAT-PMP (RFC 6886) when the gateway only speaks that, then with UPnP IGD found by SSDP. It asks for a two-hour lease, renews it every 20 minutes or at half the granted lease, whichever comes first, and deletes the mapping on exit, within two seconds. Trackers are told the router's port. The TUI shows the method and the public address. When no router answers it tries again every five minutes; `--no-portmap` turns this off. Routers are LAN devices, but their replies are still untrusted: PCP and NAT-PMP replies are only read from the gateway and must match the request, SSDP replies must come from a private address and point only at that address, the device description and the control URL must stay on that host and port, HTTP never follows redirects or uses a proxy, and replies are capped at 2 KiB (SSDP), 64 KiB (description), and 16 KiB (SOAP). Mapping is IPv4 only: IPv6 needs no address translation.
+Behind a home router, peers on the internet cannot reach the listen port until the router forwards it. SwarmRail asks the router to: first with PCP (RFC 6887) at the default gateway, falling back to NAT-PMP (RFC 6886) when the gateway only speaks that, then with UPnP IGD found by SSDP. It asks for a two-hour lease, renews it every 20 minutes or at half the granted lease, whichever comes first, and deletes the mapping on exit, within two seconds. Trackers, DHT nodes, and peers on the internet over IPv4 are told the router's port; IPv6 and LAN peers get the listen port. If a renewal comes back on another port, a UPnP mapping on the old port is deleted. PCP nonces derive from a secret in the user cache folder (`swarmrail/pcp.key`, mode 0600), so after a crash or restart SwarmRail can still renew or delete the mapping it left. The TUI shows the method and the public address. When no router answers it tries again every five minutes; `--no-portmap` turns this off. Routers are LAN devices, but their replies are still untrusted: PCP and NAT-PMP replies are only read from the gateway and must match the request, SSDP replies must come from a private address and point only at that address, the device description and the control URL must stay on that host and port, HTTP never follows redirects or uses a proxy, and replies are capped at 2 KiB (SSDP), 64 KiB (description), and 16 KiB (SOAP). Mapping is IPv4 only: IPv6 needs no address translation.
+
+On public torrents SwarmRail is a DHT node (BEP 5) on the listen port number over UDP, IPv4 and IPv6 (BEP 32). It joins through router.bittorrent.com, router.utorrent.com, dht.transmissionbt.com, and dht.libtorrent.org, and keeps its node ID and up to 200 good nodes per family in the user cache folder (`swarmrail/dht-<port>.dat`) for the next start. Every 15 minutes, and every minute while no peer is connected or no node has taken its announce, it looks the torrent up in each address family (`get_peers`, three queries at a time, until the eight nearest nodes have answered) and announces itself to the nearest ones. Partly empty routing-table buckets are refreshed every minute until they fill, full ones every 15 minutes. With port mapping on, the DHT's UDP port is mapped too when the router allows it. Peers that send a PORT message are pinged and join the routing table if they answer. Private torrents never use the DHT (BEP 27); `--no-dht` turns it off. Other nodes are untrusted: datagrams over 1500 bytes are dropped, each IP gets 20 queries at once and then 5 a second (500 a second in all), only nodes that answered a query get into the routing table (eight per bucket, one per IP and per ID), announces need a token tied to the announcer's IP that lasts 5 to 10 minutes, stored peers are capped at 100 per torrent, 2000 torrents and 20000 in all and expire after 30 minutes, and nodes or peers on LAN and loopback addresses are neither taken from nor given to nodes outside them.
 
 During a download, SwarmRail reannounces using the tracker-provided interval. Periodic requests include current verified `downloaded` and `left` values, omit the startup event, and use a ten-second request timeout. Newly returned addresses are deduplicated against previously attempted peers; successful connections are added to the active piece manager without restarting the download. Failed periodic rounds retry after five minutes.
 
@@ -137,7 +145,6 @@ Progress and throughput are intentionally separate: verified piece bytes drive c
 
 ## Not Yet Supported
 
-- DHT
 - BitTorrent v2
 - uTP
 - rate limiting

@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/bencode"
+	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
@@ -77,7 +79,7 @@ func dirNames(t *testing.T, dir string) []string {
 func TestOpenMagnetNoSources(t *testing.T) {
 	dir := t.TempDir()
 	_, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{1}}, Config{OutputDir: dir}, nil)
-	want := "cannot fetch magnet metadata: no trackers or peers in the link, and DHT is not supported yet"
+	want := "cannot fetch magnet metadata: no trackers or peers in the link, and the DHT is off"
 	if err == nil || err.Error() != want {
 		t.Fatalf("error = %v, want %q", err, want)
 	}
@@ -303,5 +305,58 @@ func TestWriteCacheCreatesFolder(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// startDHT runs a DHT node on a free port until the test ends.
+func startDHT(t *testing.T, bootstrap ...string) *dht.Server {
+	t.Helper()
+	d, err := dht.New(dht.Config{Bootstrap: bootstrap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { d.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return d
+}
+
+// A magnet with no trackers and no peers gets its metadata through the
+// DHT, from a seeder that announced itself there.
+func TestMagnetThroughDHT(t *testing.T) {
+	defer func(d time.Duration) { magnetFetchTimeout = d }(magnetFetchTimeout)
+	magnetFetchTimeout = 10 * time.Second
+	seedDHT := startDHT(t)
+	leechDHT := startDHT(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(int(seedDHT.Port()))))
+	waitUntil(t, "the seeder's node to hear from the leecher's", func() bool { return seedDHT.Nodes() >= 1 })
+
+	tf, payload := infoTorrent(t, "dht.bin")
+	seed := newSeeder(t, tf, payload, Config{DHT: seedDHT})
+	seed.Start(t.Context())
+	t.Cleanup(func() { seed.Close() })
+	waitUntil(t, "the seeder's announce", func() bool {
+		peers, _ := leechDHT.Peers(t.Context(), dht.ID(tf.InfoHash), 0, 0)
+		return len(peers) > 0
+	})
+
+	link := magnet.Link{InfoHash: tf.InfoHash}
+	got, err := OpenMagnet(t.Context(), link, Config{OutputDir: t.TempDir(), DHT: leechDHT}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.InfoHash != tf.InfoHash {
+		t.Fatalf("fetched %v", got.InfoHash)
+	}
+}
+
+// BEP 27: a private torrent never touches the DHT, and sends no PORT.
+func TestPrivateTorrentSkipsDHT(t *testing.T) {
+	d := startDHT(t)
+	tf, payload := infoTorrent(t, "private.bin")
+	tf.Private = true
+	seed := newSeeder(t, tf, payload, Config{DHT: d})
+	if seed.dht() != nil || seed.peerOptions().DHTPort != 0 || seed.Stats().DHT {
+		t.Fatal("private torrent uses the DHT")
 	}
 }

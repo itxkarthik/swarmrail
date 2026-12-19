@@ -18,9 +18,9 @@ const (
 	// counts as a normal disconnect rather than a failure. It cannot tell
 	// who closed the connection, so our own early closes count too.
 	stableConnection = time.Minute
-	// maxPEXEntries caps addresses known only through PEX: any peer can
-	// make them up, and the book never forgets an address.
-	maxPEXEntries = 2000
+	// maxUnverified caps addresses known only through PEX or the DHT: any
+	// peer or node can make them up, and the book never forgets an address.
+	maxUnverified = 2000
 )
 
 type addrState uint8
@@ -40,6 +40,10 @@ const (
 	SourceTracker Source = 1 << iota
 	SourceLink           // a magnet link's x.pe
 	SourcePEX
+	SourceDHT
+
+	// unverified are the sources anyone can fill with made-up addresses.
+	unverified = SourcePEX | SourceDHT
 )
 
 // rank orders equally overdue addresses: ones a tracker or link vouched
@@ -63,11 +67,11 @@ type addrEntry struct {
 // AddrBook remembers every peer address we have heard of and decides which
 // to dial next. It is safe for concurrent use.
 type AddrBook struct {
-	now     func() time.Time
-	mu      sync.Mutex
-	entries map[netip.AddrPort]*addrEntry
-	pexOnly int                 // entries whose only source is SourcePEX
-	banned  map[netip.Addr]bool // whole IPs, from BanIP
+	now            func() time.Time
+	mu             sync.Mutex
+	entries        map[netip.AddrPort]*addrEntry
+	unverifiedOnly int                 // entries with no source but unverified ones
+	banned         map[netip.Addr]bool // whole IPs, from BanIP
 }
 
 // NewAddrBook returns an empty book that reads time from now.
@@ -91,18 +95,18 @@ func (b *AddrBook) Add(addrs []netip.AddrPort, src Source) int {
 			continue
 		}
 		if e, known := b.entries[ap]; known {
-			if e.sources == SourcePEX && src != SourcePEX {
-				b.pexOnly--
+			if e.sources&^unverified == 0 && src&^unverified != 0 {
+				b.unverifiedOnly--
 			}
 			e.sources |= src
 			continue
 		}
-		if src == SourcePEX {
-			if b.pexOnly >= maxPEXEntries && (noRoom || !b.evictPEX()) {
+		if src&^unverified == 0 {
+			if b.unverifiedOnly >= maxUnverified && (noRoom || !b.evictUnverified()) {
 				noRoom = true // nothing dies during this call: scan once, not per address
 				continue
 			}
-			b.pexOnly++
+			b.unverifiedOnly++
 		}
 		b.entries[ap] = &addrEntry{sources: src}
 		added++
@@ -110,20 +114,20 @@ func (b *AddrBook) Add(addrs []netip.AddrPort, src Source) int {
 	return added
 }
 
-// evictPEX forgets one PEX-only address that is dead: idle after a failed
+// evictUnverified forgets one unverified-only address that is dead: idle after a failed
 // dial, or banned by IP (BanIP still refuses it if it comes back). It
 // reports whether it found one. Called with b.mu held.
-// shortcut: a failed address forgets its backoff, so if PEX names it again
+// shortcut: a failed address forgets its backoff, so if PEX or the DHT names it again
 // it is dialled as new; wasted dials only once the cap is full. Keep a
 // small evicted-address record if that dial churn shows up.
-func (b *AddrBook) evictPEX() bool {
+func (b *AddrBook) evictUnverified() bool {
 	for ap, e := range b.entries {
-		if e.sources != SourcePEX {
+		if e.sources&^unverified != 0 {
 			continue
 		}
 		if (e.state == stateIdle && e.failures > 0) || (e.state == stateBanned && b.banned[ap.Addr()]) {
 			delete(b.entries, ap)
-			b.pexOnly--
+			b.unverifiedOnly--
 			return true
 		}
 	}
@@ -131,7 +135,7 @@ func (b *AddrBook) evictPEX() bool {
 }
 
 // Candidates returns up to limit idle addresses that are due, never-tried
-// and least recently tried first, tracker and link addresses before PEX
+// and least recently tried first, tracker and link addresses before PEX and DHT
 // ones on a tie, and marks them as dialling.
 func (b *AddrBook) Candidates(limit int) []netip.AddrPort {
 	b.mu.Lock()
@@ -218,7 +222,7 @@ func (b *AddrBook) Ban(ap netip.AddrPort) {
 	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	e := &addrEntry{state: stateBanned}
 	if old, ok := b.entries[ap]; ok {
-		e.sources = old.sources // keeps the pexOnly count right
+		e.sources = old.sources // keeps the unverifiedOnly count right
 	}
 	b.entries[ap] = e
 }
