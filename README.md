@@ -10,6 +10,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - `.torrent` parsing with raw `info` dict hashing
 - concurrent HTTP and UDP tracker discovery with bounded fallback
 - BEP 15 UDP trackers with retransmission, transaction matching, and IPv6 peers
+- IPv6 (BEP 7): one listener for both address families, and each tracker hears from us over IPv4 and IPv6
 - `started`, `completed`, and `stopped` tracker events
 - periodic tracker reannounce using tracker-provided intervals
 - TCP peer handshake, connection diagnostics, and BitTorrent wire protocol
@@ -107,7 +108,7 @@ flowchart TD
 
 Tracker announces return candidate addresses, not guaranteed connections. SwarmRail first announces to every tracker concurrently with a three-second budget. If no peer connects and no WebSeed is available, it performs one ten-second fallback announce, merges and deduplicates both peer sets, and attempts one final connection batch.
 
-Before announcing, SwarmRail binds the configured TCP listen port and reports the actual bound port to trackers. Inbound handshakes have a fixed deadline and bounded concurrency; connections with the wrong info hash, the local peer ID, or a duplicate peer identity or endpoint are rejected. Accepted inbound peers enter the same piece manager as outbound peers and can join a download that is waiting without any usable startup connection.
+Before announcing, SwarmRail binds the configured TCP listen port, for IPv4 and IPv6 peers alike, and reports the actual bound port to trackers. Each tracker is announced to over every address family it has (BEP 7), at the same time, so it learns both our addresses; the replies' peers are merged, the longest interval wins, and the announce fails only if every family did. Inbound handshakes have a fixed deadline and bounded concurrency; connections with the wrong info hash, the local peer ID, or a duplicate peer identity or endpoint are rejected. Accepted inbound peers enter the same piece manager as outbound peers and can join a download that is waiting without any usable startup connection.
 
 During a download, SwarmRail reannounces using the tracker-provided interval. Periodic requests include current verified `downloaded` and `left` values, omit the startup event, and use a ten-second request timeout. Newly returned addresses are deduplicated against previously attempted peers; successful connections are added to the active piece manager without restarting the download. Failed periodic rounds retry after five minutes.
 

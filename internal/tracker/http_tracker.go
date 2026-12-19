@@ -3,6 +3,7 @@ package tracker
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,9 +26,60 @@ const numWant = 80
 // userAgent matches the -SR0001- peer ID prefix.
 const userAgent = "SwarmRail/0001"
 
-// httpClient is shared by every HTTP announce; the per-call context still
-// bounds each request.
-var httpClient = &http.Client{Timeout: 30 * time.Second}
+// httpClients holds one client per address family, shared by every HTTP
+// announce; the per-call context still bounds each request.
+var httpClients = map[string]*http.Client{"ip4": familyClient("ip4"), "ip6": familyClient("ip6")}
+
+// familyClient connects only over family ("ip4" or "ip6"), so one tracker
+// hears from us on each family it has (BEP 7).
+func familyClient(family string) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// net/http strips the request's deadline from ctx; dialEach splits
+		// this budget between the tracker's addresses instead.
+		ctx, cancel := context.WithTimeout(ctx, httpDialBudget)
+		defer cancel()
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		addrs, err := familyAddrs(ctx, family, host)
+		if err != nil {
+			return nil, err
+		}
+		return dialEach(ctx, dialTCP, network, addrs, port)
+	}
+	return &http.Client{Timeout: 30 * time.Second, Transport: tr}
+}
+
+// dialTCP opens one connection; a variable so tests can stand in for it.
+var dialTCP = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+
+// httpDialBudget is the time to connect to a tracker, all its addresses
+// together: an announce gives up after defaultAnnounceTimeout.
+var httpDialBudget = defaultAnnounceTimeout
+
+// dialEach dials addrs in turn until one answers, giving each an equal
+// share of the time left, as the standard dialer does: a tracker's first
+// address being down must not fail the announce.
+func dialEach(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), network string, addrs []netip.Addr, port string) (net.Conn, error) {
+	var errs []error
+	for i, ip := range addrs {
+		actx, cancel := ctx, context.CancelFunc(func() {})
+		if deadline, ok := ctx.Deadline(); ok {
+			actx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(addrs)-i))
+		}
+		c, err := dial(actx, network, net.JoinHostPort(ip.String(), port))
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		if errs = append(errs, err); ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, errors.Join(errs...)
+}
 
 // MergePeers concatenates peer lists, dropping repeats and keeping first-seen
 // order. Addresses are compared after IPv4-in-IPv6 unmapping.
@@ -47,7 +99,7 @@ func MergePeers(groups ...[]netip.AddrPort) []netip.AddrPort {
 	return merged
 }
 
-func announceHTTP(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
+func announceHTTP(ctx context.Context, client *http.Client, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
 	parsedURL, err := url.Parse(announceURL)
 	if err != nil {
 		return AnnounceResponse{}, err
@@ -57,7 +109,7 @@ func announceHTTP(ctx context.Context, announceURL string, request AnnounceReque
 		return AnnounceResponse{}, err
 	}
 	req.Header.Set("User-Agent", userAgent)
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return AnnounceResponse{}, err
 	}
