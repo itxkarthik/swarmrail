@@ -20,6 +20,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/pex"
 	"github.com/itxkarthik/swarmrail/internal/piece"
+	"github.com/itxkarthik/swarmrail/internal/portmap"
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
@@ -43,6 +44,7 @@ type Config struct {
 	SeedRatio   float64       // stop seeding once uploaded >= ratio x size; 0 = no limit
 	SeedTime    time.Duration // stop seeding after this long; 0 = no limit
 	NoSeed      bool          // stop as soon as the download completes
+	PortMap     bool          // open the listen port on the router (PCP, NAT-PMP or UPnP)
 	Logger      *slog.Logger  // nil discards
 	// Storage holds the payload; nil opens the files under OutputDir. The
 	// Torrent closes it.
@@ -74,6 +76,7 @@ type Stats struct {
 	Sources                                       []piece.SourceSnapshot
 	Trackers                                      []tracker.TrackerStatus
 	Listener                                      session.ListenerSnapshot
+	PortMap                                       portmap.Status
 	Port                                          uint16
 	SeedingSince                                  time.Time
 	Err                                           error // why a Done torrent stopped; nil if it finished or was closed
@@ -89,7 +92,8 @@ type Torrent struct {
 	listener *session.PeerListener
 	swarm    *session.Swarm
 	ann      *tracker.Announcer
-	complete bool // every piece was on disk at New
+	mapper   *portmap.Mapper // nil without Config.PortMap
+	complete bool            // every piece was on disk at New
 
 	stats atomic.Pointer[Stats]
 
@@ -246,7 +250,7 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 		Private: tf.Private,
 		Request: func(ev tracker.AnnounceEvent) tracker.AnnounceRequest {
 			return tracker.AnnounceRequest{
-				InfoHash: tf.InfoHash, PeerID: peerID, Port: t.listener.Port(),
+				InfoHash: tf.InfoHash, PeerID: peerID, Port: t.announcePort(), Port6: t.listener.Port(),
 				Uploaded: t.m.UploadedBytes(), Downloaded: t.m.SessionDownloadedBytes(),
 				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
 			}
@@ -254,8 +258,24 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 		Peers:   func(a []netip.AddrPort) { t.swarm.Add(a, session.SourceTracker) },
 		Starved: t.starved,
 	})
+	if cfg.PortMap {
+		t.mapper = portmap.New(portmap.Config{Port: t.listener.Port(), Logger: cfg.Logger})
+	}
 	t.refresh(StateDownloading)
 	return t, nil
+}
+
+// announcePort is the port IPv4 peers on the internet reach us on: the router's
+// once it maps one. shortcut: a mapped port that differs from ours reaches
+// trackers at their next regular announce, not at once; routers nearly
+// always grant the port asked for.
+func (t *Torrent) announcePort() uint16 {
+	if t.mapper != nil {
+		if s := t.mapper.Status(); s.State == portmap.StateMapped {
+			return s.External.Port()
+		}
+	}
+	return t.listener.Port()
 }
 
 // pexInterval is how often peers hear about our connections (BEP 11).
@@ -336,6 +356,9 @@ func (t *Torrent) run(ctx context.Context) {
 	})
 	wg.Go(func() { t.swarm.Run(ctx) })
 	wg.Go(func() { t.ann.Run(ctx) })
+	if t.mapper != nil {
+		wg.Go(func() { t.mapper.Run(ctx) }) // removes the mapping as ctx ends
+	}
 	if !t.tf.Private {
 		wg.Go(func() { pex.Run(ctx, t.m.Peers, pexInterval) })
 	}
@@ -411,10 +434,17 @@ func (t *Torrent) refresh(state State) {
 		Uploaded: t.m.UploadedBytes(), Transferred: t.m.TransferredBytes(),
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
 		Sources: t.m.SourceSnapshots(), Trackers: t.ann.Snapshot(),
-		Listener: t.listener.Snapshot(), Port: t.listener.Port(), SeedingSince: t.seedingSince,
+		Listener: t.listener.Snapshot(), PortMap: t.portMapStatus(), Port: t.listener.Port(), SeedingSince: t.seedingSince,
 		Err: t.errIfDone(state),
 	})
 	t.logTrackerErrors()
+}
+
+func (t *Torrent) portMapStatus() portmap.Status {
+	if t.mapper == nil {
+		return portmap.Status{State: portmap.StateOff}
+	}
+	return t.mapper.Status()
 }
 
 // errIfDone is t.err once run has finished with it; run sets t.err before

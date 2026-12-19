@@ -42,9 +42,12 @@ func (e AnnounceEvent) HTTPValue() string {
 }
 
 type AnnounceRequest struct {
-	InfoHash   torrent.InfoHash
-	PeerID     peer.PeerID
-	Port       uint16
+	InfoHash torrent.InfoHash
+	PeerID   peer.PeerID
+	Port     uint16
+	// Port6 is the port for the IPv6 announce, which no NAT rewrites: the
+	// listen port when Port is one the router mapped. 0 means Port.
+	Port6      uint16
 	Uploaded   uint64
 	Downloaded uint64
 	Left       uint64
@@ -86,15 +89,22 @@ func announceByScheme(ctx context.Context, announceURL string, request AnnounceR
 		return AnnounceResponse{}, fmt.Errorf("parsing tracker URL: %w", err)
 	}
 
+	forFamily := func(family string) AnnounceRequest {
+		r := request
+		if family == "ip6" && r.Port6 != 0 {
+			r.Port = r.Port6
+		}
+		return r
+	}
 	var send func(ctx context.Context, family string) (AnnounceResponse, error)
 	switch parsed.Scheme {
 	case "http", "https":
 		send = func(ctx context.Context, family string) (AnnounceResponse, error) {
-			return announceHTTP(ctx, httpClients[family], announceURL, request)
+			return announceHTTP(ctx, httpClients[family], announceURL, forFamily(family))
 		}
 	case "udp":
 		send = func(ctx context.Context, family string) (AnnounceResponse, error) {
-			return announceUDP(ctx, family, parsed.Host, request)
+			return announceUDP(ctx, family, parsed.Host, forFamily(family))
 		}
 	default:
 		return AnnounceResponse{}, fmt.Errorf("unsupported tracker scheme %q", parsed.Scheme)
@@ -121,8 +131,9 @@ func announceByScheme(ctx context.Context, announceURL string, request AnnounceR
 }
 
 // familyGrace is how long the other family may still take once one has
-// answered.
-var familyGrace = 2 * time.Second
+// answered: long enough for a UDP retransmit after one lost datagram
+// (udpBaseTimeout) and its reply, still within defaultAnnounceTimeout.
+var familyGrace = udpBaseTimeout + time.Second
 
 // families are the address families an announce goes out on, as the
 // resolver names them.

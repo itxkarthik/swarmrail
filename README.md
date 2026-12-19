@@ -16,6 +16,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - TCP peer handshake, connection diagnostics, and BitTorrent wire protocol
 - choke-aware, pipelined block requests with snub timeouts and keep-alives
 - inbound TCP peer acceptance on the tracker-announced listen port
+- automatic port mapping on the home router with PCP, NAT-PMP, or UPnP IGD
 - rarest-first piece selection with endgame fallback
 - SHA1 verification and disk writes
 - resume state saved as `.gtstate`
@@ -35,6 +36,7 @@ internal/tracker/     Concurrent HTTP/UDP announces and peer discovery
 internal/peer/        Handshake, wire messages, and peer connections
 internal/piece/       Scheduling, verification, writer, and resume state
 internal/session/     Periodic discovery and live peer injection
+internal/portmap/     PCP, NAT-PMP, and UPnP IGD port mapping
 internal/webseed/     HTTP WebSeed sources
 internal/tui/         Bubble Tea UI
 ```
@@ -59,6 +61,9 @@ go build -o swarmrail ./cmd/swarmrail
 
 # Let the operating system choose an available listen port
 ./swarmrail --port 0 --output /downloads path/to/file.torrent
+
+# Leave the router alone: no PCP, NAT-PMP, or UPnP port mapping
+./swarmrail --no-portmap --output /downloads path/to/file.torrent
 
 # Magnet link (quote it: it contains &)
 ./swarmrail --output /downloads 'magnet:?xt=urn:btih:...&tr=udp://tracker.example:1337'
@@ -109,6 +114,8 @@ flowchart TD
 Tracker announces return candidate addresses, not guaranteed connections. SwarmRail first announces to every tracker concurrently with a three-second budget. If no peer connects and no WebSeed is available, it performs one ten-second fallback announce, merges and deduplicates both peer sets, and attempts one final connection batch.
 
 Before announcing, SwarmRail binds the configured TCP listen port, for IPv4 and IPv6 peers alike, and reports the actual bound port to trackers. Each tracker is announced to over every address family it has (BEP 7), at the same time, so it learns both our addresses; the replies' peers are merged, the longest interval wins, and the announce fails only if every family did. Inbound handshakes have a fixed deadline and bounded concurrency; connections with the wrong info hash, the local peer ID, or a duplicate peer identity or endpoint are rejected. Accepted inbound peers enter the same piece manager as outbound peers and can join a download that is waiting without any usable startup connection.
+
+Behind a home router, peers on the internet cannot reach the listen port until the router forwards it. SwarmRail asks the router to: first with PCP (RFC 6887) at the default gateway, falling back to NAT-PMP (RFC 6886) when the gateway only speaks that, then with UPnP IGD found by SSDP. It asks for a two-hour lease, renews it every 20 minutes or at half the granted lease, whichever comes first, and deletes the mapping on exit, within two seconds. Trackers are told the router's port. The TUI shows the method and the public address. When no router answers it tries again every five minutes; `--no-portmap` turns this off. Routers are LAN devices, but their replies are still untrusted: PCP and NAT-PMP replies are only read from the gateway and must match the request, SSDP replies must come from a private address and point only at that address, the device description and the control URL must stay on that host and port, HTTP never follows redirects or uses a proxy, and replies are capped at 2 KiB (SSDP), 64 KiB (description), and 16 KiB (SOAP). Mapping is IPv4 only: IPv6 needs no address translation.
 
 During a download, SwarmRail reannounces using the tracker-provided interval. Periodic requests include current verified `downloaded` and `left` values, omit the startup event, and use a ten-second request timeout. Newly returned addresses are deduplicated against previously attempted peers; successful connections are added to the active piece manager without restarting the download. Failed periodic rounds retry after five minutes.
 

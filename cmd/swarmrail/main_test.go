@@ -28,6 +28,15 @@ func TestFlagsRejectNegativeSeedRatio(t *testing.T) {
 	}
 }
 
+func TestFlagsPortMap(t *testing.T) {
+	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.cfg.PortMap {
+		t.Fatalf("default: PortMap %v, err %v", o.cfg.PortMap, err)
+	}
+	if o, err := parseFlags([]string{"-no-portmap", "x.torrent"}, io.Discard); err != nil || o.cfg.PortMap {
+		t.Fatalf("-no-portmap: PortMap %v, err %v", o.cfg.PortMap, err)
+	}
+}
+
 func TestProgressLineShowsSeedingRatio(t *testing.T) {
 	prev := &client.Stats{Uploaded: 1_000_000}
 	s := &client.Stats{State: client.StateSeeding, TotalLength: 2_000_000, Uploaded: 3_000_000}
