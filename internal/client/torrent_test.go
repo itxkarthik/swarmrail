@@ -21,7 +21,9 @@ import (
 
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 	"github.com/itxkarthik/swarmrail/internal/piece"
+	"github.com/itxkarthik/swarmrail/internal/portmap"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
+	"net/netip"
 )
 
 // announce is one request the fake tracker saw.
@@ -583,5 +585,27 @@ func TestNewRefusesFileWithOneMatchingPiece(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(path); !bytes.Equal(got, data) {
 		t.Fatal("the file was changed")
+	}
+}
+
+// Peers on the internet over IPv4 get the router's ports; LAN and IPv6
+// peers get ours, as a router may not loop back and IPv6 has no NAT.
+func TestPublicPorts(t *testing.T) {
+	mapped := portmap.Status{State: portmap.StateMapped, External: netip.MustParseAddrPort("203.0.113.5:51413"), UDPPort: 51414}
+	for _, tc := range []struct {
+		ip       string
+		s        portmap.Status
+		tcp, udp uint16
+	}{
+		{"198.51.100.7", mapped, 51413, 51414},
+		{"::ffff:198.51.100.7", mapped, 51413, 51414},
+		{"192.168.1.20", mapped, 6881, 6881},
+		{"127.0.0.1", mapped, 6881, 6881},
+		{"2001:db8::7", mapped, 6881, 6881},
+		{"198.51.100.7", portmap.Status{}, 6881, 6881},
+	} {
+		if tcp, udp := publicPorts(netip.MustParseAddr(tc.ip), 6881, 6881, tc.s); tcp != tc.tcp || udp != tc.udp {
+			t.Errorf("%s: ports %d/%d, want %d/%d", tc.ip, tcp, udp, tc.tcp, tc.udp)
+		}
 	}
 }

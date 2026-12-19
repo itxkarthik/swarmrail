@@ -333,7 +333,11 @@ func listenerLine(s *client.Stats) string {
 	if s.Listener.Running {
 		state = "listening"
 	}
-	return fmt.Sprintf("Inbound: %s on %s  accepted %d  rejected %d  ·  port mapping: %s", state, s.Listener.Address, s.Listener.Accepted, s.Listener.Rejected, s.PortMap)
+	dht := "off"
+	if s.DHT {
+		dht = fmt.Sprintf("%d nodes", s.DHTNodes)
+	}
+	return fmt.Sprintf("Inbound: %s on %s  accepted %d  rejected %d  ·  port mapping: %s  ·  DHT: %s", state, s.Listener.Address, s.Listener.Accepted, s.Listener.Rejected, s.PortMap, dht)
 }
 
 func (m Model) wrap(content string) string {

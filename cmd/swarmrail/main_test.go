@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,8 +31,8 @@ func TestFlagsRejectNegativeSeedRatio(t *testing.T) {
 }
 
 func TestFlagsPortMap(t *testing.T) {
-	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.cfg.PortMap {
-		t.Fatalf("default: PortMap %v, err %v", o.cfg.PortMap, err)
+	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.cfg.PortMap || filepath.Base(o.cfg.PortMapKey) != "pcp.key" {
+		t.Fatalf("default: PortMap %v, key %q, err %v", o.cfg.PortMap, o.cfg.PortMapKey, err)
 	}
 	if o, err := parseFlags([]string{"-no-portmap", "x.torrent"}, io.Discard); err != nil || o.cfg.PortMap {
 		t.Fatalf("-no-portmap: PortMap %v, err %v", o.cfg.PortMap, err)
@@ -91,6 +93,35 @@ func TestBinaryDoesNotLinkTestingPackages(t *testing.T) {
 
 // Ctrl-C while the payload is being opened and checked is a clean stop, not
 // "Error: context canceled" with exit status 1.
+// A torrent with no tracker relies on the DHT; when the DHT cannot listen,
+// run says so rather than wait forever with no source.
+func TestRunTrackerlessWithoutDHTFails(t *testing.T) {
+	taken, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer taken.Close()
+	port := taken.LocalAddr().(*net.UDPAddr).Port
+	dir := t.TempDir()
+	data, err := bencode.Marshal(map[string]any{
+		"info": map[string]any{"name": "x.bin", "length": int64(4), "piece length": int64(4),
+			"pieces": string(make([]byte, 20))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "x.torrent")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"swarmrail", "-output", dir, "-port", strconv.Itoa(port), "-no-portmap", path}
+	if err := run(); !errors.Is(err, errNoSources) {
+		t.Fatalf("run = %v, want %v", err, errNoSources)
+	}
+}
+
 func TestRunCtrlCDuringCheckIsClean(t *testing.T) {
 	dir := t.TempDir()
 	data, err := bencode.Marshal(map[string]any{
@@ -107,7 +138,7 @@ func TestRunCtrlCDuringCheckIsClean(t *testing.T) {
 	}
 	oldArgs, oldNotify := os.Args, signalNotifyContext
 	t.Cleanup(func() { os.Args, signalNotifyContext = oldArgs, oldNotify })
-	os.Args = []string{"swarmrail", "-output", dir, "-port", "0", path}
+	os.Args = []string{"swarmrail", "-output", dir, "-port", "0", "-no-dht", "-no-portmap", path}
 	signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {
 		ctx, cancel := context.WithCancel(parent)
 		cancel() // Ctrl-C before the check finishes
@@ -118,16 +149,34 @@ func TestRunCtrlCDuringCheckIsClean(t *testing.T) {
 	}
 }
 
+// With the DHT a public torrent needs no tracker; a private one always
+// does (BEP 27), and so does any torrent with -no-dht.
+func TestHasSourcesDHT(t *testing.T) {
+	public, private := &torrent.TorrentFile{}, &torrent.TorrentFile{Private: true}
+	if !hasSources(public, nil, true) || hasSources(public, nil, false) || hasSources(private, nil, true) {
+		t.Fatal("DHT sources misjudged")
+	}
+}
+
+func TestFlagsDHT(t *testing.T) {
+	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.dht {
+		t.Fatalf("default: dht %v, err %v", o.dht, err)
+	}
+	if o, err := parseFlags([]string{"-no-dht", "x.torrent"}, io.Discard); err != nil || o.dht {
+		t.Fatalf("-no-dht: dht %v, err %v", o.dht, err)
+	}
+}
+
 func TestLoadTorrentMagnet(t *testing.T) {
 	cfg := client.Config{OutputDir: t.TempDir()}
-	_, _, err := loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20), cfg, io.Discard, false)
-	if err == nil || !strings.Contains(err.Error(), "DHT is not supported yet") {
+	_, _, err := loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20), cfg, false, io.Discard, false)
+	if err == nil || !strings.Contains(err.Error(), "the DHT is off") {
 		t.Fatalf("magnet without sources: %v", err)
 	}
-	if _, _, err := loadTorrent(t.Context(), "magnet:?dn=x", cfg, io.Discard, false); err == nil || !strings.Contains(err.Error(), "info hash") {
+	if _, _, err := loadTorrent(t.Context(), "magnet:?dn=x", cfg, false, io.Discard, false); err == nil || !strings.Contains(err.Error(), "info hash") {
 		t.Fatalf("magnet without a hash: %v", err)
 	}
-	_, _, err = loadTorrent(t.Context(), filepath.Join(t.TempDir(), "missing.torrent"), cfg, io.Discard, false)
+	_, _, err = loadTorrent(t.Context(), filepath.Join(t.TempDir(), "missing.torrent"), cfg, false, io.Discard, false)
 	if err == nil || !strings.Contains(err.Error(), "reading torrent file") {
 		t.Fatalf("missing file: %v", err)
 	}
@@ -144,7 +193,7 @@ func TestUsageMentionsMagnet(t *testing.T) {
 func TestLoadTorrentMagnetKeepsLinkPeers(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // no fetch: only the parse result matters
-	_, peers, _ := loadTorrent(ctx, "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20)+"&x.pe=127.0.0.1:1", client.Config{OutputDir: t.TempDir()}, io.Discard, false)
+	_, peers, _ := loadTorrent(ctx, "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20)+"&x.pe=127.0.0.1:1", client.Config{OutputDir: t.TempDir()}, false, io.Discard, false)
 	if len(peers) != 1 || peers[0].String() != "127.0.0.1:1" {
 		t.Fatalf("peers = %v", peers)
 	}
@@ -169,7 +218,7 @@ func TestLoadTorrentCachedMagnetWithoutSources(t *testing.T) {
 	if err := os.WriteFile(client.CachePath(dir, tf.InfoHash), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), client.Config{OutputDir: dir}, io.Discard, false)
+	_, _, err = loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), client.Config{OutputDir: dir}, false, io.Discard, false)
 	if err == nil || !strings.Contains(err.Error(), "no tracker") {
 		t.Fatalf("err = %v, want the no-tracker error", err)
 	}
@@ -183,4 +232,24 @@ func TestPrintErrorStripsControlCharacters(t *testing.T) {
 	if strings.ContainsRune(out.String(), '\x1b') || !strings.HasPrefix(out.String(), "Error: ") {
 		t.Fatalf("printed %q", out.String())
 	}
+}
+
+// -port 0 gives the listener and the DHT one port number, so the router
+// can map both.
+func TestFreePortServesTCPAndUDP(t *testing.T) {
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := net.JoinHostPort("", strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("TCP %d: %v", port, err)
+	}
+	defer ln.Close()
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatalf("UDP %d: %v", port, err)
+	}
+	pc.Close()
 }

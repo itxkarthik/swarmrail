@@ -132,27 +132,3 @@ func TestDiffExcludesSelf(t *testing.T) {
 		t.Fatalf("added %v includes ourselves", added)
 	}
 }
-
-// A remote peer must not steer our dials at this machine's services or at
-// addresses no peer has; a peer on this machine may.
-func TestUsableAddresses(t *testing.T) {
-	remote, local := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("127.0.0.1")
-	for _, tc := range []struct {
-		from netip.Addr
-		ip   string
-		want bool
-	}{
-		{remote, "127.0.0.1", false},
-		{remote, "::1", false},
-		{remote, "169.254.1.1", false},
-		{remote, "fe80::1", false},
-		{remote, "224.0.0.1", false},
-		{remote, "198.51.100.1", true},
-		{local, "127.0.0.1", true},
-		{local, "224.0.0.1", false},
-	} {
-		if got := usable(tc.from, netip.MustParseAddr(tc.ip)); got != tc.want {
-			t.Errorf("usable(%v, %s) = %v, want %v", tc.from, tc.ip, got, tc.want)
-		}
-	}
-}

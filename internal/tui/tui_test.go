@@ -166,3 +166,13 @@ func TestTrackerLineStripsControlCharacters(t *testing.T) {
 		t.Fatalf("trackerLine = %q", line)
 	}
 }
+
+func TestListenerLineShowsPortMapAndDHT(t *testing.T) {
+	s := &client.Stats{DHT: true, DHTNodes: 42}
+	if line := listenerLine(s); !strings.Contains(line, "port mapping: off") || !strings.Contains(line, "DHT: 42 nodes") {
+		t.Fatalf("line %q", line)
+	}
+	if line := listenerLine(&client.Stats{}); !strings.Contains(line, "DHT: off") {
+		t.Fatalf("line %q", line)
+	}
+}

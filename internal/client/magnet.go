@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/peer"
@@ -28,7 +29,7 @@ const provisionalLeft = 16384
 // magnetFetchTimeout bounds the metadata fetch; 0 = metadata's default.
 var magnetFetchTimeout time.Duration
 
-var errNoSources = errors.New("cannot fetch magnet metadata: no trackers or peers in the link, and DHT is not supported yet")
+var errNoSources = errors.New("cannot fetch magnet metadata: no trackers or peers in the link, and the DHT is off")
 
 // CachePath is where OpenMagnet keeps a magnet's metadata as a .torrent.
 func CachePath(dir string, ih torrent.InfoHash) string {
@@ -58,10 +59,10 @@ func OpenMagnet(ctx context.Context, link magnet.Link, cfg Config, progress func
 		}
 		log.Warn("ignoring cached metadata that does not match the magnet link", "path", path, "err", err)
 	}
-	if len(link.Trackers) == 0 && len(link.Peers) == 0 {
+	if len(link.Trackers) == 0 && len(link.Peers) == 0 && cfg.DHT == nil {
 		return nil, errNoSources
 	}
-	info, err := fetchMetadata(ctx, link, cfg.Port, progress)
+	info, err := fetchMetadata(ctx, link, cfg.Port, cfg.DHT, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +79,7 @@ func OpenMagnet(ctx context.Context, link magnet.Link, cfg Config, progress func
 
 // fetchMetadata runs the trackers and the fetcher until the info dictionary
 // arrives or ctx ends, then tells the trackers we stopped.
-func fetchMetadata(ctx context.Context, link magnet.Link, port int, progress func(int)) ([]byte, error) {
+func fetchMetadata(ctx context.Context, link magnet.Link, port int, d *dht.Server, progress func(int)) ([]byte, error) {
 	if port == 0 {
 		// -port 0: no listener exists yet, and many trackers refuse port 0.
 		// Borrow a free port to announce. shortcut: nothing listens on any
@@ -108,6 +109,9 @@ func fetchMetadata(ctx context.Context, link magnet.Link, port int, progress fun
 	annCtx, stopAnn := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { ann.Run(annCtx) })
+	if d != nil {
+		wg.Go(func() { dhtSearch(annCtx, d, link.InfoHash, book) })
+	}
 	info, err := metadata.Fetch(ctx, metadata.Config{
 		InfoHash: link.InfoHash,
 		Book:     book,
@@ -124,6 +128,22 @@ func fetchMetadata(ctx context.Context, link magnet.Link, port int, progress fun
 	defer cancel()
 	ann.Event(stopCtx, tracker.EventStopped)
 	return info, err
+}
+
+// dhtSearch asks the DHT for the link's peers until ctx ends: at once, then
+// every dhtStarvedRetry, as the metadata is not here yet.
+func dhtSearch(ctx context.Context, d *dht.Server, ih torrent.InfoHash, book *session.AddrBook) {
+	tick := time.NewTicker(dhtStarvedRetry)
+	defer tick.Stop()
+	for {
+		peers, _ := d.Peers(ctx, dht.ID(ih), 0, 0)
+		book.Add(peers, session.SourceDHT)
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // applyLink gives tf the link's trackers (one tier each) and webseeds,

@@ -20,6 +20,7 @@ const (
 	MsgRequest       MessageID = 6
 	MsgPiece         MessageID = 7
 	MsgCancel        MessageID = 8
+	MsgPort          MessageID = 9 // BEP 5: the sender's DHT port
 
 	// BEP 6 Fast extension.
 	MsgSuggest     MessageID = 0x0D
@@ -114,6 +115,10 @@ func ValidateMessage(msg *Message, totalPieces int) error {
 		length := binary.BigEndian.Uint32(msg.Payload[8:12])
 		if length == 0 || length > MaxBlockLength {
 			return invalid("block length %d is outside 1..%d", length, MaxBlockLength)
+		}
+	case MsgPort:
+		if len(msg.Payload) != 2 {
+			return invalid("port payload is %d bytes", len(msg.Payload))
 		}
 	case MsgPiece:
 		if len(msg.Payload) < 8 || len(msg.Payload) > 8+MaxBlockLength {

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/pex"
@@ -45,7 +46,13 @@ type Config struct {
 	SeedTime    time.Duration // stop seeding after this long; 0 = no limit
 	NoSeed      bool          // stop as soon as the download completes
 	PortMap     bool          // open the listen port on the router (PCP, NAT-PMP or UPnP)
-	Logger      *slog.Logger  // nil discards
+	// PortMapKey is the file keeping the PCP secret across restarts; ""
+	// makes a new one each run.
+	PortMapKey string
+	// DHT finds peers and announces us on public torrents; nil uses none.
+	// The caller runs it.
+	DHT    *dht.Server
+	Logger *slog.Logger // nil discards
 	// Storage holds the payload; nil opens the files under OutputDir. The
 	// Torrent closes it.
 	Storage piece.Storage
@@ -77,6 +84,8 @@ type Stats struct {
 	Trackers                                      []tracker.TrackerStatus
 	Listener                                      session.ListenerSnapshot
 	PortMap                                       portmap.Status
+	DHT                                           bool // the DHT is used for this torrent
+	DHTNodes                                      int
 	Port                                          uint16
 	SeedingSince                                  time.Time
 	Err                                           error // why a Done torrent stopped; nil if it finished or was closed
@@ -259,7 +268,12 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 		Starved: t.starved,
 	})
 	if cfg.PortMap {
-		t.mapper = portmap.New(portmap.Config{Port: t.listener.Port(), Logger: cfg.Logger})
+		t.mapper = portmap.New(portmap.Config{
+			Port:    t.listener.Port(),
+			UDP:     t.dht() != nil && t.dht().Port() == t.listener.Port(), // one port number for both
+			KeyPath: cfg.PortMapKey,
+			Logger:  cfg.Logger,
+		})
 	}
 	t.refresh(StateDownloading)
 	return t, nil
@@ -278,11 +292,77 @@ func (t *Torrent) announcePort() uint16 {
 	return t.listener.Port()
 }
 
+// dht is the DHT this torrent uses: none on private torrents (BEP 27).
+func (t *Torrent) dht() *dht.Server {
+	if t.tf.Private {
+		return nil
+	}
+	return t.cfg.DHT
+}
+
+// DHT lookups: one every dhtInterval, announcing us (BEP 5 has peers
+// re-announce within 30 minutes), and one a minute while starved or until
+// an announce is taken.
+const (
+	dhtInterval     = 15 * time.Minute
+	dhtStarvedRetry = time.Minute
+)
+
+func (t *Torrent) dhtLoop(ctx context.Context) {
+	var looked, announced time.Time
+	tick := time.NewTicker(dhtStarvedRetry)
+	defer tick.Stop()
+	for {
+		now := time.Now()
+		announce := now.Sub(announced) >= dhtInterval // until a node takes it, retried every minute
+		if announce || now.Sub(looked) >= dhtInterval || t.starved() {
+			var port, port6 uint16
+			if announce {
+				port, port6 = t.announcePort(), t.listener.Port() // no NAT on IPv6
+			}
+			peers, ok := t.dht().Peers(ctx, dht.ID(t.tf.InfoHash), port, port6)
+			if ok {
+				announced = now
+			}
+			looked = now
+			t.swarm.Add(peers, session.SourceDHT)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // pexInterval is how often peers hear about our connections (BEP 11).
 var pexInterval = time.Minute
 
 // peerOptions launches every connection: our availability message, then
 // our extended handshake.
+func (t *Torrent) publicPorts(pc *peer.PeerConnection) (tcp, udp uint16) {
+	var dhtPort uint16
+	if d := t.dht(); d != nil {
+		dhtPort = d.Port()
+	}
+	return publicPorts(pc.AddrPort().Addr(), t.listener.Port(), dhtPort, t.portMapStatus())
+}
+
+// publicPorts are the TCP and DHT ports a peer at ip reaches us on: those
+// the router mapped (s) for a peer on the internet over IPv4, our own for
+// a peer on IPv6 (no NAT) or on our LAN, which the router may not loop
+// back to its outside port.
+func publicPorts(ip netip.Addr, listen, dht uint16, s portmap.Status) (tcp, udp uint16) {
+	ip = ip.Unmap()
+	if !ip.Is4() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || s.State != portmap.StateMapped {
+		return listen, dht
+	}
+	if s.UDPPort != 0 {
+		dht = s.UDPPort
+	}
+	return s.External.Port(), dht
+}
+
 func (t *Torrent) peerOptions() peer.Options {
 	m := map[string]int{"ut_metadata": int(peer.ExtMetadataID)}
 	if !t.tf.Private {
@@ -293,8 +373,17 @@ func (t *Torrent) peerOptions() peer.Options {
 	if !t.tf.Private {
 		pexIn = pex.NewReceiver(func(a []netip.AddrPort) { t.swarm.Add(a, session.SourcePEX) }, time.Now)
 	}
+	var dhtPort uint16
+	var onPort func(*peer.PeerConnection, uint16)
+	if d := t.dht(); d != nil {
+		dhtPort = d.Port()
+		onPort = func(pc *peer.PeerConnection, port uint16) { d.AddNode(netip.AddrPortFrom(pc.AddrPort().Addr(), port)) }
+	}
 	return peer.Options{
-		First: t.m.BitfieldMessage,
+		DHTPort: dhtPort,
+		OnPort:  onPort,
+		Public:  t.publicPorts,
+		First:   t.m.BitfieldMessage,
 		Handshake: peer.ExtHandshake{
 			M: m, MetadataSize: len(t.tf.Info), Port: t.listener.Port(), Version: clientVersion,
 		},
@@ -361,6 +450,9 @@ func (t *Torrent) run(ctx context.Context) {
 	}
 	if !t.tf.Private {
 		wg.Go(func() { pex.Run(ctx, t.m.Peers, pexInterval) })
+	}
+	if t.dht() != nil {
+		wg.Go(func() { t.dhtLoop(ctx) })
 	}
 	completed := make(chan struct{}, 1)
 	runErr := make(chan error, 1)
@@ -435,9 +527,17 @@ func (t *Torrent) refresh(state State) {
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
 		Sources: t.m.SourceSnapshots(), Trackers: t.ann.Snapshot(),
 		Listener: t.listener.Snapshot(), PortMap: t.portMapStatus(), Port: t.listener.Port(), SeedingSince: t.seedingSince,
+		DHT: t.dht() != nil, DHTNodes: t.dhtNodes(),
 		Err: t.errIfDone(state),
 	})
 	t.logTrackerErrors()
+}
+
+func (t *Torrent) dhtNodes() int {
+	if t.dht() == nil {
+		return 0
+	}
+	return t.dht().Nodes()
 }
 
 func (t *Torrent) portMapStatus() portmap.Status {

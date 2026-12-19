@@ -68,6 +68,8 @@ type PeerConnection struct {
 	extended     bool                                 // BEP 10 on both sides; set before Start
 	fast         bool                                 // BEP 6 on both sides; set before Start
 	onExtended   func(*PeerConnection, uint8, []byte) // set before Start
+	remoteDHT    bool                                 // the remote set the BEP 5 bit; set before Start
+	onPort       func(*PeerConnection, uint16)        // set before Start
 	extMu        sync.RWMutex
 	remoteExt    ExtHandshake // latest from the remote; guarded by extMu
 	uploaded     atomic.Uint64
@@ -240,7 +242,7 @@ func (pc *PeerConnection) reader() {
 				return
 			}
 			seenAvailability = true
-		case MsgExtended:
+		case MsgExtended, MsgPort:
 		default:
 			seenOther = true
 		}
@@ -301,6 +303,10 @@ func (pc *PeerConnection) reader() {
 		case MsgExtended:
 			if !pc.extended || !pc.handleExtended(msg.Payload) {
 				return // BEP 10 not negotiated, or a malformed handshake
+			}
+		case MsgPort:
+			if port := binary.BigEndian.Uint16(msg.Payload); port != 0 && pc.onPort != nil {
+				pc.onPort(pc, port)
 			}
 		case MsgHaveAll:
 			all := make([]bool, totalPieces)
@@ -692,10 +698,10 @@ func (pc *PeerConnection) AllowedFast() []int {
 	return slices.Clone(pc.allowed)
 }
 
-// SetExtensions records the remote's reserved bytes. We always set both
-// bits, so the remote's bits alone decide. Call it before Start.
+// SetExtensions records the remote's reserved bytes. We always set every
+// bit we know, so the remote's bits alone decide. Call it before Start.
 func (pc *PeerConnection) SetExtensions(r Reserved) {
-	pc.extended, pc.fast = r.Extended(), r.Fast()
+	pc.extended, pc.fast, pc.remoteDHT = r.Extended(), r.Fast(), r.DHT()
 }
 
 // Extended reports whether both sides support BEP 10.

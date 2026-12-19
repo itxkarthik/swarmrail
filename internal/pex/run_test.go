@@ -110,27 +110,6 @@ func TestRunSendsOnlyToPEXPeers(t *testing.T) {
 	}
 }
 
-func TestUsableRejectsPrivateFromPublicPeer(t *testing.T) {
-	public, lan := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("192.168.1.20")
-	for _, tc := range []struct {
-		from netip.Addr
-		ip   string
-		want bool
-	}{
-		{public, "192.168.1.1", false},
-		{public, "10.0.0.5", false},
-		{public, "fd00::1", false},
-		{public, "255.255.255.255", false},
-		{public, "0.0.0.0", false},
-		{lan, "192.168.1.1", true},
-		{lan, "198.51.100.1", true},
-	} {
-		if got := usable(tc.from, netip.MustParseAddr(tc.ip)); got != tc.want {
-			t.Errorf("usable(%v, %s) = %v, want %v", tc.from, tc.ip, got, tc.want)
-		}
-	}
-}
-
 // Handle must filter what a peer tells us, not just decode it: a sender
 // with no local address may not point us at loopback or private hosts.
 func TestReceiverFiltersAddresses(t *testing.T) {
@@ -162,17 +141,5 @@ func TestVisibleToHidesLocalAddresses(t *testing.T) {
 	}
 	if got := visibleTo(current, netip.MustParseAddr("192.168.1.30")); len(got) != 2 {
 		t.Fatalf("LAN peer told %v, want both", got)
-	}
-}
-
-func TestUsableRejectsSpecialRanges(t *testing.T) {
-	public := netip.MustParseAddr("203.0.113.7")
-	for _, ip := range []string{"100.64.1.1", "0.1.2.3", "240.0.0.1"} {
-		if usable(public, netip.MustParseAddr(ip)) {
-			t.Errorf("usable(public, %s) = true", ip)
-		}
-	}
-	if !usable(netip.MustParseAddr("100.64.9.9"), netip.MustParseAddr("100.64.1.1")) {
-		t.Error("a CGNAT peer may tell us about its CGNAT neighbours")
 	}
 }

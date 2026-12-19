@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"encoding/binary"
 	"errors"
 	"maps"
 	"math"
@@ -131,19 +132,40 @@ type Options struct {
 	// our local ID. It runs on the reader goroutine and must not block. Nil
 	// drops them.
 	OnExtended func(pc *PeerConnection, localID uint8, payload []byte)
+	// DHTPort, when not 0, is sent in a PORT message to peers that run a
+	// DHT node (BEP 5).
+	DHTPort uint16
+	// OnPort receives the DHT port of a peer that sends PORT. It runs on
+	// the reader goroutine and must not block. Nil ignores PORT.
+	OnPort func(pc *PeerConnection, port uint16)
+	// Public, when set, gives the TCP and DHT ports this peer reaches us
+	// on, in place of Handshake.Port and DHTPort: a router may have mapped
+	// them to other numbers. It is asked as the connection starts.
+	Public func(pc *PeerConnection) (tcp, udp uint16)
 }
 
 // Launch starts the connection: First, then our extended handshake when
 // BEP 10 is on. Call it instead of Start.
 func (pc *PeerConnection) Launch(opts Options) {
-	pc.onExtended = opts.OnExtended
+	pc.onExtended, pc.onPort = opts.OnExtended, opts.OnPort
 	var first *Message
 	if opts.First != nil {
 		first = opts.First(pc.fast)
 	}
+	hs, dhtPort := opts.Handshake, opts.DHTPort
+	if opts.Public != nil {
+		tcp, udp := opts.Public(pc)
+		hs.Port = tcp
+		if dhtPort != 0 {
+			dhtPort = udp
+		}
+	}
 	pc.Start(first)
 	if pc.extended {
-		pc.Send(opts.Handshake.Message())
+		pc.Send(hs.Message())
+	}
+	if dhtPort != 0 && pc.remoteDHT {
+		pc.Send(&Message{ID: MsgPort, Payload: binary.BigEndian.AppendUint16(nil, dhtPort)})
 	}
 }
 
