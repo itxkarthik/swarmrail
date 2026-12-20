@@ -53,6 +53,7 @@ type TrackerStatus struct {
 	NextAt                time.Time
 	Interval, MinInterval time.Duration
 	Peers                 int
+	Counts                Counts
 	Err                   error
 }
 
@@ -91,6 +92,7 @@ type trackerState struct {
 	interval    time.Duration
 	minInterval time.Duration
 	peers       int
+	counts      Counts
 	err         error
 }
 
@@ -219,6 +221,9 @@ func (a *Announcer) announce(ctx context.Context, u *unit, now time.Time) {
 				t.leeching = req.Left > 0
 			}
 			t.interval, t.minInterval, t.peers = resp.Interval, resp.MinInterval, len(resp.Peers)
+			if resp.Counts.Known {
+				t.counts = resp.Counts // else keep the last known
+			}
 			if resp.TrackerID != "" {
 				t.id = resp.TrackerID
 			}
@@ -334,7 +339,7 @@ func (a *Announcer) Snapshot() []TrackerStatus {
 		for _, tier := range u.tiers {
 			for _, t := range tier {
 				out = append(out, TrackerStatus{URL: t.url, Tier: t.tier, NextAt: next,
-					Interval: t.interval, MinInterval: t.minInterval, Peers: t.peers, Err: t.err})
+					Interval: t.interval, MinInterval: t.minInterval, Peers: t.peers, Counts: t.counts, Err: t.err})
 			}
 		}
 	}

@@ -66,10 +66,16 @@ type AnnounceResponse struct {
 	MinInterval time.Duration
 	TrackerID   string // "tracker id", to echo on later announces
 	Warning     string // "warning message", sanitised for display
+	Counts      Counts // seeds and leechers, when the tracker said
 }
 
 func announceOne(ctx context.Context, announceURL string, request AnnounceRequest) (AnnounceResponse, error) {
 	response, err := announceByScheme(ctx, announceURL, request)
+	if err == nil && !response.Counts.Known && request.Event != EventStopped {
+		if c, err := scrapeHTTP(ctx, announceURL, request.InfoHash); err == nil { // best effort
+			response.Counts = c
+		}
+	}
 	return response, redactURL(err)
 }
 
@@ -170,6 +176,7 @@ func combineFamilies(results []familyResult) (AnnounceResponse, error) {
 		out.MinInterval = max(out.MinInterval, r.resp.MinInterval)
 		out.TrackerID = cmp.Or(out.TrackerID, r.resp.TrackerID)
 		out.Warning = cmp.Or(out.Warning, r.resp.Warning)
+		out.Counts = out.Counts.Max(r.resp.Counts)
 	}
 	switch {
 	case ok:

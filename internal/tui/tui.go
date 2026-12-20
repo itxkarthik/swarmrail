@@ -306,9 +306,11 @@ func trackerLine(trackers []tracker.TrackerStatus) string {
 		return "Trackers: none"
 	}
 	working := 0
+	var swarm tracker.Counts
 	var next time.Time
 	var lastErr error
 	for _, t := range trackers {
+		swarm = swarm.Max(t.Counts)
 		if t.Err != nil {
 			lastErr = t.Err
 		} else if t.Interval > 0 {
@@ -319,6 +321,9 @@ func trackerLine(trackers []tracker.TrackerStatus) string {
 		}
 	}
 	line := fmt.Sprintf("Trackers: %d/%d working", working, len(trackers))
+	if swarm.Known {
+		line += fmt.Sprintf(" · swarm: %d seeds, %d leechers", swarm.Seeds, swarm.Leechers)
+	}
 	if wait := time.Until(next); !next.IsZero() && wait > 0 {
 		line += fmt.Sprintf(" · next announce in %s", wait.Round(time.Second))
 	}

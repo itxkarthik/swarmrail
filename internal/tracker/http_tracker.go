@@ -104,30 +104,37 @@ func announceHTTP(ctx context.Context, client *http.Client, announceURL string, 
 	if err != nil {
 		return AnnounceResponse{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildAnnounceURL(parsedURL, request), nil)
+	body, err := getTracker(ctx, client, buildAnnounceURL(parsedURL, request))
 	if err != nil {
 		return AnnounceResponse{}, err
+	}
+	return parseHTTPResponse(body)
+}
+
+// getTracker fetches target from a tracker: a 2xx reply of at most
+// maxTrackerResponse bytes.
+func getTracker(ctx context.Context, client *http.Client, target string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
-		return AnnounceResponse{}, err
+		return nil, err
 	}
-	// Close the response body when done
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return AnnounceResponse{}, fmt.Errorf("tracker returned HTTP %s", resp.Status)
+		return nil, fmt.Errorf("tracker returned HTTP %s", resp.Status)
 	}
-	// Read the response body
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTrackerResponse+1))
 	if err != nil {
-		return AnnounceResponse{}, err
+		return nil, err
 	}
 	if len(body) > maxTrackerResponse {
-		return AnnounceResponse{}, fmt.Errorf("tracker reply exceeds %d bytes", maxTrackerResponse)
+		return nil, fmt.Errorf("tracker reply exceeds %d bytes", maxTrackerResponse)
 	}
-	// Parse the response body
-	return parseHTTPResponse(body)
+	return body, nil
 }
 
 // buildAnnounceURL appends the BEP 3 announce parameters to base.
@@ -246,7 +253,7 @@ func parseHTTPResponse(body []byte) (AnnounceResponse, error) {
 		minInterval = time.Duration(seconds) * time.Second
 		interval = max(interval, minInterval)
 	}
-	response := AnnounceResponse{Interval: interval, MinInterval: minInterval}
+	response := AnnounceResponse{Interval: interval, MinInterval: minInterval, Counts: countsFrom(top, "complete", "incomplete")}
 	if id, ok := top["tracker id"].(string); ok {
 		response.TrackerID = id
 	}

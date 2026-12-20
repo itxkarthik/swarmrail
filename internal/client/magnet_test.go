@@ -198,6 +198,10 @@ func newEventTracker(t *testing.T) (*eventTracker, string) {
 	port := hang.Addr().(*net.TCPAddr).Port
 	et := &eventTracker{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/announce" { // the scrape for counts
+			http.NotFound(w, r)
+			return
+		}
 		et.mu.Lock()
 		et.events = append(et.events, r.URL.Query().Get("event"))
 		et.ports = append(et.ports, r.URL.Query().Get("port"))

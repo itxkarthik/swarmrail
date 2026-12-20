@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -168,7 +169,12 @@ func parseUDPAnnounce(resp []byte, ipv6 bool) (AnnounceResponse, error) {
 	if interval <= 0 {
 		interval = DefaultAnnounceInterval
 	}
-	return AnnounceResponse{Peers: peers, Interval: interval}, nil
+	// leechers(4) seeders(4) follow the interval
+	counts := Counts{Leechers: int(binary.BigEndian.Uint32(resp[12:16])), Seeds: int(binary.BigEndian.Uint32(resp[16:20])), Known: true}
+	if counts.Leechers > math.MaxInt32 || counts.Seeds > math.MaxInt32 {
+		counts = Counts{}
+	}
+	return AnnounceResponse{Peers: peers, Interval: interval, Counts: counts}, nil
 }
 
 // roundTrip sends req and returns the first reply carrying txID. It

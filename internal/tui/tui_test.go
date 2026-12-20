@@ -167,6 +167,20 @@ func TestTrackerLineStripsControlCharacters(t *testing.T) {
 	}
 }
 
+func TestTrackerLineShowsSwarmSize(t *testing.T) {
+	line := trackerLine([]tracker.TrackerStatus{
+		{Interval: time.Minute, Counts: tracker.Counts{Seeds: 12, Leechers: 3, Known: true}},
+		{Interval: time.Minute, Counts: tracker.Counts{Seeds: 5, Leechers: 40, Known: true}},
+		{Interval: time.Minute},
+	})
+	if !strings.Contains(line, "swarm: 12 seeds, 40 leechers") {
+		t.Fatalf("line %q", line)
+	}
+	if line := trackerLine([]tracker.TrackerStatus{{Interval: time.Minute}}); strings.Contains(line, "swarm") {
+		t.Fatalf("unknown counts shown: %q", line)
+	}
+}
+
 func TestListenerLineShowsPortMapAndDHT(t *testing.T) {
 	s := &client.Stats{DHT: true, DHTNodes: 42}
 	if line := listenerLine(s); !strings.Contains(line, "port mapping: off") || !strings.Contains(line, "DHT: 42 nodes") {
