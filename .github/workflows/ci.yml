@@ -53,7 +53,8 @@ jobs:
             pex:FuzzDecode \
             tracker:FuzzParseHTTPResponse \
             tracker:FuzzParseUDPAnnounce \
-            dht:FuzzHandle; do
+            dht:FuzzHandle \
+            lsd:FuzzParse; do
             pkg="${target%%:*}"
             name="${target##*:}"
             go test "./internal/$pkg" -run '^$' -fuzz "^${name}\$" -fuzztime=20s

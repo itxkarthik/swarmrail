@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/dht"
+	"github.com/itxkarthik/swarmrail/internal/lsd"
 	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/pex"
@@ -51,7 +52,10 @@ type Config struct {
 	PortMapKey string
 	// DHT finds peers and announces us on public torrents; nil uses none.
 	// The caller runs it.
-	DHT    *dht.Server
+	DHT *dht.Server
+	// LSD announces public torrents on the local network and finds peers
+	// there (BEP 14).
+	LSD    bool
 	Logger *slog.Logger // nil discards
 	// Storage holds the payload; nil opens the files under OutputDir. The
 	// Torrent closes it.
@@ -300,6 +304,10 @@ func (t *Torrent) dht() *dht.Server {
 	return t.cfg.DHT
 }
 
+// useLSD reports whether this torrent is announced on the local network:
+// never a private one (BEP 27).
+func (t *Torrent) useLSD() bool { return t.cfg.LSD && !t.tf.Private }
+
 // DHT lookups: one every dhtInterval, announcing us (BEP 5 has peers
 // re-announce within 30 minutes), and one a minute while starved or until
 // an announce is taken.
@@ -453,6 +461,12 @@ func (t *Torrent) run(ctx context.Context) {
 	}
 	if t.dht() != nil {
 		wg.Go(func() { t.dhtLoop(ctx) })
+	}
+	if t.useLSD() {
+		wg.Go(func() {
+			lsd.Run(ctx, lsd.Config{InfoHash: t.tf.InfoHash, Port: t.listener.Port(), Logger: t.cfg.Logger,
+				Peers: func(a []netip.AddrPort) { t.swarm.Add(a, session.SourceLSD) }})
+		})
 	}
 	completed := make(chan struct{}, 1)
 	runErr := make(chan error, 1)

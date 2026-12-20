@@ -41,9 +41,10 @@ const (
 	SourceLink           // a magnet link's x.pe
 	SourcePEX
 	SourceDHT
+	SourceLSD // a neighbour on the local network (BEP 14)
 
 	// unverified are the sources anyone can fill with made-up addresses.
-	unverified = SourcePEX | SourceDHT
+	unverified = SourcePEX | SourceDHT | SourceLSD
 )
 
 // rank orders equally overdue addresses: ones a tracker or link vouched
