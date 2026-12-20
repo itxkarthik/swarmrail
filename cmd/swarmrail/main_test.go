@@ -116,9 +116,37 @@ func TestRunTrackerlessWithoutDHTFails(t *testing.T) {
 	}
 	oldArgs := os.Args
 	t.Cleanup(func() { os.Args = oldArgs })
-	os.Args = []string{"swarmrail", "-output", dir, "-port", strconv.Itoa(port), "-no-portmap", path}
+	os.Args = []string{"swarmrail", "-output", dir, "-port", strconv.Itoa(port), "-no-portmap", "-no-lsd", path}
 	if err := run(); !errors.Is(err, errNoSources) {
 		t.Fatalf("run = %v, want %v", err, errNoSources)
+	}
+}
+
+// LSD alone is a source: a trackerless public torrent with -no-dht may
+// still find a seeder on the LAN.
+func TestRunTrackerlessWithLSDStarts(t *testing.T) {
+	dir := t.TempDir()
+	data, err := bencode.Marshal(map[string]any{
+		"info": map[string]any{"name": "x.bin", "length": int64(4), "piece length": int64(4),
+			"pieces": string(make([]byte, 20))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "x.torrent")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldArgs, oldNotify := os.Args, signalNotifyContext
+	t.Cleanup(func() { os.Args, signalNotifyContext = oldArgs, oldNotify })
+	os.Args = []string{"swarmrail", "-output", dir, "-port", "0", "-no-dht", "-no-portmap", path}
+	signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(parent)
+		time.AfterFunc(300*time.Millisecond, cancel) // later than the source checks, so their error would show
+		return ctx, cancel
+	}
+	if err := run(); err != nil {
+		t.Fatalf("run = %v, want a start", err)
 	}
 }
 
@@ -155,6 +183,15 @@ func TestHasSourcesDHT(t *testing.T) {
 	public, private := &torrent.TorrentFile{}, &torrent.TorrentFile{Private: true}
 	if !hasSources(public, nil, true) || hasSources(public, nil, false) || hasSources(private, nil, true) {
 		t.Fatal("DHT sources misjudged")
+	}
+}
+
+func TestFlagsLSD(t *testing.T) {
+	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.cfg.LSD {
+		t.Fatalf("default: LSD %v, err %v", o.cfg.LSD, err)
+	}
+	if o, err := parseFlags([]string{"-no-lsd", "x.torrent"}, io.Discard); err != nil || o.cfg.LSD {
+		t.Fatalf("-no-lsd: LSD %v, err %v", o.cfg.LSD, err)
 	}
 }
 

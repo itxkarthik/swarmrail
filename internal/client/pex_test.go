@@ -1,6 +1,7 @@
 package client
 
 import (
+	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"net/netip"
 	"slices"
 	"testing"
@@ -54,6 +55,18 @@ func TestPEXThreePeers(t *testing.T) {
 	l1Addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), l1.Stats().Port)
 	l2 := leech(l1Addr)
 	waitUntil(t, "L2 to connect to S, heard of by PEX", func() bool { return connectedTo(l2, seed) })
+}
+
+func TestPrivateTorrentNoLSD(t *testing.T) {
+	tf := &torrent.TorrentFile{}
+	on := &Torrent{cfg: Config{LSD: true}, tf: tf}
+	if !on.useLSD() || (&Torrent{tf: tf}).useLSD() {
+		t.Fatal("public torrent: LSD should follow Config.LSD")
+	}
+	tf.Private = true
+	if on.useLSD() {
+		t.Fatal("private torrent uses LSD")
+	}
 }
 
 func TestPrivateTorrentNoPEX(t *testing.T) {
