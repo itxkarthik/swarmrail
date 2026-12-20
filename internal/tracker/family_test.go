@@ -73,6 +73,10 @@ func TestAnnounceHTTPBothFamilies(t *testing.T) {
 	var hits4, hits6 atomic.Int32
 	var port4, port6 atomic.Value
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/announce" { // the scrape for counts
+			http.NotFound(w, r)
+			return
+		}
 		ap := netip.MustParseAddrPort(r.RemoteAddr)
 		peer := "\xc0\x00\x02\x01\x1a\xe1" // 192.0.2.1:6881
 		key := "peers"

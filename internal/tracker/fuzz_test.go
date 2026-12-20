@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"encoding/binary"
+	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"testing"
 )
 
@@ -18,9 +19,15 @@ func FuzzParseHTTPResponse(f *testing.F) {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
+		if c, err := parseScrape(body, torrent.InfoHash{}); err == nil && (c.Seeds < 0 || c.Leechers < 0) {
+			t.Fatalf("scrape accepted negative counts %+v", c)
+		}
 		resp, err := parseHTTPResponse(body)
 		if err != nil {
 			return
+		}
+		if c := resp.Counts; c.Known && (c.Seeds < 0 || c.Leechers < 0) {
+			t.Fatalf("accepted negative counts %+v", c)
 		}
 		if resp.Interval <= 0 {
 			t.Fatalf("accepted non-positive interval %s", resp.Interval)
