@@ -152,8 +152,20 @@ func WriteMessage(w io.Writer, msg *Message) error {
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(1+len(msg.Payload)))
 	hdr[4] = byte(msg.ID)
 	bufs := net.Buffers{hdr[:], msg.Payload}
-	_, err := bufs.WriteTo(w)
+	var err error
+	if bw, ok := w.(buffersWriter); ok {
+		_, err = bw.WriteBuffers(bufs)
+	} else {
+		_, err = bufs.WriteTo(w)
+	}
 	return err
+}
+
+// buffersWriter is a connection that sends several buffers in one write,
+// as an encrypted one does; for any writer but a socket, net.Buffers makes
+// a write, so a packet, per buffer.
+type buffersWriter interface {
+	WriteBuffers(net.Buffers) (int64, error)
 }
 
 func ParseBitfield(payload []byte, totalPieces int) []bool {

@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"net"
 	"sync"
 	"time"
@@ -146,7 +147,13 @@ func (l *PeerListener) handle(ctx context.Context, conn net.Conn) {
 	}()
 
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	remoteID, reserved, err := peer.AcceptHandshake(conn, l.torrent.InfoHash, l.peerID)
+	stream, err := mse.Accept(conn, l.torrent.InfoHash, l.opts.Encryption)
+	if err != nil {
+		stopCancel()
+		l.reject(conn, err)
+		return
+	}
+	remoteID, reserved, err := peer.AcceptHandshake(stream, l.torrent.InfoHash, l.peerID)
 	if err != nil {
 		stopCancel()
 		l.reject(conn, err)
@@ -164,7 +171,7 @@ func (l *PeerListener) handle(ctx context.Context, conn net.Conn) {
 		l.reject(conn, errors.New("peer limit reached"))
 		return
 	}
-	connection := peer.NewInboundPeerConnection(conn, remoteID)
+	connection := peer.NewInboundPeerConnection(stream, remoteID)
 	connection.SetExtensions(reserved)
 	connection.ConfigureTorrent(len(l.torrent.PieceHashes), l.torrent.PieceLength, l.torrent.Length)
 	connection.SetBitfield(make([]bool, len(l.torrent.PieceHashes)))

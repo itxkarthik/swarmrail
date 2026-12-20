@@ -1,6 +1,7 @@
 package client
 
 import (
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"net/netip"
 	"slices"
@@ -55,6 +56,28 @@ func TestPEXThreePeers(t *testing.T) {
 	l1Addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), l1.Stats().Port)
 	l2 := leech(l1Addr)
 	waitUntil(t, "L2 to connect to S, heard of by PEX", func() bool { return connectedTo(l2, seed) })
+}
+
+// #42: -encryption reaches both the listener and our dials: a seeder that
+// requires encryption turns away a peer that dials in plain.
+func TestEncryptionPolicyReachesPeers(t *testing.T) {
+	tf, payload := infoTorrent(t, "enc.bin")
+	seed := newSeeder(t, tf, payload, Config{Encryption: mse.Require})
+	defer seed.Close()
+	seed.Start(t.Context())
+	if got := seed.peerOptions().Encryption; got != mse.Require {
+		t.Fatalf("dial policy %v", got)
+	}
+	ap := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), seed.Stats().Port)
+	if conn, _, _, err := peer.DialHandshake(t.Context(), tf.InfoHash, ap, peer.PeerID{5}, mse.Disable); err == nil {
+		conn.Close()
+		t.Fatal("plain peer accepted by a seeder that requires encryption")
+	}
+	conn, _, _, err := peer.DialHandshake(t.Context(), tf.InfoHash, ap, peer.PeerID{5}, mse.Require)
+	if err != nil {
+		t.Fatalf("encrypted peer: %v", err)
+	}
+	conn.Close()
 }
 
 func TestPrivateTorrentNoLSD(t *testing.T) {

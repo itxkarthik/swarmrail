@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"testing"
 )
 
@@ -375,5 +376,27 @@ func BenchmarkReadMessagePiece(b *testing.B) {
 func TestWriteMessageAllocsDoNotCopyPayload(t *testing.T) {
 	if got := testing.Benchmark(BenchmarkWriteMessagePiece).AllocedBytesPerOp(); got >= 1024 {
 		t.Fatalf("WriteMessage allocates %d bytes per 16 KiB piece, want < 1024", got)
+	}
+}
+
+// buffersConn stands for an encrypted connection: it takes a message's
+// parts in one call, which net.Buffers would split into one write each.
+type buffersConn struct {
+	calls int
+	bytes.Buffer
+}
+
+func (c *buffersConn) WriteBuffers(b net.Buffers) (int64, error) {
+	c.calls++
+	return b.WriteTo(&c.Buffer)
+}
+
+func TestWriteMessageUsesWriteBuffers(t *testing.T) {
+	var w buffersConn
+	if err := WriteMessage(&w, BuildRequest(1, 2, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if w.calls != 1 || w.Len() != 4+1+12 {
+		t.Fatalf("%d WriteBuffers calls, %d bytes; want 1 call of 17 bytes", w.calls, w.Len())
 	}
 }

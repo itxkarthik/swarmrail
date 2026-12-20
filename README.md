@@ -20,6 +20,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - automatic port mapping on the home router with PCP, NAT-PMP, or UPnP IGD
 - DHT (BEP 5) over IPv4 and IPv6 (BEP 32): trackerless torrents and magnet links, PORT messages
 - Local Service Discovery (BEP 14): peers on the same network, by multicast
+- encrypted peer connections (MSE/PE), preferred by default, so ISPs cannot spot and throttle the traffic
 - rarest-first piece selection with endgame fallback
 - SHA1 verification and disk writes
 - resume state saved as `.gtstate`
@@ -74,12 +75,17 @@ go build -o swarmrail ./cmd/swarmrail
 # Find peers through trackers only, not the DHT
 ./swarmrail --no-dht --output /downloads path/to/file.torrent
 
+# Only talk to peers over encrypted connections
+./swarmrail --encryption require --output /downloads path/to/file.torrent
+
 # Cap the download at 2 MB/s and the upload at 500 KB/s
 ./swarmrail --max-down 2M --max-up 500K --output /downloads path/to/file.torrent
 
 # Magnet link (quote it: it contains &)
 ./swarmrail --output /downloads 'magnet:?xt=urn:btih:...&tr=udp://tracker.example:1337'
 ```
+
+Peer connections are encrypted with Message Stream Encryption (MSE, also called Protocol Encryption), which many ISPs' traffic shaping cannot see through and some swarms require. With the default `--encryption prefer`, SwarmRail encrypts every connection it opens, dials a peer again in plain BitTorrent if the peer hangs up on the key exchange (one that stays silent until the deadline is not retried), and accepts incoming peers either way. `require` refuses anything that is not RC4 encrypted end to end, and `disable` never encrypts. The key exchange is 768-bit Diffie-Hellman, then RC4 with the first 1 KiB of keystream dropped, as the spec says. It hides the traffic; it does not authenticate anyone, and RC4 is weak, so treat it as obfuscation, not privacy. Incoming handshakes are bounded: weak public keys are refused, padding past 512 bytes ends the handshake, and it must finish within 10 seconds.
 
 Rates count piece data only, in bytes per second with decimal K, M and G (500K is 500,000 bytes/s), and 0 is unlimited. In the TUI, `d` and `u` lower the download and upload limit one step (10K, 20K, 50K, … 100M; the first step down from unlimited is the one below the current speed), `D` and `U` raise it, and past 100M it is unlimited again. Uploads wait for their share before each 16 KiB block is read from disk. Downloads are held back where they start: a block is requested only when the limit allows it, so nothing arrives faster than asked for and peers' connections are never stalled. A webseed fetches a whole piece at full speed, and its next fetch waits until the limit has caught up.
 
@@ -95,7 +101,7 @@ go test ./... -race -count=1
 go test ./internal/bencode -run '^$' -fuzz '^FuzzDecode$' -fuzztime=1m
 ```
 
-Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, `tracker.FuzzParseUDPAnnounce`, `dht.FuzzHandle`, and `lsd.FuzzParse`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
+Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, `tracker.FuzzParseUDPAnnounce`, `dht.FuzzHandle`, `lsd.FuzzParse`, and `mse.FuzzAccept`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
 
 ## Architecture
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"log/slog"
 	"math"
@@ -70,6 +71,10 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	noPortMap := fs.Bool("no-portmap", false, "do not open the listen port on the router (PCP, NAT-PMP, UPnP)")
 	noDHT := fs.Bool("no-dht", false, "do not use the DHT to find peers (never used on private torrents)")
 	noLSD := fs.Bool("no-lsd", false, "do not announce on or search the local network (never used on private torrents)")
+	fs.Func("encryption", "peer connection encryption (MSE): prefer, require or disable (default prefer)", func(s string) (err error) {
+		o.cfg.Encryption, err = mse.ParsePolicy(s)
+		return err
+	})
 	fs.Func("max-down", "cap the download rate in bytes per second, e.g. 500K or 2M (default: unlimited)", func(s string) (err error) {
 		o.cfg.MaxDown, err = parseRate(s)
 		return err

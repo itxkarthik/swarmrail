@@ -3,6 +3,7 @@ package peer
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"maps"
 	"math"
 
@@ -142,6 +143,9 @@ type Options struct {
 	// on, in place of Handshake.Port and DHTPort: a router may have mapped
 	// them to other numbers. It is asked as the connection starts.
 	Public func(pc *PeerConnection) (tcp, udp uint16)
+	// Encryption is the MSE policy for dialling this peer and, on a
+	// listener, for accepting peers.
+	Encryption mse.Policy
 }
 
 // Launch starts the connection: First, then our extended handshake when
