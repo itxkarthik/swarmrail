@@ -138,3 +138,17 @@ func TestWaitIsNotDelayedByLaterWaiters(t *testing.T) {
 		t.Errorf("first waiter done after %v, want about 100ms", got)
 	}
 }
+
+// Bytes sent while unlimited are free: capping later must not make new
+// sends pay for them.
+func TestWaitUnlimitedLeavesNoDebt(t *testing.T) {
+	l := New(0)
+	if err := l.Wait(context.Background(), 100<<20); err != nil {
+		t.Fatal(err)
+	}
+	l.SetRate(1_000_000)
+	time.Sleep(20 * time.Millisecond)
+	if got := l.Available(); got == 0 {
+		t.Fatal("no allowance 20ms after capping: unlimited sends left a debt")
+	}
+}

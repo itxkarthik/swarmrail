@@ -104,6 +104,10 @@ func (l *Limiter) Wait(ctx context.Context, n int) error {
 		return nil
 	}
 	l.mu.Lock()
+	if l.rate == 0 { // unlimited: nothing to charge, as in Take
+		l.mu.Unlock()
+		return nil
+	}
 	l.refill()
 	l.tokens -= float64(n)
 	// Paid once refills cover the debt up to this charge; later charges
