@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"net"
 	"os"
@@ -209,6 +210,18 @@ func TestFlagsRateLimits(t *testing.T) {
 	}
 	if _, err := parseFlags([]string{"-max-down", "lots", "x.torrent"}, io.Discard); err == nil {
 		t.Fatal("bad -max-down accepted")
+	}
+}
+
+func TestFlagsEncryption(t *testing.T) {
+	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || o.cfg.Encryption != mse.Prefer {
+		t.Fatalf("default: %v, err %v", o.cfg.Encryption, err)
+	}
+	if o, err := parseFlags([]string{"-encryption", "require", "x.torrent"}, io.Discard); err != nil || o.cfg.Encryption != mse.Require {
+		t.Fatalf("require: %v, err %v", o.cfg.Encryption, err)
+	}
+	if _, err := parseFlags([]string{"-encryption", "maybe", "x.torrent"}, io.Discard); err == nil {
+		t.Fatal("bad -encryption accepted")
 	}
 }
 

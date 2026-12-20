@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,7 +235,7 @@ func TestConnectToPeersWithIDUsesAnnouncedPeerID(t *testing.T) {
 		Name:        "test.torrent",
 	}
 	addr := listener.Addr().(*net.TCPAddr)
-	pc, err := Dial(context.Background(), tf, addr.AddrPort(), announcedPeerID, Options{})
+	pc, err := Dial(context.Background(), tf, addr.AddrPort(), announcedPeerID, Options{Encryption: mse.Disable})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -386,7 +389,7 @@ func TestConnectToPeersSendsBitfieldFirstAndNoInterested(t *testing.T) {
 	bitfield := func(bool) *Message { return &Message{ID: MsgBitfield, Payload: []byte{0x80}} }
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if pc, err := Dial(ctx, tf, addr.AddrPort(), [20]byte{8}, Options{First: bitfield}); err == nil {
+	if pc, err := Dial(ctx, tf, addr.AddrPort(), [20]byte{8}, Options{First: bitfield, Encryption: mse.Disable}); err == nil {
 		defer pc.Close()
 	}
 
@@ -421,7 +424,7 @@ func TestConnectToPeersRejectsSelfConnection(t *testing.T) {
 
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 1, Length: 1}
 	addr := listener.Addr().(*net.TCPAddr)
-	pc, err := Dial(context.Background(), tf, addr.AddrPort(), localID, Options{})
+	pc, err := Dial(context.Background(), tf, addr.AddrPort(), localID, Options{Encryption: mse.Disable})
 	if pc != nil || !errors.Is(err, ErrSelfConnection) {
 		t.Fatalf("Dial = %v, %v; want nil, ErrSelfConnection", pc, err)
 	}
@@ -452,7 +455,7 @@ func TestGeneratePeerIDAlphabetUniform(t *testing.T) {
 func connectAll(tf *torrent.TorrentFile, peers []netip.AddrPort) []*PeerConnection {
 	var connections []*PeerConnection
 	for _, ap := range peers {
-		if pc, err := Dial(context.Background(), tf, ap, GeneratePeerID(), Options{}); err == nil {
+		if pc, err := Dial(context.Background(), tf, ap, GeneratePeerID(), Options{Encryption: mse.Disable}); err == nil {
 			connections = append(connections, pc)
 		}
 	}
@@ -481,12 +484,102 @@ func TestDialReturnsPromptlyFromSilentPeer(t *testing.T) {
 	}()
 	tf := &torrent.TorrentFile{InfoHash: infoHash, PieceHashes: make([][20]byte, 1), PieceLength: 16384, Length: 16384}
 	start := time.Now()
-	pc, err := Dial(t.Context(), tf, listener.Addr().(*net.TCPAddr).AddrPort(), PeerID{8}, Options{})
+	pc, err := Dial(t.Context(), tf, listener.Addr().(*net.TCPAddr).AddrPort(), PeerID{8}, Options{Encryption: mse.Disable})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pc.Close()
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("Dial took %v with a silent peer", d)
+	}
+}
+
+// #42: with mse.Prefer, a peer that knows no MSE closes on the key
+// exchange and is redialled in plain; mse.Require gives up on it. A peer
+// that requires encryption gets it from Prefer and refuses Disable.
+func TestDialHandshakeEncryption(t *testing.T) {
+	ih := torrent.InfoHash{1}
+	serve := func(t *testing.T, accept func(net.Conn) (net.Conn, error)) (netip.AddrPort, *atomic.Int32) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		var conns atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conns.Add(1)
+				go func() {
+					defer c.Close()
+					if s, err := accept(c); err == nil {
+						if _, _, err := AcceptHandshake(s, ih, PeerID{9}); err == nil {
+							io.Copy(io.Discard, s)
+						}
+					}
+				}()
+			}
+		}()
+		return netip.MustParseAddrPort(ln.Addr().String()), &conns
+	}
+	plainOnly := func(c net.Conn) (net.Conn, error) { return c, nil }
+	mseOnly := func(c net.Conn) (net.Conn, error) { return mse.Accept(c, ih, mse.Require) }
+	for name, c := range map[string]struct {
+		server func(net.Conn) (net.Conn, error)
+		policy mse.Policy
+		ok     bool
+		conns  int32
+	}{
+		"plain peer, prefer":  {plainOnly, mse.Prefer, true, 2},
+		"plain peer, require": {plainOnly, mse.Require, false, 1},
+		"MSE peer, prefer":    {mseOnly, mse.Prefer, true, 1},
+		"MSE peer, disable":   {mseOnly, mse.Disable, false, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ap, conns := serve(t, c.server)
+			conn, id, _, err := DialHandshake(t.Context(), ih, ap, PeerID{8}, c.policy)
+			if (err == nil) != c.ok {
+				t.Fatalf("err %v, want success %v", err, c.ok)
+			}
+			if err == nil {
+				defer conn.Close()
+				if id != (PeerID{9}) {
+					t.Fatalf("remote id %x", id)
+				}
+			}
+			if got := conns.Load(); got != c.conns {
+				t.Fatalf("%d connections, want %d", got, c.conns)
+			}
+		})
+	}
+}
+
+// A peer that hangs up on the key exchange may only speak plain: retry.
+// One that stays silent until the deadline will be as silent in plain:
+// a retry would only double the wait.
+func TestRetryPlain(t *testing.T) {
+	ctx := t.Context()
+	hungUp := fmt.Errorf("encryption: %w: %w", errKeyExchange, io.EOF)
+	silent := fmt.Errorf("encryption: %w: %w", errKeyExchange, os.ErrDeadlineExceeded)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for name, c := range map[string]struct {
+		ctx  context.Context
+		enc  mse.Policy
+		err  error
+		want bool
+	}{
+		"hung up, prefer":  {ctx, mse.Prefer, hungUp, true},
+		"hung up, require": {ctx, mse.Require, hungUp, false},
+		"silent":           {ctx, mse.Prefer, silent, false},
+		"handshake failed": {ctx, mse.Prefer, ErrInvalidHandshake, false},
+		"cancelled":        {cancelled, mse.Prefer, hungUp, false},
+	} {
+		if got := retryPlain(c.ctx, c.enc, c.err); got != c.want {
+			t.Errorf("%s: retry %v, want %v", name, got, c.want)
+		}
 	}
 }

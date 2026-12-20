@@ -5,6 +5,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -50,7 +51,10 @@ type Config struct {
 	// MaxDown and MaxUp cap the payload rates in bytes per second; 0 is
 	// unlimited. SetLimits changes them while running.
 	MaxDown, MaxUp int64
-	PortMap        bool // open the listen port on the router (PCP, NAT-PMP or UPnP)
+	// Encryption is the MSE policy for peer connections; the zero value
+	// prefers encryption.
+	Encryption mse.Policy
+	PortMap    bool // open the listen port on the router (PCP, NAT-PMP or UPnP)
 	// PortMapKey is the file keeping the PCP secret across restarts; ""
 	// makes a new one each run.
 	PortMapKey string
@@ -395,10 +399,11 @@ func (t *Torrent) peerOptions() peer.Options {
 		onPort = func(pc *peer.PeerConnection, port uint16) { d.AddNode(netip.AddrPortFrom(pc.AddrPort().Addr(), port)) }
 	}
 	return peer.Options{
-		DHTPort: dhtPort,
-		OnPort:  onPort,
-		Public:  t.publicPorts,
-		First:   t.m.BitfieldMessage,
+		DHTPort:    dhtPort,
+		OnPort:     onPort,
+		Encryption: t.cfg.Encryption,
+		Public:     t.publicPorts,
+		First:      t.m.BitfieldMessage,
 		Handshake: peer.ExtHandshake{
 			M: m, MetadataSize: len(t.tf.Info), Port: t.listener.Port(), Version: clientVersion,
 		},

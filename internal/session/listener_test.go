@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -250,5 +252,53 @@ func TestPeerListenerAcceptsBothFamilies(t *testing.T) {
 	}
 	if got := listener.Snapshot().Accepted; got != 2 {
 		t.Fatalf("accepted %d, want one IPv4 and one IPv6 peer", got)
+	}
+}
+
+// #42: the listener takes encrypted and plain peers by default, and only
+// encrypted ones when encryption is required.
+func TestPeerListenerEncryption(t *testing.T) {
+	for name, c := range map[string]struct {
+		listener, dialer mse.Policy
+		ok               bool
+	}{
+		"encrypted peer":          {mse.Prefer, mse.Require, true},
+		"plain peer":              {mse.Prefer, mse.Disable, true},
+		"plain peer, required":    {mse.Require, mse.Disable, false},
+		"encrypted peer, refused": {mse.Disable, mse.Require, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tf := &torrent.TorrentFile{Name: "enc", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
+			manager := piece.NewManager(tf, nil)
+			listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener.SetOptions(peer.Options{Encryption: c.listener})
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- listener.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+
+			ap := netip.MustParseAddrPort(listener.Addr().String())
+			conn, _, _, err := peer.DialHandshake(ctx, tf.InfoHash, ap, [20]byte{3}, c.dialer)
+			if (err == nil) != c.ok {
+				t.Fatalf("dial: %v, want success %v", err, c.ok)
+			}
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			waitFor(t, func() bool { return len(manager.Peers()) == 1 })
+		})
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
 	}
 }

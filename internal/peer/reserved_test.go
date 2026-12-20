@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"net"
 	"testing"
@@ -91,7 +92,7 @@ func TestDialSetsExtensions(t *testing.T) {
 		_, _ = conn.Write(remoteHandshake(tf.InfoHash, [20]byte{9}, Reserved{5: 0x10}))
 		_, _ = io.Copy(io.Discard, conn)
 	}()
-	pc, err := Dial(context.Background(), tf, ln.Addr().(*net.TCPAddr).AddrPort(), [20]byte{8}, Options{})
+	pc, err := Dial(context.Background(), tf, ln.Addr().(*net.TCPAddr).AddrPort(), [20]byte{8}, Options{Encryption: mse.Disable})
 	if err != nil {
 		t.Fatal(err)
 	}
