@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"net"
 	"net/netip"
 	"runtime"
@@ -935,5 +936,32 @@ func TestHashersBoundedByGOMAXPROCS(t *testing.T) {
 	}
 	if g.maxSeen == 0 {
 		t.Fatal("no write started")
+	}
+}
+
+// A peer with nothing we need leaves the download allowance full. The
+// limit timer must then stay off: firing at once would refill the same
+// peer forever and spin the loop.
+func TestLimitWakeIdlesWithFullAllowance(t *testing.T) {
+	tf := &torrent.TorrentFile{Length: blockSize, PieceLength: blockSize, PieceHashes: make([][20]byte, 1)}
+	m := NewManager(tf, nil)
+	full := ratelimit.New(1e9)
+	time.Sleep(time.Millisecond) // the allowance refills past one block
+	m.SetLimits(full, nil)
+	l := newLoop(m, NewMemStorage(tf.Length))
+	l.throttled = true
+	l.armLimitWake()
+	select {
+	case <-l.limitWake.C:
+		t.Fatal("limit timer fired with a full allowance")
+	case <-time.After(50 * time.Millisecond):
+	}
+	m.SetLimits(ratelimit.New(1e6), nil) // empty: a block is 16 ms away
+	l.throttled = true
+	l.armLimitWake()
+	select {
+	case <-l.limitWake.C:
+	case <-time.After(time.Second):
+		t.Fatal("limit timer never fired while short of allowance")
 	}
 }

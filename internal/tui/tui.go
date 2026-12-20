@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ import (
 type Source interface {
 	Stats() *client.Stats
 	Reannounce() (retryAfter time.Duration, ok bool)
+	Limits() (down, up int64) // bytes per second; 0 is unlimited
+	SetLimits(down, up int64)
 }
 
 type TickMsg struct{}
@@ -35,18 +38,71 @@ type transferSample struct {
 
 type keyMap struct {
 	Reannounce key.Binding
+	DownLimit  key.Binding // d lowers it, D raises it
+	UpLimit    key.Binding // u lowers it, U raises it
 	Quit       key.Binding
 }
 
 func defaultKeyMap() keyMap {
 	return keyMap{
 		Reannounce: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reannounce")),
+		DownLimit:  key.NewBinding(key.WithKeys("d", "D"), key.WithHelp("d/D", "download limit")),
+		UpLimit:    key.NewBinding(key.WithKeys("u", "U"), key.WithHelp("u/U", "upload limit")),
 		Quit:       key.NewBinding(key.WithKeys("q", "esc", "ctrl+c"), key.WithHelp("q", "quit")),
 	}
 }
 
-func (k keyMap) ShortHelp() []key.Binding  { return []key.Binding{k.Reannounce, k.Quit} }
-func (k keyMap) FullHelp() [][]key.Binding { return [][]key.Binding{{k.Reannounce, k.Quit}} }
+func (k keyMap) ShortHelp() []key.Binding {
+	return []key.Binding{k.Reannounce, k.DownLimit, k.UpLimit, k.Quit}
+}
+func (k keyMap) FullHelp() [][]key.Binding { return [][]key.Binding{k.ShortHelp()} }
+
+// limitSteps are the rates the limit keys move between, in bytes/s.
+var limitSteps = []int64{10e3, 20e3, 50e3, 100e3, 200e3, 500e3, 1e6, 2e6, 5e6, 10e6, 20e6, 50e6, 100e6}
+
+// nextLimit is the limit one step below or above cur; 0 is unlimited. The
+// first step down from unlimited is the one below speed, the rate now, so
+// a single key press slows the transfer.
+func nextLimit(cur int64, speed float64, lower bool) int64 {
+	if !lower {
+		if cur == 0 {
+			return 0
+		}
+		for _, s := range limitSteps {
+			if s > cur {
+				return s
+			}
+		}
+		return 0 // past the top step
+	}
+	ceiling := float64(cur)
+	if cur == 0 {
+		ceiling = speed
+		if speed == 0 {
+			ceiling = math.Inf(1)
+		}
+	}
+	for _, s := range slices.Backward(limitSteps) {
+		if float64(s) < ceiling {
+			return s
+		}
+	}
+	if cur > 0 {
+		return cur // already below every step: lowering never raises
+	}
+	return limitSteps[0]
+}
+
+func limitText(rate int64) string {
+	if rate == 0 {
+		return "unlimited"
+	}
+	return formatSpeed(float64(rate))
+}
+
+func limitLine(down, up int64) string {
+	return fmt.Sprintf("Limits: down %s · up %s", limitText(down), limitText(up))
+}
 
 type Model struct {
 	src              Source
@@ -124,6 +180,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancel()
 			}
 			return m, tea.Quit
+		case key.Matches(msg, m.keys.DownLimit), key.Matches(msg, m.keys.UpLimit):
+			down, up := m.src.Limits()
+			lower := msg.String() == "d" || msg.String() == "u"
+			if key.Matches(msg, m.keys.DownLimit) {
+				down = nextLimit(down, m.downloadRate, lower)
+			} else {
+				up = nextLimit(up, m.uploadRate, lower)
+			}
+			m.src.SetLimits(down, up)
+			m.localStatus = limitLine(down, up)
+			m.localStatusUntil = time.Now().Add(3 * time.Second)
+			return m, tea.Batch(cmds...) // d and u are also the table's half-page keys
 		case key.Matches(msg, m.keys.Reannounce):
 			switch retryAfter, ok := m.src.Reannounce(); {
 			case ok:
@@ -286,7 +354,7 @@ func (m Model) renderMain(s *client.Stats, pct float64) string {
 	sources := SectionStyle.Render("Sources") + "\n" + m.sources.View()
 	parts := []string{header, m.spinner.View() + " " + status, progressLine, m.renderStats(m.width < 70, innerWidth)}
 	info := lipgloss.NewStyle().Foreground(grayLight).MaxWidth(innerWidth)
-	parts = append(parts, info.Render(trackerLine(s.Trackers)), info.Render(listenerLine(s)))
+	parts = append(parts, info.Render(trackerLine(s.Trackers)), info.Render(listenerLine(s)), info.Render(limitLine(m.src.Limits())))
 	if m.width >= 100 && m.height >= 22 {
 		piecePanel := lipgloss.NewStyle().Width(m.pieceMapWidth).Render(m.renderPieceMap(s))
 		sourcePanel := lipgloss.NewStyle().Width(m.sources.Width()).Render(sources)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"net"
 	"net/netip"
 	"slices"
@@ -104,6 +105,7 @@ type PeerConnection struct {
 
 	// Upload callback: set by Manager to serve piece data from disk
 	getPieceData func(PieceWork) ([]byte, bool)
+	upLimit      *ratelimit.Limiter // charged before each block is read; guarded by handlerMu
 	handlerMu    sync.RWMutex
 }
 
@@ -429,6 +431,12 @@ func (pc *PeerConnection) uploader() {
 			if !ok {
 				break
 			}
+			pc.handlerMu.RLock()
+			limit := pc.upLimit
+			pc.handlerMu.RUnlock()
+			if limit.Wait(pc.ctx, work.Length) != nil {
+				return
+			}
 			data, ok := pc.pieceData(work)
 			// A choke while the block was being read discards it too.
 			if !ok || len(data) == 0 || pc.AmChoking() {
@@ -453,6 +461,14 @@ func (pc *PeerConnection) SetPieceDataHandler(handler func(PieceWork) ([]byte, b
 	pc.handlerMu.Lock()
 	defer pc.handlerMu.Unlock()
 	pc.getPieceData = handler
+}
+
+// SetUploadLimiter makes every block served to the remote wait on l; nil
+// is unlimited.
+func (pc *PeerConnection) SetUploadLimiter(l *ratelimit.Limiter) {
+	pc.handlerMu.Lock()
+	defer pc.handlerMu.Unlock()
+	pc.upLimit = l
 }
 
 func (pc *PeerConnection) pieceData(work PieceWork) ([]byte, bool) {

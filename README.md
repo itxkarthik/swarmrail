@@ -26,6 +26,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - WebSeed support via BEP 17 and BEP 19
 - responsive Bubble Tea/Bubbles TUI with exact progress, speed, ETA, and unified peer/WebSeed sources
 - manual tracker reannounce from the TUI with a tracker-friendly cooldown
+- download and upload rate limits, set by flag and changed live from the TUI
 - bounded peer-wire frames, upload requests, and filesystem-safe torrent paths
 - strict, canonical bencode decoding and sorted-key encoding, covered by fuzz tests
 
@@ -73,9 +74,14 @@ go build -o swarmrail ./cmd/swarmrail
 # Find peers through trackers only, not the DHT
 ./swarmrail --no-dht --output /downloads path/to/file.torrent
 
+# Cap the download at 2 MB/s and the upload at 500 KB/s
+./swarmrail --max-down 2M --max-up 500K --output /downloads path/to/file.torrent
+
 # Magnet link (quote it: it contains &)
 ./swarmrail --output /downloads 'magnet:?xt=urn:btih:...&tr=udp://tracker.example:1337'
 ```
+
+Rates count piece data only, in bytes per second with decimal K, M and G (500K is 500,000 bytes/s), and 0 is unlimited. In the TUI, `d` and `u` lower the download and upload limit one step (10K, 20K, 50K, … 100M; the first step down from unlimited is the one below the current speed), `D` and `U` raise it, and past 100M it is unlimited again. Uploads wait for their share before each 16 KiB block is read from disk. Downloads are held back where they start: a block is requested only when the limit allows it, so nothing arrives faster than asked for and peers' connections are never stalled. A webseed fetches a whole piece at full speed, and its next fetch waits until the limit has caught up.
 
 A magnet link needs no tracker: SwarmRail finds peers through the DHT, the link's trackers (`tr=`), and its peers (`x.pe=`), and fetches the metadata from them (BEP 9). With `--no-dht` it needs a tracker or a peer. The fetched metadata is cached as `<infohash>.torrent` in the output directory and reused on the next start; trackers and webseeds in the link replace the cached ones. While fetching, SwarmRail announces a placeholder `left` of 16 KiB, because the size is not known yet.
 

@@ -186,6 +186,32 @@ func TestHasSourcesDHT(t *testing.T) {
 	}
 }
 
+func TestParseRate(t *testing.T) {
+	for in, want := range map[string]int64{
+		"0": 0, "1500": 1500, "500K": 500_000, "500k": 500_000, "500KB": 500_000,
+		"2M": 2_000_000, "1.5MB": 1_500_000, "1G": 1_000_000_000, " 3m ": 3_000_000,
+	} {
+		if got, err := parseRate(in); err != nil || got != want {
+			t.Errorf("%q: %d (err %v), want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "-1", "fast", "2X", "1e3", "K", "NaN", "Inf", "99999999999G"} {
+		if got, err := parseRate(in); err == nil {
+			t.Errorf("%q: accepted as %d", in, got)
+		}
+	}
+}
+
+func TestFlagsRateLimits(t *testing.T) {
+	o, err := parseFlags([]string{"-max-down", "2M", "-max-up", "500K", "x.torrent"}, io.Discard)
+	if err != nil || o.cfg.MaxDown != 2_000_000 || o.cfg.MaxUp != 500_000 {
+		t.Fatalf("limits %d/%d, err %v", o.cfg.MaxDown, o.cfg.MaxUp, err)
+	}
+	if _, err := parseFlags([]string{"-max-down", "lots", "x.torrent"}, io.Discard); err == nil {
+		t.Fatal("bad -max-down accepted")
+	}
+}
+
 func TestFlagsLSD(t *testing.T) {
 	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.cfg.LSD {
 		t.Fatalf("default: LSD %v, err %v", o.cfg.LSD, err)

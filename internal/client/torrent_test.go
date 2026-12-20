@@ -87,17 +87,57 @@ func eventNames(as []announce) []string {
 
 // testTorrent is a 4-piece torrent announced to trackerURL.
 func testTorrent(t *testing.T, trackerURL string) (*torrent.TorrentFile, []byte) {
+	return sizedTorrent(t, trackerURL, 4, 16<<10)
+}
+
+func sizedTorrent(t *testing.T, trackerURL string, pieces, pieceLen int) (*torrent.TorrentFile, []byte) {
 	t.Helper()
-	const pieceLen = 16 << 10
-	payload := make([]byte, 4*pieceLen)
+	payload := make([]byte, pieces*pieceLen)
 	rand.Read(payload)
-	tf := &torrent.TorrentFile{Name: "test.bin", Length: int64(len(payload)), PieceLength: pieceLen,
+	tf := &torrent.TorrentFile{Name: "test.bin", Length: int64(len(payload)), PieceLength: int64(pieceLen),
 		Announce: trackerURL, AnnounceTiers: [][]string{{trackerURL}}}
 	rand.Read(tf.InfoHash[:])
 	for i := 0; i < len(payload); i += pieceLen {
 		tf.PieceHashes = append(tf.PieceHashes, sha1.Sum(payload[i:i+pieceLen]))
 	}
 	return tf, payload
+}
+
+// #41: a download limit on the leecher, or an upload limit on the
+// seeder, holds within 5% over a two-second window.
+func TestRateLimitsHold(t *testing.T) {
+	const limit = 1_000_000
+	for _, dir := range []string{"down", "up"} {
+		t.Run(dir, func(t *testing.T) {
+			ft, url := newFakeTracker(t)
+			tf, payload := sizedTorrent(t, url, 32, 256<<10) // 8 MiB: 8 s at the limit
+			seedCfg := Config{}
+			leechCfg := Config{OutputDir: t.TempDir(), Storage: piece.NewMemStorage(tf.Length)}
+			if dir == "up" {
+				seedCfg.MaxUp = limit
+			} else {
+				leechCfg.MaxDown = limit
+			}
+			seeder := newSeeder(t, tf, payload, seedCfg)
+			defer seeder.Close()
+			seeder.Start(t.Context())
+			waitUntil(t, "seeder announce", func() bool { return len(ft.events(int(seeder.Stats().Port))) > 0 })
+			leecher, err := New(t.Context(), tf, leechCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer leecher.Close()
+			leecher.Start(t.Context())
+			waitUntil(t, "first block", func() bool { return leecher.m.TransferredBytes() > 0 })
+			time.Sleep(500 * time.Millisecond)
+			b0, t0 := leecher.m.TransferredBytes(), time.Now()
+			time.Sleep(2 * time.Second)
+			got := float64(leecher.m.TransferredBytes()-b0) / time.Since(t0).Seconds()
+			if got > limit*1.05 || got < limit*0.95 {
+				t.Fatalf("%s limit %d bytes/s: moved %.0f bytes/s", dir, limit, got)
+			}
+		})
+	}
 }
 
 // newSeeder returns a Torrent that already has every piece.

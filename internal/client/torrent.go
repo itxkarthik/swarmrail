@@ -23,6 +23,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/pex"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/portmap"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
@@ -46,7 +47,10 @@ type Config struct {
 	SeedRatio   float64       // stop seeding once uploaded >= ratio x size; 0 = no limit
 	SeedTime    time.Duration // stop seeding after this long; 0 = no limit
 	NoSeed      bool          // stop as soon as the download completes
-	PortMap     bool          // open the listen port on the router (PCP, NAT-PMP or UPnP)
+	// MaxDown and MaxUp cap the payload rates in bytes per second; 0 is
+	// unlimited. SetLimits changes them while running.
+	MaxDown, MaxUp int64
+	PortMap        bool // open the listen port on the router (PCP, NAT-PMP or UPnP)
 	// PortMapKey is the file keeping the PCP secret across restarts; ""
 	// makes a new one each run.
 	PortMapKey string
@@ -107,6 +111,7 @@ type Torrent struct {
 	ann      *tracker.Announcer
 	mapper   *portmap.Mapper // nil without Config.PortMap
 	complete bool            // every piece was on disk at New
+	down, up *ratelimit.Limiter
 
 	stats atomic.Pointer[Stats]
 
@@ -190,6 +195,8 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	}
 	t.m = piece.NewManager(tf, nil)
 	t.m.SetLogger(cfg.Logger)
+	t.down, t.up = ratelimit.New(cfg.MaxDown), ratelimit.New(cfg.MaxUp)
+	t.m.SetLimits(t.down, t.up)
 	state, report, err := piece.LoadVerifiedResume(ctx, cfg.OutputDir, tf, t.store)
 	switch {
 	case ctx.Err() != nil:
@@ -438,6 +445,13 @@ func (t *Torrent) Close() error {
 
 // Stats returns the latest snapshot. It never blocks.
 func (t *Torrent) Stats() *Stats { return t.stats.Load() }
+
+// Limits returns the download and upload caps in bytes per second; 0 is
+// unlimited.
+func (t *Torrent) Limits() (down, up int64) { return t.down.Rate(), t.up.Rate() }
+
+// SetLimits changes the download and upload caps at once; 0 is unlimited.
+func (t *Torrent) SetLimits(down, up int64) { t.down.SetRate(down); t.up.SetRate(up) }
 
 // Reannounce asks the trackers for peers now; see tracker.Announcer.
 func (t *Torrent) Reannounce() (retryAfter time.Duration, ok bool) { return t.ann.Reannounce() }

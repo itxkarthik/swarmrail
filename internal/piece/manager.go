@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -70,6 +71,10 @@ type Manager struct {
 
 	// Status output
 	log *slog.Logger // bans and resume-save failures; discarded by default
+
+	// down caps block requests and webseed fetches, up the blocks served;
+	// nil is unlimited. Set before Run.
+	down, up *ratelimit.Limiter
 }
 
 // NewManager creates a Manager ready to start downloading.
@@ -155,6 +160,7 @@ func (m *Manager) Run(parent context.Context, store Storage, onComplete func()) 
 func (m *Manager) initPeerUpload(p *peer.PeerConnection) {
 	p.ConfigureTorrent(m.totalPieces, int64(m.pieceLength), int64(m.totalLength))
 	p.SetPieceDataHandler(m.readUploadBlock)
+	p.SetUploadLimiter(m.up)
 	for i, done := range m.Completed() {
 		if done && !p.AdvertisedHas(i) {
 			p.SendHave(uint32(i))
@@ -471,6 +477,10 @@ func (m *Manager) CompletedBytes() uint64 {
 	}
 	return total
 }
+
+// SetLimits caps the download and upload rates; nil is unlimited. Call
+// before Run.
+func (m *Manager) SetLimits(down, up *ratelimit.Limiter) { m.down, m.up = down, up }
 
 // TransferredBytes returns accepted download payload bytes. Unlike
 // CompletedBytes, it includes data that is later rejected or downloaded again.
