@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +33,28 @@ type options struct {
 	cfg         client.Config
 }
 
+// maxRate bounds -max-down and -max-up: anything above is a typo.
+const maxRate = 1e12
+
+// parseRate reads a rate in bytes per second: a decimal number with an
+// optional K, M or G suffix (powers of 1000, as the TUI shows speeds) and
+// an optional B, e.g. 500K or 1.5MB; 0 is unlimited.
+func parseRate(s string) (int64, error) {
+	num := strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(s)), "B")
+	mult := 1.0
+	if n := len(num); n > 0 {
+		if i := strings.IndexByte("KMG", num[n-1]); i >= 0 {
+			mult, num = math.Pow(1000, float64(i+1)), num[:n-1]
+		}
+	}
+	v, err := strconv.ParseFloat(num, 64)
+	// Digits and one dot only: ParseFloat alone would take 1e3, Inf and NaN.
+	if err != nil || strings.Trim(num, "0123456789.") != "" || v*mult > maxRate {
+		return 0, fmt.Errorf("invalid rate %q: want bytes per second up to 1000G, e.g. 500K or 2M", s)
+	}
+	return int64(math.Round(v * mult)), nil
+}
+
 // parseFlags reads the command line; usage and errors go to out.
 func parseFlags(args []string, out io.Writer) (options, error) {
 	var o options
@@ -46,6 +70,14 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	noPortMap := fs.Bool("no-portmap", false, "do not open the listen port on the router (PCP, NAT-PMP, UPnP)")
 	noDHT := fs.Bool("no-dht", false, "do not use the DHT to find peers (never used on private torrents)")
 	noLSD := fs.Bool("no-lsd", false, "do not announce on or search the local network (never used on private torrents)")
+	fs.Func("max-down", "cap the download rate in bytes per second, e.g. 500K or 2M (default: unlimited)", func(s string) (err error) {
+		o.cfg.MaxDown, err = parseRate(s)
+		return err
+	})
+	fs.Func("max-up", "cap the upload rate in bytes per second, e.g. 500K or 2M (default: unlimited)", func(s string) (err error) {
+		o.cfg.MaxUp, err = parseRate(s)
+		return err
+	})
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: swarmrail [flags] <torrent-file|magnet-link>\n\nSeeds after downloading until Ctrl-C or a -seed-* limit.\n\nFlags:")
 		fs.PrintDefaults()

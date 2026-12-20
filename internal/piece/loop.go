@@ -137,6 +137,10 @@ type loop struct {
 	lastSave  int
 	completed bool // onComplete has run
 	rounds    int  // choke rounds so far
+	// throttled is set when the download limit held back requests;
+	// limitWake then refills once a block's worth of tokens is back.
+	throttled bool
+	limitWake *time.Timer
 }
 
 func newLoop(m *Manager, store Storage) *loop {
@@ -158,6 +162,27 @@ func newLoop(m *Manager, store Storage) *loop {
 		suspects:  map[int][][]suspect{},
 		nextKey:   1,
 		partial:   map[int][]byte{},
+		limitWake: stoppedTimer(),
+	}
+}
+
+func stoppedTimer() *time.Timer {
+	t := time.NewTimer(time.Hour)
+	t.Stop()
+	return t
+}
+
+// armLimitWake sets the timer that refills once a block's worth of the
+// download limit is back, when a fill was held back by it.
+func (l *loop) armLimitWake() {
+	if !l.throttled {
+		return
+	}
+	l.throttled = false
+	// Allowance already there means the fill had nothing to ask for:
+	// waking now would only repeat it.
+	if d := l.m.down.Delay(blockSize); d > 0 {
+		l.limitWake.Reset(d)
 	}
 }
 
@@ -203,6 +228,7 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 		return false
 	}
 
+	defer l.limitWake.Stop()
 	every := min(tickEvery, l.m.requestTimeout/2)
 	tick := time.NewTicker(every)
 	defer tick.Stop()
@@ -214,7 +240,10 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 		if !l.completed && l.seeding() && complete() {
 			return nil
 		}
+		l.armLimitWake()
 		select {
+		case <-l.limitWake.C:
+			l.refill()
 		case ev := <-l.events:
 			l.handle(ev)
 		case p := <-l.admit:
@@ -435,6 +464,9 @@ func (l *loop) fill(lp *loopPeer) {
 	}
 	outstanding := l.pk.outstandingCount(lp.key)
 	want -= outstanding
+	if can := l.m.down.Available() / blockSize; can < want {
+		want, l.throttled = can, true
+	}
 	var blocks []Block
 	if lp.choked {
 		blocks = l.pk.NextIn(lp.key, want, lp.allowed)
@@ -442,6 +474,7 @@ func (l *loop) fill(lp *loopPeer) {
 		blocks = l.pk.Next(lp.key, want)
 	}
 	for _, b := range blocks {
+		l.m.down.Take(b.Length) // charged on request: data never arrives faster than asked for
 		lp.pc.Send(peer.BuildRequest(b.Piece, b.Begin, b.Length))
 	}
 	if outstanding == 0 && len(blocks) > 0 {
@@ -756,6 +789,12 @@ func (l *loop) webseedWorker(ctx context.Context, source webseed.Source, key pee
 		select {
 		case l.wsResults <- res:
 		case <-ctx.Done():
+			return
+		}
+		// shortcut: a webseed piece arrives at full speed and the next
+		// fetch waits to pay for it, so the limit holds on average, not
+		// within one piece; throttle the HTTP body read if that matters.
+		if l.m.down.Wait(ctx, len(data)) != nil {
 			return
 		}
 		if !good && (err == nil && source.HashFailed() || !wait()) {

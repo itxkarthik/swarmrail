@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"charm.land/bubbles/v2/table"
 	"errors"
+	"fmt"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
 	"math"
 	"strings"
@@ -41,9 +43,12 @@ type fakeSource struct {
 	retryAfter time.Duration
 	ok         bool
 	asked      int
+	down, up   int64
 }
 
-func (f *fakeSource) Stats() *client.Stats { return &f.stats }
+func (f *fakeSource) Stats() *client.Stats     { return &f.stats }
+func (f *fakeSource) Limits() (int64, int64)   { return f.down, f.up }
+func (f *fakeSource) SetLimits(down, up int64) { f.down, f.up = down, up }
 func (f *fakeSource) Reannounce() (time.Duration, bool) {
 	f.asked++
 	return f.retryAfter, f.ok
@@ -109,6 +114,47 @@ func TestViewShowsFailure(t *testing.T) {
 	view := viewAt(t, NewModel(src, nil), 120, 30)
 	if !strings.Contains(view, "disk full") || strings.Contains(view, "Finished") {
 		t.Fatalf("failure view:\n%s", view)
+	}
+}
+
+func TestNextLimit(t *testing.T) {
+	for _, c := range []struct {
+		cur   int64
+		speed float64
+		lower bool
+		want  int64
+	}{
+		{0, 3_400_000, true, 2_000_000},   // first cap: the step below the current speed
+		{0, 0, true, 100_000_000},         // idle: the top step
+		{0, 5_000, true, 10_000},          // slower than every step: the bottom one
+		{2_000_000, 9e9, true, 1_000_000}, // capped: the speed no longer matters
+		{300_000, 0, true, 200_000},       // a -max-down between steps
+		{10_000, 0, true, 10_000},         // the bottom step stays
+		{5_000, 0, true, 5_000},           // a -max-down below every step stays: lowering never raises
+		{300_000, 0, false, 500_000},      // up to the next step
+		{100_000_000, 0, false, 0},        // past the top: unlimited
+		{0, 1e6, false, 0},                // unlimited stays
+	} {
+		if got := nextLimit(c.cur, c.speed, c.lower); got != c.want {
+			t.Errorf("nextLimit(%d, %.0f, lower %v) = %d, want %d", c.cur, c.speed, c.lower, got, c.want)
+		}
+	}
+}
+
+func TestLimitKeys(t *testing.T) {
+	src := &fakeSource{stats: client.Stats{Name: "x", PiecesTotal: 1, Pieces: []bool{false}}, up: 1_000_000}
+	var model tea.Model = NewModel(src, nil)
+	model, _ = model.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	model, _ = model.Update(tea.KeyPressMsg{Code: 'u', Text: "U", Mod: tea.ModShift})
+	if src.down != 100_000_000 || src.up != 2_000_000 {
+		t.Fatalf("limits %d/%d after d, U", src.down, src.up)
+	}
+	view := viewAt(t, model.(Model), 120, 40)
+	if !strings.Contains(view, "Limits: down 100.0 MB/s · up 2.0 MB/s") {
+		t.Fatalf("view lacks the limits:\n%s", view)
+	}
+	if line := limitLine(0, 0); !strings.Contains(line, "down unlimited · up unlimited") {
+		t.Fatalf("line %q", line)
 	}
 }
 
@@ -188,5 +234,21 @@ func TestListenerLineShowsPortMapAndDHT(t *testing.T) {
 	}
 	if line := listenerLine(&client.Stats{}); !strings.Contains(line, "DHT: off") {
 		t.Fatalf("line %q", line)
+	}
+}
+
+// d and u are the table's half-page keys too: a limit change must not
+// also scroll the sources.
+func TestLimitKeysLeaveTableAlone(t *testing.T) {
+	m := NewModel(&fakeSource{stats: client.Stats{Name: "x", PiecesTotal: 1, Pieces: []bool{false}}}, nil)
+	rows := make([]table.Row, 20)
+	for i := range rows {
+		rows[i] = table.Row{"peer", fmt.Sprint(i), "idle"}
+	}
+	m.sources.SetRows(rows)
+	var model tea.Model = m
+	model, _ = model.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	if c := model.(Model).sources.Cursor(); c != 0 {
+		t.Fatalf("d moved the sources cursor to %d", c)
 	}
 }
