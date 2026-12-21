@@ -344,6 +344,9 @@ func TestChokeRejectsBlockAwaitingWriter(t *testing.T) {
 	pc, server, _ := fastPair(t, true)
 	pc.SetPieceDataHandler(func(w PieceWork) ([]byte, bool) { return make([]byte, w.Length), true })
 	pc.SetChoking(false) // the writer blocks on this Unchoke: nobody reads yet
+	// Once the writer has taken the Unchoke it stays in that write; before,
+	// it could take the block itself and leave nothing queued.
+	waitFor(t, func() bool { pc.sendMu.Lock(); defer pc.sendMu.Unlock(); return len(pc.sendQueue) == 0 }, "Unchoke never taken by the writer")
 	send(t, server, request(0, 0, 4))
 	deadline := time.Now().Add(time.Second)
 	for len(pc.pieces) != 1 {
