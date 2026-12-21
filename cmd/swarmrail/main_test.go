@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,5 +338,24 @@ func TestFlagsUTP(t *testing.T) {
 	}
 	if o, err := parseFlags([]string{"-no-utp", "x.torrent"}, io.Discard); err != nil || o.utp {
 		t.Fatalf("-no-utp left uTP on (err %v)", err)
+	}
+	for _, c := range []struct {
+		args         []string
+		udp, utpSock bool
+	}{
+		{[]string{"-port", "0", "x.torrent"}, true, true},
+		{[]string{"-port", "0", "-no-utp", "x.torrent"}, true, false},
+		{[]string{"-port", "0", "-no-utp", "-no-dht", "x.torrent"}, false, false},
+	} {
+		o, err := parseFlags(c.args, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var node atomic.Pointer[dht.Server]
+		stop := startUDP(t.Context(), &o, &node)
+		if (o.cfg.UDP != nil) != c.udp || (o.cfg.UTP != nil) != c.utpSock {
+			t.Errorf("%v: UDP endpoint %v, uTP socket %v", c.args, o.cfg.UDP != nil, o.cfg.UTP != nil)
+		}
+		stop()
 	}
 }

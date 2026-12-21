@@ -894,3 +894,35 @@ func TestSendQueueCapAllowsAHavePerPiece(t *testing.T) {
 		t.Fatal("slow peer dropped for collecting one Have per piece")
 	}
 }
+
+// remoteConn is a pipe end that reports remote as its peer's address.
+type remoteConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c remoteConn) RemoteAddr() net.Addr { return c.remote }
+
+// A uTP peer has a UDP address: it keys bans and duplicates like a TCP
+// one, IPv4-unmapped, and is labelled utp.
+func TestAddrPortUDP(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	for _, c := range []struct {
+		remote    net.Addr
+		addr      string
+		transport string
+	}{
+		{&net.UDPAddr{IP: net.ParseIP("::ffff:1.2.3.4"), Port: 5}, "1.2.3.4:5", "utp"},
+		{&net.TCPAddr{IP: net.ParseIP("::ffff:1.2.3.4"), Port: 5}, "1.2.3.4:5", "tcp"},
+		{a.RemoteAddr(), "invalid AddrPort", ""},
+	} {
+		pc := NewPeerConnection(remoteConn{a, c.remote}, PeerID{})
+		if got := pc.AddrPort().String(); got != c.addr {
+			t.Errorf("%v: AddrPort %s, want %s", c.remote, got, c.addr)
+		}
+		if got := pc.Transport(); got != c.transport {
+			t.Errorf("%v: Transport %q, want %q", c.remote, got, c.transport)
+		}
+	}
+}

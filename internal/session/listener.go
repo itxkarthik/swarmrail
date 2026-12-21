@@ -28,7 +28,8 @@ type ListenerSnapshot struct {
 // PeerListener accepts peers for one torrent and injects validated connections
 // into the active piece manager.
 type PeerListener struct {
-	listener net.Listener
+	listener net.Listener   // TCP
+	extra    []net.Listener // more transports' (uTP), added before Run
 	torrent  *torrent.TorrentFile
 	peerID   peer.PeerID
 	manager  *piece.Manager
@@ -63,9 +64,18 @@ func (l *PeerListener) Addr() net.Addr { return l.listener.Addr() }
 // names the listen port, known only once the listener exists.
 func (l *PeerListener) SetOptions(opts peer.Options) { l.opts = opts }
 
-// Close releases the socket of a listener that was never Run; Run closes
-// it itself when its context ends.
-func (l *PeerListener) Close() error { return l.listener.Close() }
+// AddListener takes peers from ln too, as from the TCP listener; call it
+// before Run, which closes ln on exit.
+func (l *PeerListener) AddListener(ln net.Listener) { l.extra = append(l.extra, ln) }
+
+// Close releases the listeners of a PeerListener that was never Run; Run
+// closes them itself when its context ends.
+func (l *PeerListener) Close() error {
+	for _, ln := range l.extra {
+		_ = ln.Close()
+	}
+	return l.listener.Close()
+}
 
 func (l *PeerListener) Port() uint16 {
 	if address, ok := l.listener.Addr().(*net.TCPAddr); ok {
@@ -80,30 +90,41 @@ func (l *PeerListener) Snapshot() ListenerSnapshot {
 	return l.snapshot
 }
 
+// Run accepts peers on every listener until ctx ends or one fails for
+// good, then closes them all.
 func (l *PeerListener) Run(ctx context.Context) error {
 	l.mu.Lock()
 	l.snapshot.Running = true
 	l.mu.Unlock()
-	closed := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = l.listener.Close()
-		case <-closed:
-		}
-	}()
+	ctx, cancel := context.WithCancel(ctx)
+	all := append([]net.Listener{l.listener}, l.extra...)
+	context.AfterFunc(ctx, func() { _ = l.Close() }) // unblocks every Accept
 	defer func() {
-		close(closed)
-		_ = l.listener.Close()
+		cancel()
+		_ = l.Close()
 		l.wg.Wait()
 		l.mu.Lock()
 		l.snapshot.Running = false
 		l.mu.Unlock()
 	}()
+	errs := make(chan error, len(all))
+	for _, ln := range all {
+		go func() { errs <- l.accept(ctx, ln) }()
+	}
+	var first error
+	for range all {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+			cancel()
+		}
+	}
+	return first
+}
 
+func (l *PeerListener) accept(ctx context.Context, ln net.Listener) error {
 	var backoff time.Duration
 	for {
-		conn, err := l.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil

@@ -248,10 +248,10 @@ func (m *Model) refreshSources(width int) {
 	if width <= 0 {
 		width = 60
 	}
-	kindWidth, stateWidth := 9, 10
+	kindWidth, stateWidth := 12, 10 // "peer/out-utp"
 	endpointWidth := max(10, width-kindWidth-stateWidth-6)
 	if width < 50 {
-		kindWidth, stateWidth = 8, 9
+		stateWidth = 9
 		endpointWidth = max(8, width-kindWidth-stateWidth-6)
 	}
 	m.sources.SetColumns([]table.Column{{Title: "Type", Width: kindWidth}, {Title: "Endpoint", Width: endpointWidth}, {Title: "State", Width: stateWidth}})
@@ -263,6 +263,9 @@ func (m *Model) refreshSources(width int) {
 			kind = "peer/in"
 		case "outbound":
 			kind = "peer/out"
+		}
+		if source.Transport == "utp" {
+			kind += "-utp"
 		}
 		rows = append(rows, table.Row{kind, torrent.Printable(source.Endpoint), source.State})
 	}

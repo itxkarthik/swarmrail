@@ -31,6 +31,7 @@ type SourceSnapshot struct {
 	Endpoint  string
 	State     string
 	Direction string
+	Transport string // "tcp" or "utp" for peers
 }
 
 // Manager orchestrates piece downloading across multiple peers.
@@ -449,7 +450,7 @@ func (m *Manager) SourceSnapshots() []SourceSnapshot {
 		if !connection.Active() {
 			state = "closed"
 		}
-		out = append(out, SourceSnapshot{Kind: SourcePeer, Endpoint: connection.RemoteAddr(), State: state, Direction: string(connection.Direction())})
+		out = append(out, SourceSnapshot{Kind: SourcePeer, Endpoint: connection.RemoteAddr(), State: state, Direction: string(connection.Direction()), Transport: connection.Transport()})
 	}
 	for _, source := range webseeds {
 		snapshot := source.Snapshot()

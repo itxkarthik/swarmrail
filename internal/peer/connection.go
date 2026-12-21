@@ -748,15 +748,31 @@ func (pc *PeerConnection) Done() <-chan struct{} {
 	return pc.ctx.Done()
 }
 
-// AddrPort returns the remote TCP address, IPv4-unmapped, or the zero value
-// for connections that are not TCP (such as net.Pipe in tests).
+// AddrPort returns the remote address, TCP or uTP's UDP, IPv4-unmapped, or
+// the zero value for other connections (such as net.Pipe in tests).
 func (pc *PeerConnection) AddrPort() netip.AddrPort {
-	tcp, ok := pc.conn.RemoteAddr().(*net.TCPAddr)
-	if !ok {
+	var ap netip.AddrPort
+	switch a := pc.conn.RemoteAddr().(type) {
+	case *net.TCPAddr:
+		ap = a.AddrPort()
+	case *net.UDPAddr:
+		ap = a.AddrPort()
+	default:
 		return netip.AddrPort{}
 	}
-	ap := tcp.AddrPort()
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
+// Transport is "tcp", "utp" (peer connections over UDP are uTP), or "" for
+// other connections.
+func (pc *PeerConnection) Transport() string {
+	switch pc.conn.RemoteAddr().(type) {
+	case *net.TCPAddr:
+		return "tcp"
+	case *net.UDPAddr:
+		return "utp"
+	}
+	return ""
 }
 
 // RemoteAddr returns the peer's IP:port as a string.

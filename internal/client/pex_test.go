@@ -69,11 +69,11 @@ func TestEncryptionPolicyReachesPeers(t *testing.T) {
 		t.Fatalf("dial policy %v", got)
 	}
 	ap := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), seed.Stats().Port)
-	if conn, _, _, err := peer.DialHandshake(t.Context(), tf.InfoHash, ap, peer.PeerID{5}, mse.Disable); err == nil {
+	if conn, _, _, err := peer.DialHandshake(t.Context(), tf.InfoHash, ap, peer.PeerID{5}, mse.Disable, peer.Transports{}); err == nil {
 		conn.Close()
 		t.Fatal("plain peer accepted by a seeder that requires encryption")
 	}
-	conn, _, _, err := peer.DialHandshake(t.Context(), tf.InfoHash, ap, peer.PeerID{5}, mse.Require)
+	conn, _, _, err := peer.DialHandshake(t.Context(), tf.InfoHash, ap, peer.PeerID{5}, mse.Require, peer.Transports{})
 	if err != nil {
 		t.Fatalf("encrypted peer: %v", err)
 	}

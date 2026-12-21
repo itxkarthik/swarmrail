@@ -27,6 +27,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tui"
 	"github.com/itxkarthik/swarmrail/internal/udpmux"
+	"github.com/itxkarthik/swarmrail/internal/utp"
 )
 
 type options struct {
@@ -143,25 +144,7 @@ func run() (err error) {
 	// start after the socket (once a magnet's metadata is known) or stop
 	// before it (a private torrent).
 	var node atomic.Pointer[dht.Server]
-	if o.dht || o.utp {
-		ep, err := udpmux.Open(o.cfg.Port, o.cfg.Logger)
-		if err != nil {
-			if o.cfg.Logger != nil {
-				o.cfg.Logger.Warn("UDP off: cannot listen", "port", o.cfg.Port, "err", err)
-			}
-		} else {
-			ep.Route(dht.IsPacket, func(b []byte, from netip.AddrPort) {
-				if n := node.Load(); n != nil {
-					n.HandlePacket(b, from)
-				}
-			})
-			udpCtx, stopUDP := context.WithCancel(ctx)
-			udpDone := make(chan struct{})
-			go func() { ep.Run(udpCtx); close(udpDone) }()
-			defer func() { stopUDP(); <-udpDone }()
-			o.cfg.UDP = ep
-		}
-	}
+	defer startUDP(ctx, &o, &node)()
 	// The DHT node outlives the torrent: stopped first of the deferred, it
 	// saves its state.
 	var stopDHT func()
@@ -229,6 +212,44 @@ func run() (err error) {
 			fmt.Fprint(os.Stderr, statusOutput(tty, false, s, prev))
 			prev = s
 		}
+	}
+}
+
+// startUDP opens the listen port's shared UDP socket when the DHT or uTP
+// is on, setting o.cfg.UDP and, for uTP, o.cfg.UTP: uTP datagrams go to
+// the uTP socket, bencoded ones to the DHT node node holds at the time.
+// Without the socket it logs why and goes on over TCP. stop closes it.
+func startUDP(ctx context.Context, o *options, node *atomic.Pointer[dht.Server]) (stop func()) {
+	if !o.dht && !o.utp {
+		return func() {}
+	}
+	ep, err := udpmux.Open(o.cfg.Port, o.cfg.Logger)
+	if err != nil {
+		if o.cfg.Logger != nil {
+			o.cfg.Logger.Warn("UDP off: cannot listen", "port", o.cfg.Port, "err", err)
+		}
+		return func() {}
+	}
+	if o.utp {
+		o.cfg.UTP = utp.NewSocket(ep, ep.Port())
+		ep.Route(utp.Valid, o.cfg.UTP.Handle)
+	}
+	ep.Route(dht.IsPacket, func(b []byte, from netip.AddrPort) {
+		if n := node.Load(); n != nil {
+			n.HandlePacket(b, from)
+		}
+	})
+	o.cfg.UDP = ep
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { ep.Run(ctx); close(done) }()
+	sock := o.cfg.UTP
+	return func() {
+		if sock != nil {
+			sock.Close()
+		}
+		cancel()
+		<-done
 	}
 }
 

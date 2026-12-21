@@ -157,7 +157,7 @@ func fetchConfig(ih torrent.InfoHash, fakes ...*fakePeer) (Config, []netip.AddrP
 		InfoHash: ih,
 		Book:     book,
 		Dial: func(ctx context.Context, ap netip.AddrPort) (net.Conn, peer.Reserved, error) {
-			conn, _, r, err := peer.DialHandshake(ctx, ih, real[ap], [20]byte{7}, mse.Disable) // the fake peers speak plain
+			conn, _, r, err := peer.DialHandshake(ctx, ih, real[ap], [20]byte{7}, mse.Disable, peer.Transports{}) // the fake peers speak plain
 			return conn, r, err
 		},
 		Timeout: 5 * time.Second,

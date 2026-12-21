@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/itxkarthik/swarmrail/internal/mse"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -63,7 +62,7 @@ func OpenMagnet(ctx context.Context, link magnet.Link, cfg Config, progress func
 	if len(link.Trackers) == 0 && len(link.Peers) == 0 && cfg.DHT == nil {
 		return nil, errNoSources
 	}
-	info, err := fetchMetadata(ctx, link, cfg.Port, cfg.DHT, cfg.Encryption, progress)
+	info, err := fetchMetadata(ctx, link, cfg, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +79,8 @@ func OpenMagnet(ctx context.Context, link magnet.Link, cfg Config, progress func
 
 // fetchMetadata runs the trackers and the fetcher until the info dictionary
 // arrives or ctx ends, then tells the trackers we stopped.
-func fetchMetadata(ctx context.Context, link magnet.Link, port int, d *dht.Server, enc mse.Policy, progress func(int)) ([]byte, error) {
+func fetchMetadata(ctx context.Context, link magnet.Link, cfg Config, progress func(int)) ([]byte, error) {
+	port, d, enc, tr := cfg.Port, cfg.DHT, cfg.Encryption, cfg.transports()
 	if port == 0 {
 		// -port 0: no listener exists yet, and many trackers refuse port 0.
 		// Borrow a free port to announce. shortcut: nothing listens on any
@@ -117,7 +117,7 @@ func fetchMetadata(ctx context.Context, link magnet.Link, port int, d *dht.Serve
 		InfoHash: link.InfoHash,
 		Book:     book,
 		Dial: func(ctx context.Context, ap netip.AddrPort) (net.Conn, peer.Reserved, error) {
-			conn, _, r, err := peer.DialHandshake(ctx, link.InfoHash, ap, peerID, enc)
+			conn, _, r, err := peer.DialHandshake(ctx, link.InfoHash, ap, peerID, enc, tr)
 			return conn, r, err
 		},
 		Timeout:  magnetFetchTimeout,
