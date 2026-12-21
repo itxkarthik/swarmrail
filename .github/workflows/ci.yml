@@ -55,7 +55,9 @@ jobs:
             tracker:FuzzParseUDPAnnounce \
             dht:FuzzHandle \
             lsd:FuzzParse \
-            mse:FuzzAccept; do
+            mse:FuzzAccept \
+            utp:FuzzPacket \
+            utp:FuzzHandle; do
             pkg="${target%%:*}"
             name="${target##*:}"
             go test "./internal/$pkg" -run '^$' -fuzz "^${name}\$" -fuzztime=20s
