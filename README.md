@@ -15,6 +15,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - periodic tracker reannounce using tracker-provided intervals
 - swarm size (seeds and leechers) from announce replies, or from a scrape (BEP 48) when an HTTP tracker leaves them out
 - TCP peer handshake, connection diagnostics, and BitTorrent wire protocol
+- uTP (BEP 29) with LEDBAT congestion control, tried first with TCP as fallback, so big transfers make way for the rest of your network traffic
 - choke-aware, pipelined block requests with snub timeouts and keep-alives
 - inbound TCP peer acceptance on the tracker-announced listen port
 - automatic port mapping on the home router with PCP, NAT-PMP, or UPnP IGD
@@ -43,6 +44,8 @@ internal/piece/       Scheduling, verification, writer, and resume state
 internal/session/     Periodic discovery and live peer injection
 internal/portmap/     PCP, NAT-PMP, and UPnP IGD port mapping
 internal/dht/         DHT node: routing table, lookups, announces
+internal/udpmux/      One UDP socket per family, shared by the DHT and uTP
+internal/utp/         uTP (BEP 29) connections with LEDBAT
 internal/netaddr/     Rules for peer addresses learned from other peers
 internal/webseed/     HTTP WebSeed sources
 internal/tui/         Bubble Tea UI
@@ -75,6 +78,9 @@ go build -o swarmrail ./cmd/swarmrail
 # Find peers through trackers only, not the DHT
 ./swarmrail --no-dht --output /downloads path/to/file.torrent
 
+# Connect to peers over TCP only, not uTP
+./swarmrail --no-utp --output /downloads path/to/file.torrent
+
 # Only talk to peers over encrypted connections
 ./swarmrail --encryption require --output /downloads path/to/file.torrent
 
@@ -101,7 +107,7 @@ go test ./... -race -count=1
 go test ./internal/bencode -run '^$' -fuzz '^FuzzDecode$' -fuzztime=1m
 ```
 
-Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, `tracker.FuzzParseUDPAnnounce`, `dht.FuzzHandle`, `lsd.FuzzParse`, and `mse.FuzzAccept`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
+Fuzz targets: `bencode.FuzzDecode`, `torrent.FuzzParse`, `peer.FuzzReadMessage`, `peer.FuzzParseExtHandshake`, `magnet.FuzzParse`, `metadata.FuzzDecodeMsg`, `pex.FuzzDecode`, `tracker.FuzzParseHTTPResponse`, `tracker.FuzzParseUDPAnnounce`, `dht.FuzzHandle`, `lsd.FuzzParse`, `mse.FuzzAccept`, `utp.FuzzPacket`, and `utp.FuzzHandle`. CI runs `gofmt`, `go vet`, `golangci-lint`, the race-enabled tests, and a short run of each fuzz target.
 
 ## Architecture
 
@@ -141,6 +147,8 @@ On public torrents SwarmRail is a DHT node (BEP 5) on the listen port number ove
 
 On public torrents SwarmRail also looks for peers on the local network (BEP 14): every five minutes it announces the torrent and its listen port to the multicast groups 239.192.152.143:6771 and [ff15::efc0:988f]:6771, which never leave the LAN, and connects to neighbours that announce the same torrent. Only announces from an address on one of our own networks are taken; our own, marked by a random cookie, are ignored. A firewall must let in UDP port 6771 (with ufw: `sudo ufw allow 6771/udp`). Private torrents never use it (BEP 27); `--no-lsd` turns it off, for example on a shared Wi-Fi where you would rather not tell everyone what you download.
 
+SwarmRail connects to peers over uTP (BEP 29), a transport over UDP whose LEDBAT congestion control backs off as soon as it sees queues building up on the path, aiming at 100 ms of added delay: a download then leaves room for calls, games, and browsing. Each peer is dialled over uTP first; if it has not answered within a second, or uTP fails, TCP is tried too, and the first to finish the handshake is kept. A peer serving another torrent, or turning out to be us, is not tried again over TCP. Inbound peers are accepted over both, and a peer reaching us over both still gets one connection. uTP uses the listen port number over UDP, the same socket as the DHT, so a firewall must let in UDP as well as TCP on the listen port (with ufw: `sudo ufw allow 6881/udp`); with port mapping on, the router maps it too. Private torrents use uTP as well. `--no-utp` connects over TCP only. The TUI shows uTP peers as `peer/in-utp` and `peer/out-utp`. Peers are untrusted here too: at most 512 uTP connections, 64 still in their handshake, 10 new ones per IP a second, and 1 MiB buffered each way per connection.
+
 During a download, SwarmRail reannounces using the tracker-provided interval. Periodic requests include current verified `downloaded` and `left` values, omit the startup event, and use a ten-second request timeout. Newly returned addresses are deduplicated against previously attempted peers; successful connections are added to the active piece manager without restarting the download. Failed periodic rounds retry after five minutes.
 
 In TUI mode, press `r` to request an immediate reannounce. Manual, startup, and periodic attempts share a 60-second cooldown; the status line reports the remaining wait when a request is too early. Press `q` to cancel cleanly and persist verified progress.
@@ -162,8 +170,6 @@ Progress and throughput are intentionally separate: verified piece bytes drive c
 ## Not Yet Supported
 
 - BitTorrent v2
-- uTP
-- rate limiting
 
 ## License
 

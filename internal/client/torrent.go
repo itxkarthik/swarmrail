@@ -29,6 +29,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
 	"github.com/itxkarthik/swarmrail/internal/udpmux"
+	"github.com/itxkarthik/swarmrail/internal/utp"
 )
 
 const (
@@ -62,6 +63,13 @@ type Config struct {
 	// UDP is the listen port's shared UDP socket (the DHT's, uTP's); nil
 	// when neither is used.
 	UDP *udpmux.Endpoint
+	// UTP dials and accepts peers over uTP, with TCP as fallback; nil uses
+	// TCP alone. It runs on UDP. Like Port, it serves one torrent: the
+	// torrent takes its listener and closes it when the torrent ends.
+	UTP *utp.Socket
+	// UTPOnly leaves TCP out of dialling, for interop tests: peers are
+	// dialled over uTP alone.
+	UTPOnly bool
 	// DHT finds peers and announces us on public torrents; nil uses none.
 	// The caller runs it.
 	DHT *dht.Server
@@ -265,6 +273,9 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 		t.store.Close()
 		return nil, fmt.Errorf("listening for inbound peers on port %d: %w", cfg.Port, err)
 	}
+	if cfg.UTP != nil {
+		t.listener.AddListener(cfg.UTP.Listener())
+	}
 	opts := t.peerOptions()
 	t.listener.SetOptions(opts)
 	book := session.NewAddrBook(time.Now)
@@ -386,6 +397,19 @@ func publicPorts(ip netip.Addr, listen, dht uint16, s portmap.Status) (tcp, udp 
 	return s.External.Port(), dht
 }
 
+// transports are how cfg dials peers: uTP first with TCP after it when
+// cfg has a uTP socket, else TCP.
+func (cfg Config) transports() peer.Transports {
+	if cfg.UTP == nil {
+		return peer.Transports{}
+	}
+	tr := peer.Transports{UTP: cfg.UTP.DialContext}
+	if !cfg.UTPOnly {
+		tr.TCP = peer.DialTCP
+	}
+	return tr
+}
+
 func (t *Torrent) peerOptions() peer.Options {
 	m := map[string]int{"ut_metadata": int(peer.ExtMetadataID)}
 	if !t.tf.Private {
@@ -406,6 +430,7 @@ func (t *Torrent) peerOptions() peer.Options {
 		DHTPort:    dhtPort,
 		OnPort:     onPort,
 		Encryption: t.cfg.Encryption,
+		Transports: t.cfg.transports(),
 		Public:     t.publicPorts,
 		First:      t.m.BitfieldMessage,
 		Handshake: peer.ExtHandshake{

@@ -146,6 +146,8 @@ type Options struct {
 	// Encryption is the MSE policy for dialling this peer and, on a
 	// listener, for accepting peers.
 	Encryption mse.Policy
+	// Transports are how to dial this peer; the zero value is TCP.
+	Transports Transports
 }
 
 // Launch starts the connection: First, then our extended handshake when

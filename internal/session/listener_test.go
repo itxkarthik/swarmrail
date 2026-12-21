@@ -14,6 +14,8 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
+	"github.com/itxkarthik/swarmrail/internal/udpmux"
+	"github.com/itxkarthik/swarmrail/internal/utp"
 )
 
 func TestPeerListenerAcceptsInboundPeer(t *testing.T) {
@@ -281,7 +283,7 @@ func TestPeerListenerEncryption(t *testing.T) {
 			defer func() { cancel(); <-done }()
 
 			ap := netip.MustParseAddrPort(listener.Addr().String())
-			conn, _, _, err := peer.DialHandshake(ctx, tf.InfoHash, ap, [20]byte{3}, c.dialer)
+			conn, _, _, err := peer.DialHandshake(ctx, tf.InfoHash, ap, [20]byte{3}, c.dialer, peer.Transports{})
 			if (err == nil) != c.ok {
 				t.Fatalf("dial: %v, want success %v", err, c.ok)
 			}
@@ -300,5 +302,92 @@ func waitFor(t *testing.T, cond func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out")
 		}
+	}
+}
+
+// utpSocket is a uTP socket on its own UDP port, run until the test ends;
+// it returns the socket and the loopback address it is reached on.
+func utpSocket(t *testing.T) (*utp.Socket, netip.AddrPort) {
+	t.Helper()
+	ep, err := udpmux.Open(0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := utp.NewSocket(ep, ep.Port())
+	ep.Route(utp.Valid, s.Handle)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ep.Run(ctx); close(done) }()
+	t.Cleanup(func() { s.Close(); cancel(); <-done })
+	return s, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), ep.Port())
+}
+
+// runListener runs a listener for tf until the test ends, taking uTP too.
+func runListener(t *testing.T, tf *torrent.TorrentFile, manager *piece.Manager) (*PeerListener, netip.AddrPort) {
+	t.Helper()
+	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, utpAddr := utpSocket(t)
+	listener.AddListener(server.Listener())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- listener.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+	return listener, utpAddr
+}
+
+func TestListenerAcceptsUTP(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "utp", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
+	manager := piece.NewManager(tf, nil)
+	_, utpAddr := runListener(t, tf, manager)
+	client, _ := utpSocket(t)
+	conn, err := client.DialContext(t.Context(), utpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, _, err := peer.Handshake(conn, tf.InfoHash, [20]byte{3}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return len(manager.Peers()) == 1 })
+	if pc := manager.Peers()[0]; pc.Direction() != peer.DirectionInbound || pc.Transport() != "utp" {
+		t.Fatalf("peer %s over %q, want inbound over utp", pc.Direction(), pc.Transport())
+	}
+}
+
+// One peer reaching us over TCP and over uTP is one session.
+func TestOneSessionAcrossTransports(t *testing.T) {
+	tf := &torrent.TorrentFile{Name: "both", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
+	manager := piece.NewManager(tf, nil)
+	listener, utpAddr := runListener(t, tf, manager)
+	remoteID := [20]byte{3}
+	tcp, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	if _, _, err := peer.Handshake(tcp, tf.InfoHash, remoteID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return manager.PeerCount() == 1 })
+	client, _ := utpSocket(t)
+	conn, err := client.DialContext(t.Context(), utpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, _, err := peer.Handshake(conn, tf.InfoHash, remoteID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { s := listener.Snapshot(); return s.Accepted+s.Rejected == 2 })
+	if n := manager.PeerCount(); n != 1 {
+		t.Fatalf("%d sessions with one peer over two transports", n)
 	}
 }

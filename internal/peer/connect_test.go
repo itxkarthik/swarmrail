@@ -540,7 +540,7 @@ func TestDialHandshakeEncryption(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ap, conns := serve(t, c.server)
-			conn, id, _, err := DialHandshake(t.Context(), ih, ap, PeerID{8}, c.policy)
+			conn, id, _, err := DialHandshake(t.Context(), ih, ap, PeerID{8}, c.policy, Transports{})
 			if (err == nil) != c.ok {
 				t.Fatalf("err %v, want success %v", err, c.ok)
 			}

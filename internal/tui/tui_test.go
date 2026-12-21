@@ -252,3 +252,22 @@ func TestLimitKeysLeaveTableAlone(t *testing.T) {
 		t.Fatalf("d moved the sources cursor to %d", c)
 	}
 }
+
+func TestSourcesShowUTP(t *testing.T) {
+	src := &fakeSource{stats: client.Stats{
+		Name: "utp", TotalLength: 100, PiecesTotal: 1, Pieces: []bool{false},
+		Sources: []piece.SourceSnapshot{
+			{Kind: "peer", Endpoint: "1.2.3.4:5", State: "active", Direction: "outbound", Transport: "utp"},
+			{Kind: "peer", Endpoint: "1.2.3.5:5", State: "active", Direction: "inbound", Transport: "utp"},
+			{Kind: "peer", Endpoint: "1.2.3.6:5", State: "active", Direction: "inbound", Transport: "tcp"},
+		},
+	}}
+	for _, size := range []struct{ width, height int }{{120, 30}, {55, 20}} {
+		view := viewAt(t, NewModel(src, nil), size.width, size.height)
+		for _, want := range []string{"peer/out-utp", "peer/in-utp", "peer/in "} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%dx%d view has no %q:\n%s", size.width, size.height, want, view)
+			}
+		}
+	}
+}
