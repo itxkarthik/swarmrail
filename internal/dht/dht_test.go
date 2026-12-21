@@ -17,6 +17,67 @@ import (
 
 func init() { maintenanceEvery = 300 * time.Millisecond } // re-bootstrap and refresh within a test
 
+// testTransport binds addr4 (and addr6, when valid) itself, so test nodes
+// can each have their own loopback IP, and feeds the node its datagrams.
+type testTransport struct {
+	c4, c6 *net.UDPConn
+}
+
+func (t *testTransport) WriteTo(b []byte, to netip.AddrPort) error {
+	c := t.c4
+	if !to.Addr().Is4() {
+		c = t.c6
+	}
+	_, err := c.WriteToUDPAddrPort(b, to)
+	return err
+}
+
+func (t *testTransport) Port() uint16 { return t.addr4().Port() }
+func (t *testTransport) Has6() bool   { return t.c6 != nil }
+func (t *testTransport) addr4() netip.AddrPort {
+	return t.c4.LocalAddr().(*net.UDPAddr).AddrPort()
+}
+
+func (s *Server) addr4() netip.AddrPort { return s.tr.(*testTransport).addr4() }
+
+// newServer is a node on its own sockets at addr4 and, if valid, addr6
+// (port 0 there takes addr4's), read until the node closes.
+func newServer(cfg Config, addr4, addr6 netip.AddrPort) (*Server, error) {
+	c4, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr4))
+	if err != nil {
+		return nil, err
+	}
+	tr := &testTransport{c4: c4}
+	if addr6.IsValid() {
+		if addr6.Port() == 0 {
+			addr6 = netip.AddrPortFrom(addr6.Addr(), tr.Port())
+		}
+		tr.c6, _ = net.ListenUDP("udp6", net.UDPAddrFromAddrPort(addr6))
+	}
+	s, err := New(cfg, tr)
+	if err != nil {
+		c4.Close()
+		return nil, err
+	}
+	for _, c := range []*net.UDPConn{tr.c4, tr.c6} {
+		if c == nil {
+			continue
+		}
+		go func() { <-s.closed; c.Close() }()
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				n, from, err := c.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					return
+				}
+				s.HandlePacket(buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
+			}
+		}()
+	}
+	return s, nil
+}
+
 // testNode starts a node on ip (one per IP: the table keeps one node per
 // address), bootstrapping from boot when given.
 func testNode(t *testing.T, ip string, boot ...string) *Server {
@@ -334,7 +395,7 @@ func TestReadOnlyNodesNotPinged(t *testing.T) {
 // more, never crowd the IPv6 ones out of it.
 func TestLookupStaysInFamily(t *testing.T) {
 	s, err := newServer(Config{}, netip.MustParseAddrPort("127.0.0.2:0"), netip.MustParseAddrPort("[::1]:0"))
-	if err != nil || s.conn6 == nil {
+	if err != nil || !s.tr.Has6() {
 		t.Skip("no IPv6 loopback")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -361,7 +422,7 @@ func FuzzHandle(f *testing.F) {
 	defer s.close()
 	from := netip.MustParseAddrPort("127.0.0.1:9") // discard
 	f.Fuzz(func(t *testing.T, b []byte) {
-		s.handle(s.conn4, b, from)
+		s.HandlePacket(b, from)
 	})
 }
 
@@ -369,7 +430,7 @@ func FuzzHandle(f *testing.F) {
 func TestAnnounceUsesPort6OverIPv6(t *testing.T) {
 	start := func(ip string) *Server {
 		s, err := newServer(Config{}, netip.AddrPortFrom(netip.MustParseAddr(ip), 0), netip.MustParseAddrPort("[::1]:0"))
-		if err != nil || s.conn6 == nil {
+		if err != nil || !s.tr.Has6() {
 			t.Skip("no IPv6 loopback")
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -390,5 +451,20 @@ func TestAnnounceUsesPort6OverIPv6(t *testing.T) {
 	other.mu.Unlock()
 	if want := netip.AddrPortFrom(netip.IPv6Loopback(), 6881); !slices.Equal(got, []netip.AddrPort{want}) {
 		t.Fatalf("stored %v, want %v", got, want)
+	}
+}
+
+// A uTP datagram on the shared socket is not the DHT's: no reply, no panic.
+func TestDHTIgnoresNonBencode(t *testing.T) {
+	s := testNode(t, "127.0.0.2")
+	c := newRawClient(t, s)
+	b := make([]byte, 20)
+	b[0] = 0x41 // uTP SYN, version 1
+	s.HandlePacket(b, c.conn.LocalAddr().(*net.UDPAddr).AddrPort())
+	if replies, queries := c.read(200 * time.Millisecond); len(replies)+len(queries) != 0 {
+		t.Fatalf("answered a uTP packet: %v %v", replies, queries)
+	}
+	if IsPacket(b) || !IsPacket([]byte("d1:ae")) {
+		t.Fatal("IsPacket misjudges")
 	}
 }

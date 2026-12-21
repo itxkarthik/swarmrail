@@ -28,6 +28,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
+	"github.com/itxkarthik/swarmrail/internal/udpmux"
 )
 
 const (
@@ -58,6 +59,9 @@ type Config struct {
 	// PortMapKey is the file keeping the PCP secret across restarts; ""
 	// makes a new one each run.
 	PortMapKey string
+	// UDP is the listen port's shared UDP socket (the DHT's, uTP's); nil
+	// when neither is used.
+	UDP *udpmux.Endpoint
 	// DHT finds peers and announces us on public torrents; nil uses none.
 	// The caller runs it.
 	DHT *dht.Server
@@ -285,7 +289,7 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	if cfg.PortMap {
 		t.mapper = portmap.New(portmap.Config{
 			Port:    t.listener.Port(),
-			UDP:     t.dht() != nil && t.dht().Port() == t.listener.Port(), // one port number for both
+			UDP:     cfg.UDP != nil && cfg.UDP.Port() == t.listener.Port(), // one port number for both
 			KeyPath: cfg.PortMapKey,
 			Logger:  cfg.Logger,
 		})
