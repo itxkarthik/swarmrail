@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,12 +26,14 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tui"
+	"github.com/itxkarthik/swarmrail/internal/udpmux"
 )
 
 type options struct {
 	torrentPath string
 	tui         bool
 	dht         bool
+	utp         bool
 	cfg         client.Config
 }
 
@@ -70,6 +73,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	fs.BoolVar(&o.cfg.NoSeed, "no-seed", false, "exit as soon as the download completes")
 	noPortMap := fs.Bool("no-portmap", false, "do not open the listen port on the router (PCP, NAT-PMP, UPnP)")
 	noDHT := fs.Bool("no-dht", false, "do not use the DHT to find peers (never used on private torrents)")
+	noUTP := fs.Bool("no-utp", false, "connect to peers over TCP only, not uTP")
 	noLSD := fs.Bool("no-lsd", false, "do not announce on or search the local network (never used on private torrents)")
 	fs.Func("encryption", "peer connection encryption (MSE): prefer, require or disable (default prefer)", func(s string) (err error) {
 		o.cfg.Encryption, err = mse.ParsePolicy(s)
@@ -104,7 +108,7 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	case o.cfg.SeedTime < 0:
 		return o, fmt.Errorf("-seed-time must not be negative, got %v", o.cfg.SeedTime)
 	}
-	o.cfg.PortMap, o.cfg.LSD, o.dht = !*noPortMap, !*noLSD, !*noDHT
+	o.cfg.PortMap, o.cfg.LSD, o.dht, o.utp = !*noPortMap, !*noLSD, !*noDHT, !*noUTP
 	if dir, err := os.UserCacheDir(); err == nil && o.cfg.PortMap {
 		o.cfg.PortMapKey = filepath.Join(dir, "swarmrail", "pcp.key")
 	}
@@ -129,13 +133,37 @@ func run() (err error) {
 		o.cfg.Logger = slog.New(slog.NewTextHandler(w, nil))
 	}
 	keepState := o.cfg.Port != 0 // a random port is a new DHT node each run
-	if o.cfg.Port == 0 && o.dht {
-		// One number for the listener and the DHT, so the router maps both.
+	if o.cfg.Port == 0 && (o.dht || o.utp) {
+		// One number for TCP and UDP, so the router maps both.
 		if o.cfg.Port, err = freePort(); err != nil {
 			return err
 		}
 	}
-	// The DHT node outlives the torrent: stopped last, it saves its state.
+	// node is the DHT the shared UDP socket hands DHT datagrams to: it may
+	// start after the socket (once a magnet's metadata is known) or stop
+	// before it (a private torrent).
+	var node atomic.Pointer[dht.Server]
+	if o.dht || o.utp {
+		ep, err := udpmux.Open(o.cfg.Port, o.cfg.Logger)
+		if err != nil {
+			if o.cfg.Logger != nil {
+				o.cfg.Logger.Warn("UDP off: cannot listen", "port", o.cfg.Port, "err", err)
+			}
+		} else {
+			ep.Route(dht.IsPacket, func(b []byte, from netip.AddrPort) {
+				if n := node.Load(); n != nil {
+					n.HandlePacket(b, from)
+				}
+			})
+			udpCtx, stopUDP := context.WithCancel(ctx)
+			udpDone := make(chan struct{})
+			go func() { ep.Run(udpCtx); close(udpDone) }()
+			defer func() { stopUDP(); <-udpDone }()
+			o.cfg.UDP = ep
+		}
+	}
+	// The DHT node outlives the torrent: stopped first of the deferred, it
+	// saves its state.
 	var stopDHT func()
 	defer func() {
 		if stopDHT != nil {
@@ -144,7 +172,7 @@ func run() (err error) {
 	}()
 	isMagnet := strings.HasPrefix(o.torrentPath, "magnet:")
 	if o.dht && isMagnet {
-		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, keepState)
+		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, &node, keepState)
 	}
 	tf, peers, err := loadTorrent(ctx, o.torrentPath, o.cfg, o.dht, os.Stderr, tty)
 	if err != nil {
@@ -158,7 +186,7 @@ func run() (err error) {
 		stopDHT()
 		o.cfg.DHT, stopDHT = nil, nil
 	case o.dht && !tf.Private && o.cfg.DHT == nil:
-		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, keepState)
+		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, &node, keepState)
 	}
 	if o.cfg.DHT == nil && !hasSources(tf, peers, o.cfg.LSD) { // the DHT it relied on did not start
 		return errNoSources
@@ -204,27 +232,28 @@ func run() (err error) {
 	}
 }
 
-// startDHT runs a DHT node on cfg.Port until ctx ends or stop is called;
-// stop waits for it to save its state, when keepState. Without a node (the
-// port is taken) it logs why and returns nil.
-func startDHT(ctx context.Context, cfg client.Config, keepState bool) (_ *dht.Server, stop func()) {
+// startDHT runs a DHT node on the shared UDP socket cfg.UDP, fed through
+// node, until ctx ends or stop is called; stop waits for it to save its
+// state, when keepState. Without the socket it returns nil.
+func startDHT(ctx context.Context, cfg client.Config, node *atomic.Pointer[dht.Server], keepState bool) (_ *dht.Server, stop func()) {
+	if cfg.UDP == nil {
+		return nil, nil
+	}
 	statePath := ""
 	if dir, err := os.UserCacheDir(); err == nil && keepState {
 		// One file per port: two copies running on different ports are
 		// different nodes and must not share an ID.
 		statePath = filepath.Join(dir, "swarmrail", fmt.Sprintf("dht-%d.dat", cfg.Port))
 	}
-	d, err := dht.New(dht.Config{Port: cfg.Port, StatePath: statePath, Bootstrap: dht.DefaultBootstrap, Logger: cfg.Logger})
+	d, err := dht.New(dht.Config{StatePath: statePath, Bootstrap: dht.DefaultBootstrap, Logger: cfg.Logger}, cfg.UDP)
 	if err != nil {
-		if cfg.Logger != nil {
-			cfg.Logger.Warn("DHT off: cannot listen", "port", cfg.Port, "err", err)
-		}
 		return nil, nil
 	}
+	node.Store(d)
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { d.Run(ctx); close(done) }()
-	return d, func() { cancel(); <-done }
+	return d, func() { cancel(); <-done; node.CompareAndSwap(d, nil) }
 }
 
 // freePort finds a port number free for both TCP and UDP. shortcut:

@@ -51,7 +51,6 @@ var DefaultBootstrap = []string{
 
 // Config sets up a Server.
 type Config struct {
-	Port int // UDP port, for IPv4 and IPv6 alike; 0 picks one
 	// StatePath keeps our node ID and good nodes between runs; "" keeps
 	// nothing.
 	StatePath string
@@ -65,14 +64,14 @@ type Config struct {
 // Server is a DHT node. Run must be running for its lookups to get
 // replies.
 type Server struct {
-	cfg          Config
-	id           ID
-	conn4, conn6 *net.UDPConn // conn6 is nil without IPv6
-	saved        []node       // from the state file: where to start
-	slots        chan struct{}
-	closed       chan struct{}
-	ready        chan struct{} // closed once the first bootstrap is done
-	closeOnce    sync.Once
+	cfg       Config
+	id        ID
+	tr        Transport
+	saved     []node // from the state file: where to start
+	slots     chan struct{}
+	closed    chan struct{}
+	ready     chan struct{} // closed once the first bootstrap is done
+	closeOnce sync.Once
 
 	mu      sync.Mutex
 	t4, t6  *table
@@ -90,37 +89,30 @@ type txKey struct {
 	t    string
 }
 
-// New listens on cfg.Port over UDP, IPv4 and, where the machine has it,
-// IPv6.
-func New(cfg Config) (*Server, error) {
-	port := uint16(cfg.Port)
-	return newServer(cfg, netip.AddrPortFrom(netip.IPv4Unspecified(), port), netip.AddrPortFrom(netip.IPv6Unspecified(), port))
+// Transport is the shared UDP endpoint the node sends on; its read loop
+// hands the node datagrams through HandlePacket.
+type Transport interface {
+	WriteTo(b []byte, to netip.AddrPort) error
+	Port() uint16
+	Has6() bool
 }
 
-// newServer listens on addr4, and on addr6 if it is valid; addr6 with port
-// 0 takes addr4's port.
-func newServer(cfg Config, addr4, addr6 netip.AddrPort) (*Server, error) {
+// IsPacket reports whether b may be a DHT message: bencoded dictionaries
+// start with 'd'.
+func IsPacket(b []byte) bool { return len(b) > 0 && b[0] == 'd' }
+
+// New is a node sending on t. Route t's datagrams that IsPacket to
+// HandlePacket.
+func New(cfg Config, t Transport) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	conn4, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr4))
-	if err != nil {
-		return nil, err
-	}
 	s := &Server{
-		cfg: cfg, conn4: conn4,
+		cfg: cfg, tr: t,
 		slots: make(chan struct{}, maxInFlight), closed: make(chan struct{}), ready: make(chan struct{}),
 		store: newPeerStore(), tokens: newTokens(time.Now()),
 		pending: map[txKey]chan msg{}, limits: map[netip.Addr]*rateBucket{}, routers: map[netip.AddrPort]bool{},
 		pinging: map[netip.AddrPort]bool{},
-	}
-	if addr6.IsValid() {
-		if addr6.Port() == 0 {
-			addr6 = netip.AddrPortFrom(addr6.Addr(), s.Port())
-		}
-		if s.conn6, err = net.ListenUDP("udp6", net.UDPAddrFromAddrPort(addr6)); err != nil {
-			cfg.Logger.Info("DHT over IPv4 only", "err", err)
-		}
 	}
 	var ok bool
 	if s.id, s.saved, ok = loadState(cfg.StatePath); !ok {
@@ -131,9 +123,7 @@ func newServer(cfg Config, addr4, addr6 netip.AddrPort) (*Server, error) {
 }
 
 // Port is the UDP port the node listens on.
-func (s *Server) Port() uint16 { return s.addr4().Port() }
-
-func (s *Server) addr4() netip.AddrPort { return s.conn4.LocalAddr().(*net.UDPAddr).AddrPort() }
+func (s *Server) Port() uint16 { return s.tr.Port() }
 
 // Nodes is how many nodes the routing tables hold.
 func (s *Server) Nodes() int {
@@ -145,19 +135,11 @@ func (s *Server) Nodes() int {
 func (s *Server) close() {
 	s.closeOnce.Do(func() {
 		close(s.closed)
-		s.conn4.Close()
-		if s.conn6 != nil {
-			s.conn6.Close()
-		}
 	})
 }
 
-func (s *Server) connFor(addr netip.AddrPort) *net.UDPConn {
-	if addr.Addr().Is4() {
-		return s.conn4
-	}
-	return s.conn6
-}
+// reaches reports whether we have a socket for addr's family.
+func (s *Server) reaches(addr netip.AddrPort) bool { return addr.Addr().Is4() || s.tr.Has6() }
 
 func (s *Server) table(addr netip.AddrPort) *table {
 	if addr.Addr().Is4() {
@@ -169,11 +151,6 @@ func (s *Server) table(addr netip.AddrPort) *table {
 // Run answers queries and keeps the routing table fresh until ctx ends,
 // then closes the sockets and saves the state.
 func (s *Server) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	wg.Go(func() { s.read(s.conn4) })
-	if s.conn6 != nil {
-		wg.Go(func() { s.read(s.conn6) })
-	}
 	stop := context.AfterFunc(ctx, s.close)
 	defer stop()
 	s.bootstrap(ctx)
@@ -184,7 +161,6 @@ func (s *Server) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			wg.Wait()
 			s.save()
 			return
 		case <-tick.C:
@@ -193,22 +169,8 @@ func (s *Server) Run(ctx context.Context) {
 	}
 }
 
-func (s *Server) read(conn *net.UDPConn) {
-	buf := make([]byte, maxDatagram+1)
-	for {
-		n, from, err := conn.ReadFromUDPAddrPort(buf)
-		if errors.Is(err, net.ErrClosed) {
-			return
-		}
-		if err != nil || n > maxDatagram {
-			continue // e.g. an ICMP error for an earlier send (Windows)
-		}
-		s.handle(conn, buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
-	}
-}
-
-// handle takes one datagram from the network.
-func (s *Server) handle(conn *net.UDPConn, b []byte, from netip.AddrPort) {
+// HandlePacket takes one datagram from the network.
+func (s *Server) HandlePacket(b []byte, from netip.AddrPort) {
 	if from.Port() == 0 {
 		return
 	}
@@ -233,7 +195,7 @@ func (s *Server) handle(conn *net.UDPConn, b []byte, from netip.AddrPort) {
 		}
 	case "q":
 		if s.allow(from.Addr(), time.Now()) {
-			s.answer(conn, from, t, m)
+			s.answer(from, t, m)
 		}
 	}
 }
@@ -245,16 +207,16 @@ const (
 )
 
 // answer replies to a query.
-func (s *Server) answer(conn *net.UDPConn, from netip.AddrPort, t string, m msg) {
+func (s *Server) answer(from netip.AddrPort, t string, m msg) {
 	a := m.dict("a")
 	id, ok := a.id("id")
 	if !ok {
-		s.send(conn, from, map[string]any{"t": t, "y": "e", "e": []any{int64(errProtocol), "missing id"}})
+		s.send(from, map[string]any{"t": t, "y": "e", "e": []any{int64(errProtocol), "missing id"}})
 		return
 	}
 	r := map[string]any{"id": string(s.id[:])}
 	fail := func(code int, text string) {
-		s.send(conn, from, map[string]any{"t": t, "y": "e", "e": []any{int64(code), text}})
+		s.send(from, map[string]any{"t": t, "y": "e", "e": []any{int64(code), text}})
 	}
 	switch m.str("q") {
 	case "ping":
@@ -313,7 +275,7 @@ func (s *Server) answer(conn *net.UDPConn, from netip.AddrPort, t string, m msg)
 		fail(errMethodUnknown, "method unknown")
 		return
 	}
-	s.send(conn, from, map[string]any{"t": t, "y": "r", "r": r})
+	s.send(from, map[string]any{"t": t, "y": "r", "r": r})
 	if ro, _ := m.int("ro"); ro != 1 { // BEP 43: read-only nodes take no queries
 		s.consider(node{id: id, addr: from})
 	}
@@ -339,10 +301,9 @@ func (s *Server) addNodes(r map[string]any, target ID, a msg, from netip.AddrPor
 	}
 }
 
-func (s *Server) send(conn *net.UDPConn, to netip.AddrPort, v map[string]any) {
-	b, err := bencode.Marshal(v)
-	if err == nil && conn != nil {
-		_, _ = conn.WriteToUDPAddrPort(b, to)
+func (s *Server) send(to netip.AddrPort, v map[string]any) {
+	if b, err := bencode.Marshal(v); err == nil && s.reaches(to) {
+		_ = s.tr.WriteTo(b, to)
 	}
 }
 
@@ -399,7 +360,7 @@ func (s *Server) consider(n node) {
 // stream of pings at someone, or when too many are.
 func (s *Server) AddNode(addr netip.AddrPort) {
 	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-	if addr.Port() == 0 || s.connFor(addr) == nil {
+	if addr.Port() == 0 || !s.reaches(addr) {
 		return
 	}
 	s.mu.Lock()
@@ -430,8 +391,7 @@ var (
 // query sends a query to addr and returns the reply's "r" dictionary. A
 // reply adds the node to the table; a timeout counts against it.
 func (s *Server) query(ctx context.Context, to netip.AddrPort, q string, a map[string]any) (msg, error) {
-	conn := s.connFor(to)
-	if conn == nil {
+	if !s.reaches(to) {
 		return nil, errNoSocket
 	}
 	select {
@@ -464,7 +424,7 @@ func (s *Server) query(ctx context.Context, to netip.AddrPort, q string, a map[s
 	if err != nil {
 		return nil, err
 	}
-	if _, err := conn.WriteToUDPAddrPort(b, to); err != nil {
+	if err := s.tr.WriteTo(b, to); err != nil {
 		return nil, err
 	}
 	timer := time.NewTimer(queryTimeout)
@@ -502,7 +462,7 @@ func (s *Server) query(ctx context.Context, to netip.AddrPort, q string, a map[s
 func (s *Server) nodesFrom(from netip.AddrPort, r msg) []node {
 	ns := append(parseNodes(r.str("nodes"), false), parseNodes(r.str("nodes6"), true)...)
 	return slices.DeleteFunc(ns, func(n node) bool {
-		return n.id == s.id || !netaddr.Usable(from.Addr(), n.addr.Addr()) || s.connFor(n.addr) == nil
+		return n.id == s.id || !netaddr.Usable(from.Addr(), n.addr.Addr()) || !s.reaches(n.addr)
 	})
 }
 
@@ -576,7 +536,7 @@ func (s *Server) resolve(ctx context.Context, hostPort string) []netip.AddrPort 
 	var have4, have6 bool
 	for _, ip := range ips {
 		ap := netip.AddrPortFrom(ip.Unmap(), uint16(port))
-		if is4 := ap.Addr().Is4(); is4 && !have4 || !is4 && !have6 && s.conn6 != nil {
+		if is4 := ap.Addr().Is4(); is4 && !have4 || !is4 && !have6 && s.tr.Has6() {
 			out = append(out, ap)
 			have4, have6 = have4 || is4, have6 || !is4
 		}
@@ -588,7 +548,7 @@ func (s *Server) resolve(ctx context.Context, hostPort string) []netip.AddrPort 
 // families' nodes where we have both sockets.
 func (s *Server) args(key string, id ID) map[string]any {
 	a := map[string]any{key: string(id[:])}
-	if s.conn6 != nil {
+	if s.tr.Has6() {
 		a["want"] = []any{"n4", "n6"}
 	}
 	return a

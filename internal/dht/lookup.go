@@ -159,7 +159,7 @@ func (s *Server) lookupBoth(ctx context.Context, target ID, getPeers bool, seeds
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, v6 := range []bool{false, true} {
-		if v6 && s.conn6 == nil {
+		if v6 && !s.tr.Has6() {
 			continue
 		}
 		wg.Go(func() {

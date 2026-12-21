@@ -25,6 +25,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
+	"github.com/itxkarthik/swarmrail/internal/udpmux"
 )
 
 // infoTorrent is a 4-piece torrent with real info bytes, so it can be
@@ -312,17 +313,24 @@ func TestWriteCacheCreatesFolder(t *testing.T) {
 	}
 }
 
-// startDHT runs a DHT node on a free port until the test ends.
+// startDHT runs a DHT node on a shared UDP endpoint on a free port until
+// the test ends.
 func startDHT(t *testing.T, bootstrap ...string) *dht.Server {
 	t.Helper()
-	d, err := dht.New(dht.Config{Bootstrap: bootstrap})
+	ep, err := udpmux.Open(0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	d, err := dht.New(dht.Config{Bootstrap: bootstrap}, ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep.Route(dht.IsPacket, d.HandlePacket)
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { d.Run(ctx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
+	done := make(chan struct{}, 2)
+	go func() { ep.Run(ctx); done <- struct{}{} }()
+	go func() { d.Run(ctx); done <- struct{}{} }()
+	t.Cleanup(func() { cancel(); <-done; <-done })
 	return d
 }
 

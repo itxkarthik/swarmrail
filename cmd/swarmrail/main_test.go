@@ -329,3 +329,12 @@ func TestFreePortServesTCPAndUDP(t *testing.T) {
 	}
 	pc.Close()
 }
+
+func TestFlagsUTP(t *testing.T) {
+	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.utp {
+		t.Fatalf("uTP off by default (err %v)", err)
+	}
+	if o, err := parseFlags([]string{"-no-utp", "x.torrent"}, io.Discard); err != nil || o.utp {
+		t.Fatalf("-no-utp left uTP on (err %v)", err)
+	}
+}
