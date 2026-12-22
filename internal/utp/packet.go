@@ -64,7 +64,7 @@ func parse(b []byte) (packet, error) {
 		}
 		next, data := rest[0], rest[2:2+int(rest[1])]
 		if ext == extSack {
-			if len(data) < 4 || len(data)%4 != 0 || p.sack != nil {
+			if p.sack != nil { // any length: libtorrent does not pad to BEP 29's multiple of 4
 				return packet{}, errPacket
 			}
 			p.sack = data

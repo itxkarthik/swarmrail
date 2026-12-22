@@ -56,15 +56,13 @@ func TestValidRejects(t *testing.T) {
 	past[1] = 1
 	past = append(past, 0, 8, 1, 2) // claims 8 bytes, has 2
 	for name, b := range map[string][]byte{
-		"short":         make([]byte, 19),
-		"version 0":     raw(stData, 0, nil, nil),
-		"version 2":     raw(stData, 2, nil, nil),
-		"type 5":        raw(5, 1, nil, nil),
-		"past the end":  past,
-		"sack length 3": raw(stState, 1, [][]byte{{1, 0, 0, 0}}, nil),
-		"sack length 6": raw(stState, 1, [][]byte{{1, 0, 0, 0, 0, 0, 0}}, nil),
-		"9 extensions":  raw(stState, 1, nine, nil),
-		"1501 bytes":    raw(stData, 1, nil, make([]byte, maxRecv+1-headerLen)),
+		"short":        make([]byte, 19),
+		"version 0":    raw(stData, 0, nil, nil),
+		"version 2":    raw(stData, 2, nil, nil),
+		"type 5":       raw(5, 1, nil, nil),
+		"past the end": past,
+		"9 extensions": raw(stState, 1, nine, nil),
+		"1501 bytes":   raw(stData, 1, nil, make([]byte, maxRecv+1-headerLen)),
 	} {
 		if Valid(b) {
 			t.Errorf("%s: accepted", name)
@@ -106,4 +104,16 @@ func FuzzPacket(f *testing.F) {
 			t.Fatalf("re-encoded %+v as %+v (%v)", p, again, err)
 		}
 	})
+}
+
+// libtorrent (qBittorrent, Deluge) cuts the SACK bitmask to the bytes it
+// needs, not to the multiple of four BEP 29 asks for.
+func TestSackOfAnyLength(t *testing.T) {
+	for _, n := range []int{1, 3, 66} {
+		sack := bytes.Repeat([]byte{0x40}, n)
+		p, err := parse(raw(stData, 1, [][]byte{append([]byte{extSack}, sack...)}, []byte("x")))
+		if err != nil || !bytes.Equal(p.sack, sack) || string(p.payload) != "x" {
+			t.Errorf("%d bytes: sack %x, payload %q, %v", n, p.sack, p.payload, err)
+		}
+	}
 }

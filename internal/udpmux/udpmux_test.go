@@ -6,7 +6,11 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -204,5 +208,41 @@ func TestRunClosesSockets(t *testing.T) {
 	}
 	if err := e.WriteTo([]byte("x"), addr); err == nil {
 		t.Fatal("write after Run ended succeeded")
+	}
+}
+
+// A full uTP window arriving at once, while we are busy, is not dropped.
+func TestBurstIsNotDropped(t *testing.T) {
+	limit, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	if n, convErr := strconv.Atoi(strings.TrimSpace(string(limit))); err != nil || convErr != nil || n < recvBuf {
+		t.Skip("needs Linux with net.core.rmem_max of at least", recvBuf)
+	}
+	for _, ip := range []string{"127.0.0.1", "::1"} {
+		t.Run(ip, func(t *testing.T) {
+			e, err := Open(0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const burst = 1 << 20 / 1400 // utp's maxSendBuf in full packets
+			var n atomic.Int64
+			e.Route(func([]byte) bool { return true }, func([]byte, netip.AddrPort) { n.Add(1) })
+			c, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP(ip), Port: int(e.Port())})
+			if err != nil || !e.Has6() && ip == "::1" {
+				run(t, e) // closes it
+				t.Skip("no such address family here", err)
+			}
+			defer c.Close()
+			for range burst {
+				if _, err := c.Write(make([]byte, 1400)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run(t, e)
+			for deadline := time.Now().Add(2 * time.Second); n.Load() < burst; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d of %d datagrams arrived", n.Load(), burst)
+				}
+			}
+		})
 	}
 }
