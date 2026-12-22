@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"net"
@@ -12,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,15 +244,15 @@ func TestFlagsDHT(t *testing.T) {
 }
 
 func TestLoadTorrentMagnet(t *testing.T) {
-	cfg := client.Config{OutputDir: t.TempDir()}
-	_, _, err := loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20), cfg, false, io.Discard, false)
+	s, dir := testSession(t), t.TempDir()
+	_, _, err := loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20), s, dir, false, io.Discard, false)
 	if err == nil || !strings.Contains(err.Error(), "the DHT is off") {
 		t.Fatalf("magnet without sources: %v", err)
 	}
-	if _, _, err := loadTorrent(t.Context(), "magnet:?dn=x", cfg, false, io.Discard, false); err == nil || !strings.Contains(err.Error(), "info hash") {
+	if _, _, err := loadTorrent(t.Context(), "magnet:?dn=x", s, dir, false, io.Discard, false); err == nil || !strings.Contains(err.Error(), "info hash") {
 		t.Fatalf("magnet without a hash: %v", err)
 	}
-	_, _, err = loadTorrent(t.Context(), filepath.Join(t.TempDir(), "missing.torrent"), cfg, false, io.Discard, false)
+	_, _, err = loadTorrent(t.Context(), filepath.Join(t.TempDir(), "missing.torrent"), s, dir, false, io.Discard, false)
 	if err == nil || !strings.Contains(err.Error(), "reading torrent file") {
 		t.Fatalf("missing file: %v", err)
 	}
@@ -271,7 +269,7 @@ func TestUsageMentionsMagnet(t *testing.T) {
 func TestLoadTorrentMagnetKeepsLinkPeers(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // no fetch: only the parse result matters
-	_, peers, _ := loadTorrent(ctx, "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20)+"&x.pe=127.0.0.1:1", client.Config{OutputDir: t.TempDir()}, false, io.Discard, false)
+	_, peers, _ := loadTorrent(ctx, "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20)+"&x.pe=127.0.0.1:1", testSession(t), t.TempDir(), false, io.Discard, false)
 	if len(peers) != 1 || peers[0].String() != "127.0.0.1:1" {
 		t.Fatalf("peers = %v", peers)
 	}
@@ -296,7 +294,7 @@ func TestLoadTorrentCachedMagnetWithoutSources(t *testing.T) {
 	if err := os.WriteFile(client.CachePath(dir, tf.InfoHash), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), client.Config{OutputDir: dir}, false, io.Discard, false)
+	_, _, err = loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), testSession(t), dir, false, io.Discard, false)
 	if err == nil || !strings.Contains(err.Error(), "no tracker") {
 		t.Fatalf("err = %v, want the no-tracker error", err)
 	}
@@ -312,26 +310,6 @@ func TestPrintErrorStripsControlCharacters(t *testing.T) {
 	}
 }
 
-// -port 0 gives the listener and the DHT one port number, so the router
-// can map both.
-func TestFreePortServesTCPAndUDP(t *testing.T) {
-	port, err := freePort()
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := net.JoinHostPort("", strconv.Itoa(port))
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("TCP %d: %v", port, err)
-	}
-	defer ln.Close()
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		t.Fatalf("UDP %d: %v", port, err)
-	}
-	pc.Close()
-}
-
 func TestFlagsUTP(t *testing.T) {
 	if o, err := parseFlags([]string{"x.torrent"}, io.Discard); err != nil || !o.utp {
 		t.Fatalf("uTP off by default (err %v)", err)
@@ -339,23 +317,16 @@ func TestFlagsUTP(t *testing.T) {
 	if o, err := parseFlags([]string{"-no-utp", "x.torrent"}, io.Discard); err != nil || o.utp {
 		t.Fatalf("-no-utp left uTP on (err %v)", err)
 	}
-	for _, c := range []struct {
-		args         []string
-		udp, utpSock bool
-	}{
-		{[]string{"-port", "0", "x.torrent"}, true, true},
-		{[]string{"-port", "0", "-no-utp", "x.torrent"}, true, false},
-		{[]string{"-port", "0", "-no-utp", "-no-dht", "x.torrent"}, false, false},
-	} {
-		o, err := parseFlags(c.args, io.Discard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var node atomic.Pointer[dht.Server]
-		stop := startUDP(t.Context(), &o, &node)
-		if (o.cfg.UDP != nil) != c.udp || (o.cfg.UTP != nil) != c.utpSock {
-			t.Errorf("%v: UDP endpoint %v, uTP socket %v", c.args, o.cfg.UDP != nil, o.cfg.UTP != nil)
-		}
-		stop()
+}
+
+// testSession is a session on a free port, TCP only, closed when the test
+// ends.
+func testSession(t *testing.T) *client.Session {
+	t.Helper()
+	s, err := client.NewSession(t.Context(), client.SessionConfig{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Close() })
+	return s
 }

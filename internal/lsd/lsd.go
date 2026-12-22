@@ -27,6 +27,9 @@ const (
 	// maxMessage bounds a datagram: an announce for one torrent is ~150
 	// bytes, so this still carries a few dozen infohashes.
 	maxMessage = 1400
+	// perMessage is how many infohashes one announce carries: ~52 bytes
+	// each, well inside maxMessage.
+	perMessage = 20
 )
 
 type group struct{ network, addr string }
@@ -49,13 +52,16 @@ func listenMulticast(network string, g *net.UDPAddr) (*net.UDPConn, error) {
 	return net.ListenMulticastUDP(network, nil, g)
 }
 
-// Config is one torrent's Local Service Discovery.
+// Config is a session's Local Service Discovery, for every torrent it
+// announces.
 type Config struct {
-	InfoHash [20]byte
+	// InfoHashes are the torrents to announce and find peers for now.
+	InfoHashes func() [][20]byte
 	// Port is our listen port: LAN peers reach it without port mapping.
-	Port   uint16
-	Peers  func([]netip.AddrPort) // receives each neighbour that has the torrent
-	Logger *slog.Logger           // nil discards
+	Port uint16
+	// Peers receives each neighbour that has torrent ih.
+	Peers  func(ih [20]byte, peers []netip.AddrPort)
+	Logger *slog.Logger // nil discards
 }
 
 type node struct {
@@ -128,12 +134,16 @@ func (n *node) read(c *net.UDPConn) {
 }
 
 func (n *node) announce(ctx context.Context, c *net.UDPConn, to *net.UDPAddr, host string) {
-	msg := encode(host, n.cfg.Port, n.cfg.InfoHash, n.cookie)
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
-		if _, err := c.WriteToUDP(msg, to); err != nil && ctx.Err() == nil {
-			n.cfg.Logger.Debug("LSD: announce failed", "group", host, "err", err)
+		// shortcut: a torrent started between announces is announced at the
+		// next one, up to interval later; we still hear its neighbours at once.
+		for chunk := range slices.Chunk(n.cfg.InfoHashes(), perMessage) {
+			msg := encode(host, n.cfg.Port, chunk, n.cookie)
+			if _, err := c.WriteToUDP(msg, to); err != nil && ctx.Err() == nil {
+				n.cfg.Logger.Debug("LSD: announce failed", "group", host, "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -153,10 +163,15 @@ func (n *node) handle(src netip.AddrPort, b []byte) {
 		return
 	}
 	a, err := parse(b)
-	if err != nil || a.cookie == n.cookie || !slices.Contains(a.hashes, n.cfg.InfoHash) {
+	if err != nil || a.cookie == n.cookie {
 		return
 	}
-	n.cfg.Peers([]netip.AddrPort{netip.AddrPortFrom(ip, a.port)}) // the zone stays: link-local needs it to dial
+	ours := n.cfg.InfoHashes()
+	for _, ih := range a.hashes {
+		if slices.Contains(ours, ih) {
+			n.cfg.Peers(ih, []netip.AddrPort{netip.AddrPortFrom(ip, a.port)}) // the zone stays: link-local needs it to dial
+		}
+	}
 }
 
 func (n *node) onLink(ip netip.Addr) bool {
@@ -200,8 +215,11 @@ func (n *node) refreshLocal() {
 }
 
 // encode builds a BEP 14 announce for one torrent.
-func encode(host string, port uint16, ih [20]byte, cookie string) []byte {
-	b := fmt.Appendf(nil, "BT-SEARCH * HTTP/1.1\r\nHost: %s\r\nPort: %d\r\nInfohash: %x\r\n", host, port, ih)
+func encode(host string, port uint16, hashes [][20]byte, cookie string) []byte {
+	b := fmt.Appendf(nil, "BT-SEARCH * HTTP/1.1\r\nHost: %s\r\nPort: %d\r\n", host, port)
+	for _, ih := range hashes {
+		b = fmt.Appendf(b, "Infohash: %x\r\n", ih)
+	}
 	if cookie != "" {
 		b = fmt.Appendf(b, "cookie: %s\r\n", cookie)
 	}

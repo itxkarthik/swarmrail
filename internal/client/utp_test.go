@@ -2,31 +2,18 @@ package client
 
 import (
 	"bytes"
-	"context"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/piece"
-	"github.com/itxkarthik/swarmrail/internal/udpmux"
-	"github.com/itxkarthik/swarmrail/internal/utp"
 )
 
 // utpConfig is cfg on its own UDP port running uTP, TCP listening on the
 // same port number, as swarmrail runs them; TCP dials are off.
 func utpConfig(t *testing.T, cfg Config) Config {
 	t.Helper()
-	ep, err := udpmux.Open(0, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := utp.NewSocket(ep, ep.Port())
-	ep.Route(utp.Valid, s.Handle)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { ep.Run(ctx); close(done) }()
-	t.Cleanup(func() { s.Close(); cancel(); <-done })
-	cfg.Port, cfg.UDP, cfg.UTP, cfg.UTPOnly = int(ep.Port()), ep, s, true
+	cfg.UTP, cfg.UTPOnly = true, true
 	return cfg
 }
 
