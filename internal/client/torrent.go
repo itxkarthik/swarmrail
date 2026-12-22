@@ -43,10 +43,12 @@ const (
 	StateDownloading State = iota
 	StateSeeding
 	StateDone
+	StateFetching // a magnet fetching its metadata
+	StateError    // failed to open; Entry.Err says why
 )
 
 func (s State) String() string {
-	return [...]string{"Downloading", "Seeding", "Done"}[s]
+	return [...]string{"Downloading", "Seeding", "Done", "Fetching metadata", "Error"}[s]
 }
 
 // Stats is a read-only snapshot of a Torrent. Never modify one.
@@ -80,7 +82,6 @@ type Torrent struct {
 	store    piece.Storage
 	book     *session.AddrBook // kept across runs: bans and failures stay known
 	down, up *ratelimit.Limiter
-	own      *standalone // set by New: a listener of its own
 
 	stats atomic.Pointer[Stats]
 
@@ -402,9 +403,6 @@ func (t *Torrent) Start(ctx context.Context) {
 	})
 	t.err, t.seedingSince = nil, time.Time{}
 	t.m.AdmitPeers()
-	if t.own != nil {
-		t.own.start(ctx, t)
-	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 	t.mu.Lock()
@@ -481,9 +479,6 @@ func (t *Torrent) Close() error {
 	if !t.closed {
 		t.closed = true
 		t.stop()
-		if t.own != nil {
-			t.own.close()
-		}
 		t.closeErr = t.store.Close()
 	}
 	return t.closeErr

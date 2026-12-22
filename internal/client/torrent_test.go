@@ -28,9 +28,10 @@ import (
 
 // announce is one request the fake tracker saw.
 type announce struct {
-	port  int
-	event string
-	left  string
+	port   int
+	event  string
+	left   string
+	peerID string
 }
 
 // fakeTracker answers every announce with the loopback ports that announced
@@ -53,7 +54,7 @@ func newFakeTracker(t *testing.T) (*fakeTracker, string) {
 				compact = binary.BigEndian.AppendUint16(compact, uint16(a.port))
 			}
 		}
-		ft.seen = append(ft.seen, announce{port: port, event: q.Get("event"), left: q.Get("left")})
+		ft.seen = append(ft.seen, announce{port: port, event: q.Get("event"), left: q.Get("left"), peerID: q.Get("peer_id")})
 		ft.mu.Unlock()
 		body, _ := bencode.Marshal(map[string]any{"interval": int64(1800), "peers": string(compact)})
 		w.Write(body)

@@ -11,8 +11,33 @@ import (
 
 var ih = [20]byte{0xab, 0xcd, 1, 2, 3}
 
+func hs(h ...[20]byte) [][20]byte { return h }
+
+func one(h [20]byte) func() [][20]byte { return func() [][20]byte { return hs(h) } }
+
+// One node announces every torrent it is given in one message (BEP 14
+// allows several Infohash headers) and hands a neighbour's announce to
+// the torrent it names.
+func TestLSDManyHashes(t *testing.T) {
+	a, b := [20]byte{0xa}, [20]byte{0xb}
+	msg := encode("g", 6881, hs(a, b), "c")
+	if got, err := parse(msg); err != nil || len(got.hashes) != 2 || got.hashes[0] != a || got.hashes[1] != b {
+		t.Fatalf("announce of two torrents parsed as %+v (err %v)", got, err)
+	}
+	got := map[[20]byte][]netip.AddrPort{}
+	n := newNode(Config{InfoHashes: func() [][20]byte { return hs(a, b) }, Port: 1,
+		Peers: func(h [20]byte, p []netip.AddrPort) { got[h] = append(got[h], p...) }})
+	n.setLocal([]netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")})
+	lan := netip.MustParseAddrPort("192.168.1.7:6771")
+	n.handle(lan, encode("g", 6881, hs(b, [20]byte{0xc}), "x"))
+	want := netip.MustParseAddrPort("192.168.1.7:6881")
+	if len(got) != 1 || len(got[b]) != 1 || got[b][0] != want {
+		t.Fatalf("peers by torrent %v, want only %v for b", got, want)
+	}
+}
+
 func TestMessageRoundTrip(t *testing.T) {
-	msg := encode("239.192.152.143:6771", 51413, ih, "c00k1e")
+	msg := encode("239.192.152.143:6771", 51413, hs(ih), "c00k1e")
 	want := "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 51413\r\nInfohash: abcd010203000000000000000000000000000000\r\ncookie: c00k1e\r\n\r\n\r\n"
 	if string(msg) != want {
 		t.Fatalf("message\n%q\nwant\n%q", msg, want)
@@ -50,7 +75,7 @@ func TestParseRejects(t *testing.T) {
 
 func TestHandleFilters(t *testing.T) {
 	var got []netip.AddrPort
-	n := newNode(Config{InfoHash: ih, Port: 1, Peers: func(p []netip.AddrPort) { got = append(got, p...) }})
+	n := newNode(Config{InfoHashes: one(ih), Port: 1, Peers: func(_ [20]byte, p []netip.AddrPort) { got = append(got, p...) }})
 	n.setLocal([]netip.Prefix{netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("fe80::/64")})
 	lan := netip.MustParseAddrPort("192.168.1.7:6771")
 	for name, c := range map[string]struct {
@@ -58,12 +83,12 @@ func TestHandleFilters(t *testing.T) {
 		msg  []byte
 		want bool
 	}{
-		"neighbour":       {lan, encode("g", 6881, ih, "x"), true},
-		"link-local v6":   {netip.MustParseAddrPort("[fe80::1%wlan0]:6771"), encode("g", 6881, ih, ""), true}, // the zone stays, to dial it
-		"our own":         {lan, encode("g", 6881, ih, n.cookie), false},
-		"other torrent":   {lan, encode("g", 6881, [20]byte{1}, "x"), false},
-		"off our network": {netip.MustParseAddrPort("203.0.113.9:6771"), encode("g", 6881, ih, "x"), false},
-		"other subnet":    {netip.MustParseAddrPort("192.168.2.7:6771"), encode("g", 6881, ih, "x"), false},
+		"neighbour":       {lan, encode("g", 6881, hs(ih), "x"), true},
+		"link-local v6":   {netip.MustParseAddrPort("[fe80::1%wlan0]:6771"), encode("g", 6881, hs(ih), ""), true}, // the zone stays, to dial it
+		"our own":         {lan, encode("g", 6881, hs(ih), n.cookie), false},
+		"other torrent":   {lan, encode("g", 6881, hs([20]byte{1}), "x"), false},
+		"off our network": {netip.MustParseAddrPort("203.0.113.9:6771"), encode("g", 6881, hs(ih), "x"), false},
+		"other subnet":    {netip.MustParseAddrPort("192.168.2.7:6771"), encode("g", 6881, hs(ih), "x"), false},
 		"garbage":         {lan, []byte("hello"), false},
 	} {
 		got = nil
@@ -99,7 +124,7 @@ func TestRunAnnouncesAndListens(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		Run(ctx, Config{InfoHash: ih, Port: 51413, Peers: func(p []netip.AddrPort) { peers <- p }})
+		Run(ctx, Config{InfoHashes: one(ih), Port: 51413, Peers: func(_ [20]byte, p []netip.AddrPort) { peers <- p }})
 		close(done)
 	}()
 	defer func() { cancel(); <-done }()
@@ -114,7 +139,7 @@ func TestRunAnnouncesAndListens(t *testing.T) {
 	if err != nil || a.port != 51413 || a.hashes[0] != ih {
 		t.Fatalf("announce %q: %+v (err %v)", buf[:n], a, err)
 	}
-	if _, err := probe.WriteToUDP(encode(groupAddr.String(), 6881, ih, "neighbour"), <-nodeAddr); err != nil {
+	if _, err := probe.WriteToUDP(encode(groupAddr.String(), 6881, hs(ih), "neighbour"), <-nodeAddr); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -128,7 +153,7 @@ func TestRunAnnouncesAndListens(t *testing.T) {
 }
 
 func FuzzParse(f *testing.F) {
-	f.Add(encode("239.192.152.143:6771", 6881, ih, "c"))
+	f.Add(encode("239.192.152.143:6771", 6881, hs(ih), "c"))
 	f.Add([]byte("BT-SEARCH * HTTP/1.1\nPort: 1\nInfohash: " + strings.Repeat("0", 40) + "\n"))
 	f.Add([]byte("BT-SEARCH * HTTP/1.1\r\nPort: 99999\r\n"))
 	f.Fuzz(func(t *testing.T, b []byte) {

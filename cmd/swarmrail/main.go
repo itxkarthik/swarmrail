@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -17,17 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/client"
-	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tui"
-	"github.com/itxkarthik/swarmrail/internal/udpmux"
-	"github.com/itxkarthik/swarmrail/internal/utp"
 )
 
 type options struct {
@@ -35,7 +30,23 @@ type options struct {
 	tui         bool
 	dht         bool
 	utp         bool
-	cfg         client.Config
+	cfg         config
+}
+
+// config is what the flags set, for the session and its torrent.
+type config struct {
+	OutputDir      string
+	Port           int
+	Preallocate    bool
+	SeedRatio      float64
+	SeedTime       time.Duration
+	NoSeed         bool
+	MaxDown, MaxUp int64
+	Encryption     mse.Policy
+	PortMap        bool
+	PortMapKey     string
+	LSD            bool
+	Logger         *slog.Logger
 }
 
 // maxRate bounds -max-down and -max-up: anything above is a typo.
@@ -133,174 +144,94 @@ func run() (err error) {
 		}
 		o.cfg.Logger = slog.New(slog.NewTextHandler(w, nil))
 	}
-	keepState := o.cfg.Port != 0 // a random port is a new DHT node each run
-	if o.cfg.Port == 0 && (o.dht || o.utp) {
-		// One number for TCP and UDP, so the router maps both.
-		if o.cfg.Port, err = freePort(); err != nil {
-			return err
-		}
+	dhtState := ""
+	if dir, err := os.UserCacheDir(); err == nil && o.cfg.Port != 0 {
+		// One file per port: two copies running on different ports are
+		// different nodes and must not share an ID. A random port is a new
+		// node each run.
+		dhtState = filepath.Join(dir, "swarmrail", fmt.Sprintf("dht-%d.dat", o.cfg.Port))
 	}
-	// node is the DHT the shared UDP socket hands DHT datagrams to: it may
-	// start after the socket (once a magnet's metadata is known) or stop
-	// before it (a private torrent).
-	var node atomic.Pointer[dht.Server]
-	defer startUDP(ctx, &o, &node)()
-	// The DHT node outlives the torrent: stopped first of the deferred, it
-	// saves its state.
-	var stopDHT func()
-	defer func() {
-		if stopDHT != nil {
-			stopDHT()
-		}
-	}()
-	isMagnet := strings.HasPrefix(o.torrentPath, "magnet:")
-	if o.dht && isMagnet {
-		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, &node, keepState)
+	ctx, cancel := context.WithCancel(ctx) // the TUI's quit
+	defer cancel()
+	s, err := client.NewSession(ctx, client.SessionConfig{
+		Port: o.cfg.Port, Encryption: o.cfg.Encryption, DHT: o.dht, LSD: o.cfg.LSD, UTP: o.utp,
+		PortMap: o.cfg.PortMap, PortMapKey: o.cfg.PortMapKey, DHTState: dhtState,
+		MaxDown: o.cfg.MaxDown, MaxUp: o.cfg.MaxUp, Logger: o.cfg.Logger,
+	})
+	if err != nil {
+		return err
 	}
-	tf, peers, err := loadTorrent(ctx, o.torrentPath, o.cfg, o.dht, os.Stderr, tty)
+	defer func() { err = errors.Join(err, s.Close()) }()
+	tf, peers, err := loadTorrent(ctx, o.torrentPath, s, o.cfg.OutputDir, o.dht || o.cfg.LSD, os.Stderr, tty)
 	if err != nil {
 		if ctx.Err() != nil { // Ctrl-C while fetching metadata: a clean stop
 			return nil
 		}
 		return err
 	}
-	switch {
-	case tf.Private && stopDHT != nil: // fetched as a magnet: BEP 27 says no DHT from here on
-		stopDHT()
-		o.cfg.DHT, stopDHT = nil, nil
-	case o.dht && !tf.Private && o.cfg.DHT == nil:
-		o.cfg.DHT, stopDHT = startDHT(ctx, o.cfg, &node, keepState)
-	}
-	if o.cfg.DHT == nil && !hasSources(tf, peers, o.cfg.LSD) { // the DHT it relied on did not start
+	if !s.UsesDHT() && !hasSources(tf, peers, o.cfg.LSD) { // the DHT it relied on did not start
 		return errNoSources
 	}
-	o.cfg.Peers = peers
 	fmt.Fprintf(os.Stderr, "Opening %s: checking any data already on disk (Ctrl-C stops)...\n", torrent.Printable(tf.Name))
-	t, err := client.New(ctx, tf, o.cfg)
+	id, err := s.AddTorrent(ctx, tf, client.TorrentConfig{
+		OutputDir: o.cfg.OutputDir, Preallocate: o.cfg.Preallocate,
+		SeedRatio: o.cfg.SeedRatio, SeedTime: o.cfg.SeedTime, NoSeed: o.cfg.NoSeed, Peers: peers,
+	})
 	if err != nil {
 		if ctx.Err() != nil { // Ctrl-C during the check: a clean stop, as later on
 			return nil
 		}
 		return err
 	}
-	defer func() { err = errors.Join(err, t.Close()) }()
+	stats := func() *client.Stats { st, _ := s.Torrent(id); return st }
 
 	if o.tui {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		t.Start(ctx)
-		tuiErr := tui.Run(t, cancel)
+		tuiErr := tui.Run(sessionTorrent{s, id}, cancel)
 		cancel()
-		return errors.Join(tuiErr, t.Wait())
+		return errors.Join(tuiErr, s.Wait(id))
 	}
 
-	t.Start(ctx)
-	s := t.Stats()
-	fmt.Printf("%s: %d/%d pieces on disk, listening on port %d\n", torrent.Printable(tf.Name), s.PiecesDone, s.PiecesTotal, s.Port)
+	st := stats()
+	fmt.Printf("%s: %d/%d pieces on disk, listening on port %d\n", torrent.Printable(tf.Name), st.PiecesDone, st.PiecesTotal, st.Port)
 	done := make(chan error, 1)
-	go func() { done <- t.Wait() }()
+	go func() { done <- s.Wait(id) }()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	prev := s
+	prev := st
 	for {
 		select {
 		case err := <-done:
-			fmt.Fprint(os.Stderr, statusOutput(tty, true, t.Stats(), prev))
+			fmt.Fprint(os.Stderr, statusOutput(tty, true, stats(), prev))
 			return err
 		case <-tick.C:
-			s := t.Stats()
-			fmt.Fprint(os.Stderr, statusOutput(tty, false, s, prev))
-			prev = s
+			st := stats()
+			fmt.Fprint(os.Stderr, statusOutput(tty, false, st, prev))
+			prev = st
 		}
 	}
 }
 
-// startUDP opens the listen port's shared UDP socket when the DHT or uTP
-// is on, setting o.cfg.UDP and, for uTP, o.cfg.UTP: uTP datagrams go to
-// the uTP socket, bencoded ones to the DHT node node holds at the time.
-// Without the socket it logs why and goes on over TCP. stop closes it.
-func startUDP(ctx context.Context, o *options, node *atomic.Pointer[dht.Server]) (stop func()) {
-	if !o.dht && !o.utp {
-		return func() {}
-	}
-	ep, err := udpmux.Open(o.cfg.Port, o.cfg.Logger)
-	if err != nil {
-		if o.cfg.Logger != nil {
-			o.cfg.Logger.Warn("UDP off: cannot listen", "port", o.cfg.Port, "err", err)
-		}
-		return func() {}
-	}
-	if o.utp {
-		o.cfg.UTP = utp.NewSocket(ep, ep.Port())
-		ep.Route(utp.Valid, o.cfg.UTP.Handle)
-	}
-	ep.Route(dht.IsPacket, func(b []byte, from netip.AddrPort) {
-		if n := node.Load(); n != nil {
-			n.HandlePacket(b, from)
-		}
-	})
-	o.cfg.UDP = ep
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { ep.Run(ctx); close(done) }()
-	sock := o.cfg.UTP
-	return func() {
-		if sock != nil {
-			sock.Close()
-		}
-		cancel()
-		<-done
-	}
+// sessionTorrent is the TUI's view of the session's one torrent; the
+// speed limits it changes are the session's.
+type sessionTorrent struct {
+	s  *client.Session
+	id client.ID
 }
 
-// startDHT runs a DHT node on the shared UDP socket cfg.UDP, fed through
-// node, until ctx ends or stop is called; stop waits for it to save its
-// state, when keepState. Without the socket it returns nil.
-func startDHT(ctx context.Context, cfg client.Config, node *atomic.Pointer[dht.Server], keepState bool) (_ *dht.Server, stop func()) {
-	if cfg.UDP == nil {
-		return nil, nil
-	}
-	statePath := ""
-	if dir, err := os.UserCacheDir(); err == nil && keepState {
-		// One file per port: two copies running on different ports are
-		// different nodes and must not share an ID.
-		statePath = filepath.Join(dir, "swarmrail", fmt.Sprintf("dht-%d.dat", cfg.Port))
-	}
-	d, err := dht.New(dht.Config{StatePath: statePath, Bootstrap: dht.DefaultBootstrap, Logger: cfg.Logger}, cfg.UDP)
-	if err != nil {
-		return nil, nil
-	}
-	node.Store(d)
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { d.Run(ctx); close(done) }()
-	return d, func() { cancel(); <-done; node.CompareAndSwap(d, nil) }
+func (a sessionTorrent) Stats() *client.Stats {
+	st, _ := a.s.Torrent(a.id)
+	return st
 }
 
-// freePort finds a port number free for both TCP and UDP. shortcut:
-// another program may take it before we listen; -port then fails clearly.
-func freePort() (int, error) {
-	for range 20 {
-		ln, err := net.Listen("tcp", ":0")
-		if err != nil {
-			return 0, err
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		pc, err := net.ListenPacket("udp", ln.Addr().String())
-		ln.Close()
-		if err == nil {
-			pc.Close()
-			return port, nil
-		}
-	}
-	return 0, errors.New("no port free for both TCP and UDP")
-}
+func (a sessionTorrent) Reannounce() (time.Duration, bool) { return a.s.Reannounce(a.id) }
+func (a sessionTorrent) Limits() (down, up int64)          { return a.s.GlobalLimits() }
+func (a sessionTorrent) SetLimits(down, up int64)          { a.s.SetGlobalLimits(down, up) }
 
 // loadTorrent reads a .torrent file, or for a magnet link opens its cached
-// metadata or fetches it, reporting progress to out. peers are the link's
-// x.pe addresses. With useDHT or cfg.LSD a public torrent needs no other
-// source.
-func loadTorrent(ctx context.Context, arg string, cfg client.Config, useDHT bool, out io.Writer, tty bool) (_ *torrent.TorrentFile, peers []netip.AddrPort, _ error) {
+// metadata in dir or fetches it through s, reporting progress to out.
+// peers are the link's x.pe addresses. With discover (the DHT or LSD) a
+// public torrent needs no other source.
+func loadTorrent(ctx context.Context, arg string, s *client.Session, dir string, discover bool, out io.Writer, tty bool) (_ *torrent.TorrentFile, peers []netip.AddrPort, _ error) {
 	if !strings.HasPrefix(arg, "magnet:") {
 		data, err := os.ReadFile(arg)
 		if err != nil {
@@ -310,7 +241,7 @@ func loadTorrent(ctx context.Context, arg string, cfg client.Config, useDHT bool
 		if err != nil {
 			return nil, nil, fmt.Errorf("parsing torrent file: %w", err)
 		}
-		if !hasSources(tf, nil, useDHT || cfg.LSD) {
+		if !hasSources(tf, nil, discover) {
 			return nil, nil, errNoSources
 		}
 		return tf, nil, nil
@@ -339,13 +270,13 @@ func loadTorrent(ctx context.Context, arg string, cfg client.Config, useDHT bool
 			fmt.Fprintln(out, line)
 		}
 	}
-	tf, err := client.OpenMagnet(ctx, link, cfg, progress)
+	tf, err := s.OpenMagnet(ctx, link, client.TorrentConfig{OutputDir: dir}, progress)
 	mu.Lock()
 	if tty && shown > 0 {
 		fmt.Fprintln(out)
 	}
 	mu.Unlock()
-	if err == nil && !hasSources(tf, link.Peers, useDHT || cfg.LSD) { // cached metadata without trackers
+	if err == nil && !hasSources(tf, link.Peers, discover) { // cached metadata without trackers
 		return nil, nil, errNoSources
 	}
 	return tf, link.Peers, err

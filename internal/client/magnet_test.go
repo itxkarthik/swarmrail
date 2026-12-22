@@ -79,7 +79,7 @@ func dirNames(t *testing.T, dir string) []string {
 
 func TestOpenMagnetNoSources(t *testing.T) {
 	dir := t.TempDir()
-	_, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{1}}, Config{OutputDir: dir}, nil)
+	_, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{1}}, TorrentConfig{OutputDir: dir}, &Shared{}, nil)
 	want := "cannot fetch magnet metadata: no trackers or peers in the link, and the DHT is off"
 	if err == nil || err.Error() != want {
 		t.Fatalf("error = %v, want %q", err, want)
@@ -95,7 +95,7 @@ func TestOpenMagnetUsesValidCache(t *testing.T) {
 	tf.AnnounceTiers, tf.Announce = [][]string{{"udp://cached:1"}}, "udp://cached:1"
 	tf.URLList = []string{"https://cached/ws"}
 	seedCache(t, dir, tf)
-	got, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: tf.InfoHash}, Config{OutputDir: dir}, nil)
+	got, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: tf.InfoHash}, TorrentConfig{OutputDir: dir}, &Shared{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestOpenMagnetLinkTrackersReplaceCached(t *testing.T) {
 	tf.URLList = []string{"https://cached/ws"}
 	seedCache(t, dir, tf)
 	link := magnet.Link{InfoHash: tf.InfoHash, Trackers: []string{"udp://link:1", "udp://link:2"}}
-	got, err := OpenMagnet(t.Context(), link, Config{OutputDir: dir}, nil)
+	got, err := OpenMagnet(t.Context(), link, TorrentConfig{OutputDir: dir}, &Shared{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestOpenMagnetIgnoresMismatchedCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := seedOnLoopback(t, tf, payload)
-	got, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: tf.InfoHash, Peers: []netip.AddrPort{addr}}, Config{OutputDir: dir}, nil)
+	got, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: tf.InfoHash, Peers: []netip.AddrPort{addr}}, TorrentConfig{OutputDir: dir}, &Shared{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestOpenMagnetCancelLeavesNoFiles(t *testing.T) {
 		time.Sleep(50 * time.Millisecond) // let the fetch reach the hanging peer
 		cancel()
 	}()
-	_, err := OpenMagnet(ctx, magnet.Link{InfoHash: torrent.InfoHash{2}, Trackers: []string{url}}, Config{OutputDir: dir}, nil)
+	_, err := OpenMagnet(ctx, magnet.Link{InfoHash: torrent.InfoHash{2}, Trackers: []string{url}}, TorrentConfig{OutputDir: dir}, &Shared{}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
@@ -240,7 +240,7 @@ func TestOpenMagnetTimeoutSendsStopped(t *testing.T) {
 	defer func(d time.Duration) { magnetFetchTimeout = d }(magnetFetchTimeout)
 	magnetFetchTimeout = time.Second
 	et, url := newEventTracker(t)
-	_, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{3}, Trackers: []string{url}}, Config{OutputDir: t.TempDir()}, nil)
+	_, err := OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{3}, Trackers: []string{url}}, TorrentConfig{OutputDir: t.TempDir()}, &Shared{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "no peer sent the metadata within 1s") {
 		t.Fatalf("error = %v, want the timeout", err)
 	}
@@ -255,7 +255,7 @@ func TestMagnetEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	link := magnet.Link{InfoHash: tf.InfoHash, Peers: []netip.AddrPort{addr}}
 	var tried sync.Map
-	got, err := OpenMagnet(t.Context(), link, Config{OutputDir: dir}, func(n int) { tried.Store(n, true) })
+	got, err := OpenMagnet(t.Context(), link, TorrentConfig{OutputDir: dir}, &Shared{}, func(n int) { tried.Store(n, true) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestOpenMagnetNeverAnnouncesPortZero(t *testing.T) {
 	defer func(d time.Duration) { magnetFetchTimeout = d }(magnetFetchTimeout)
 	magnetFetchTimeout = 300 * time.Millisecond
 	et, url := newEventTracker(t)
-	OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{4}, Trackers: []string{url}}, Config{OutputDir: t.TempDir(), Port: 0}, nil)
+	OpenMagnet(t.Context(), magnet.Link{InfoHash: torrent.InfoHash{4}, Trackers: []string{url}}, TorrentConfig{OutputDir: t.TempDir()}, &Shared{Port: 0}, nil)
 	et.mu.Lock()
 	defer et.mu.Unlock()
 	if len(et.ports) == 0 || slices.Contains(et.ports, "0") {
@@ -353,7 +353,7 @@ func TestMagnetThroughDHT(t *testing.T) {
 	})
 
 	link := magnet.Link{InfoHash: tf.InfoHash}
-	got, err := OpenMagnet(t.Context(), link, Config{OutputDir: t.TempDir(), DHT: leechDHT}, nil)
+	got, err := OpenMagnet(t.Context(), link, TorrentConfig{OutputDir: t.TempDir()}, &Shared{DHT: leechDHT}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

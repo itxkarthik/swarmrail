@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
@@ -36,6 +39,42 @@ func payloadFiles(outputPath string, tf *torrent.TorrentFile) []payloadFile {
 		files = append(files, payloadFile{filepath.Join(append([]string{baseDir}, entry.Path...)...), entry.Length, entry.Pad})
 	}
 	return files
+}
+
+// PayloadPaths are the paths of tf's payload files under outputPath, pad
+// files included.
+func PayloadPaths(outputPath string, tf *torrent.TorrentFile) []string {
+	var out []string
+	for _, f := range payloadFiles(outputPath, tf) {
+		out = append(out, f.path)
+	}
+	return out
+}
+
+// RemovePayload deletes tf's payload files and state file under outputPath,
+// then the folders of a multi-file payload that are left empty. Nothing
+// else is touched: other files in those folders stay, and keep them.
+func RemovePayload(outputPath string, tf *torrent.TorrentFile) error {
+	var errs []error
+	rm := func(p string) {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	base, dirs := filepath.Join(outputPath, tf.Name), map[string]bool{}
+	for _, f := range payloadFiles(outputPath, tf) {
+		rm(f.path)
+		for d := filepath.Dir(f.path); len(tf.Files) > 0 && strings.HasPrefix(d, base); d = filepath.Dir(d) {
+			dirs[d] = true // the payload's own folders: base and below
+		}
+	}
+	rm(StateFilePath(outputPath, tf.Name, tf.InfoHash))
+	// Deepest first, so a parent is empty by its turn; a folder holding
+	// anything else fails to go, and stays.
+	for _, d := range slices.SortedFunc(maps.Keys(dirs), func(a, b string) int { return len(b) - len(a) }) {
+		os.Remove(d)
+	}
+	return errors.Join(errs...)
 }
 
 // CheckExisting looks at tf's payload files under outputPath without
