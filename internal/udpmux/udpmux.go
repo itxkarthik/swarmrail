@@ -15,6 +15,12 @@ import (
 // MaxDatagram is the largest datagram routed; larger ones are dropped.
 const MaxDatagram = 1500
 
+// recvBuf is the receive buffer asked for: room for a few uTP peers'
+// windows (1 MiB each) arriving at once. A system's default holds a
+// fraction of one, and what does not fit is lost, which uTP takes for a
+// full link and slows down.
+const recvBuf = 4 << 20
+
 // Handler takes one datagram. b is valid only during the call: copy it to
 // keep it.
 type Handler func(b []byte, from netip.AddrPort)
@@ -45,8 +51,18 @@ func Open(port int, log *slog.Logger) (*Endpoint, error) {
 		}
 	} else {
 		c6 = c
+		growBuffer(c, log)
 	}
+	growBuffer(c4, log)
 	return newEndpoint(c4, c6), nil
+}
+
+// growBuffer asks for recvBuf. Linux grants up to net.core.rmem_max without
+// saying so; a refusal elsewhere leaves the default, slower but working.
+func growBuffer(c *net.UDPConn, log *slog.Logger) {
+	if err := c.SetReadBuffer(recvBuf); err != nil && log != nil {
+		log.Info("UDP receive buffer left at its default", "err", err)
+	}
 }
 
 func newEndpoint(c4, c6 net.PacketConn) *Endpoint { return &Endpoint{c4: c4, c6: c6} }
