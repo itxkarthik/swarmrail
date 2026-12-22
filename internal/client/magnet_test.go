@@ -368,7 +368,7 @@ func TestPrivateTorrentSkipsDHT(t *testing.T) {
 	tf, payload := infoTorrent(t, "private.bin")
 	tf.Private = true
 	seed := newSeeder(t, tf, payload, Config{DHT: d})
-	if seed.dht() != nil || seed.peerOptions().DHTPort != 0 || seed.Stats().DHT {
+	if seed.dht() != nil || seed.peerOptions(nil).DHTPort != 0 || seed.Stats().DHT {
 		t.Fatal("private torrent uses the DHT")
 	}
 }

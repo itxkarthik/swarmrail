@@ -33,6 +33,7 @@ type link struct {
 	sent     int // datagrams that went through
 	closed   bool
 	stopOnce sync.Once
+	drained  chan struct{} // closed once q's goroutine has returned
 }
 
 type heldDatagram struct {
@@ -46,8 +47,9 @@ type delivery struct {
 }
 
 func newLink(dst *Socket, from netip.AddrPort) *link {
-	l := &link{dst: dst, from: from, q: make(chan delivery, 1<<16)}
+	l := &link{dst: dst, from: from, q: make(chan delivery, 1<<16), drained: make(chan struct{})}
 	go func() {
+		defer close(l.drained)
 		for d := range l.q {
 			time.Sleep(time.Until(d.at))
 			l.dst.Handle(d.b, l.from)
@@ -58,6 +60,9 @@ func newLink(dst *Socket, from netip.AddrPort) *link {
 
 func (l *link) stop() {
 	l.stopOnce.Do(func() { l.mu.Lock(); l.closed = true; close(l.q); l.mu.Unlock() })
+	// A delivery left running would reach the next test's Socket code,
+	// racing its swap of randSeq.
+	<-l.drained
 }
 
 // set replaces the rule; nil passes everything.

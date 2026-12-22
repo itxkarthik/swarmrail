@@ -3,6 +3,8 @@ package ratelimit
 import (
 	"context"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -150,5 +152,63 @@ func TestWaitUnlimitedLeavesNoDebt(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if got := l.Available(); got == 0 {
 		t.Fatal("no allowance 20ms after capping: unlimited sends left a debt")
+	}
+}
+
+// A child is never allowed more than its parent: the parent is the
+// session-wide ceiling.
+func TestChildCappedByParent(t *testing.T) {
+	parent, c := fakeLimiter(100_000)
+	child := NewChild(parent, 0)
+	child.now, child.last = c.now, c.t
+	c.add(time.Second)
+	if got, max := child.Available(), parent.Available(); got > max {
+		t.Fatalf("child may take %d, parent only %d", got, max)
+	}
+	before := parent.Available()
+	child.Take(20_000)
+	if got := parent.Available(); got != before-20_000 {
+		t.Fatalf("parent has %d after the child took 20000, want %d", got, before-20_000)
+	}
+	if d := child.Delay(25_000); d != parent.Delay(25_000) {
+		t.Fatalf("child delay %v, parent %v: the slower must win", d, parent.Delay(25_000))
+	}
+}
+
+// rateThrough moves blocks through lims, each waiting on its own limiter,
+// for d, and returns the combined bytes per second.
+func rateThrough(t *testing.T, d time.Duration, lims ...*Limiter) float64 {
+	t.Helper()
+	const block = 16 << 10
+	start := time.Now()
+	var moved atomic.Int64
+	var wg sync.WaitGroup
+	for _, l := range lims {
+		wg.Go(func() {
+			for time.Since(start) < d {
+				if err := l.Wait(context.Background(), block); err != nil {
+					t.Error(err)
+					return
+				}
+				moved.Add(block)
+			}
+		})
+	}
+	wg.Wait()
+	return float64(moved.Load()) / time.Since(start).Seconds()
+}
+
+func TestChildOwnLimit(t *testing.T) {
+	const rate = 1_000_000
+	if got := rateThrough(t, 500*time.Millisecond, NewChild(New(0), rate)); got > rate*1.05 || got < rate*0.95 {
+		t.Fatalf("moved %.0f bytes/s, want %d within 5%%", got, rate)
+	}
+}
+
+func TestSiblingsShareParent(t *testing.T) {
+	const rate = 1_000_000
+	parent := New(rate)
+	if got := rateThrough(t, 500*time.Millisecond, NewChild(parent, 0), NewChild(parent, 0)); got > rate*1.1 {
+		t.Fatalf("two children moved %.0f bytes/s, want at most their parent's %d", got, rate)
 	}
 }

@@ -65,7 +65,7 @@ func TestEncryptionPolicyReachesPeers(t *testing.T) {
 	seed := newSeeder(t, tf, payload, Config{Encryption: mse.Require})
 	defer seed.Close()
 	seed.Start(t.Context())
-	if got := seed.peerOptions().Encryption; got != mse.Require {
+	if got := seed.peerOptions(nil).Encryption; got != mse.Require {
 		t.Fatalf("dial policy %v", got)
 	}
 	ap := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), seed.Stats().Port)
@@ -82,12 +82,11 @@ func TestEncryptionPolicyReachesPeers(t *testing.T) {
 
 func TestPrivateTorrentNoLSD(t *testing.T) {
 	tf := &torrent.TorrentFile{}
-	on := &Torrent{cfg: Config{LSD: true}, tf: tf}
-	if !on.useLSD() || (&Torrent{tf: tf}).useLSD() {
-		t.Fatal("public torrent: LSD should follow Config.LSD")
+	if !useLSD(tf, true) || useLSD(tf, false) {
+		t.Fatal("public torrent: LSD should follow the setting")
 	}
 	tf.Private = true
-	if on.useLSD() {
+	if useLSD(tf, true) {
 		t.Fatal("private torrent uses LSD")
 	}
 }
@@ -97,7 +96,7 @@ func TestPrivateTorrentNoPEX(t *testing.T) {
 	tf.Private = true
 	tor := newSeeder(t, tf, payload, Config{})
 	defer tor.Close()
-	opts := tor.peerOptions()
+	opts := tor.peerOptions(nil)
 	if _, ok := opts.Handshake.M["ut_pex"]; ok {
 		t.Fatalf("private torrent offers ut_pex: %v", opts.Handshake.M)
 	}

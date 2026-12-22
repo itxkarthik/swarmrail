@@ -1,24 +1,20 @@
-// Package client runs one torrent end to end: storage, peers, trackers,
+// Package client runs torrents end to end: storage, peers, trackers,
 // download, then seeding. The CLI and the TUI are front-ends over it.
 package client
 
 import (
 	"context"
 	"fmt"
-	"github.com/itxkarthik/swarmrail/internal/mse"
 	"log/slog"
-	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/dht"
-	"github.com/itxkarthik/swarmrail/internal/lsd"
 	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/peer"
 	"github.com/itxkarthik/swarmrail/internal/pex"
@@ -28,8 +24,6 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/tracker"
-	"github.com/itxkarthik/swarmrail/internal/udpmux"
-	"github.com/itxkarthik/swarmrail/internal/utp"
 )
 
 const (
@@ -41,48 +35,6 @@ const (
 	// clientVersion is the "v" of our BEP 10 handshake.
 	clientVersion = "SwarmRail 0.1"
 )
-
-// Config sets up a Torrent.
-type Config struct {
-	OutputDir   string // "" = current directory
-	Port        int    // 0 picks a free port
-	Preallocate bool
-	SeedRatio   float64       // stop seeding once uploaded >= ratio x size; 0 = no limit
-	SeedTime    time.Duration // stop seeding after this long; 0 = no limit
-	NoSeed      bool          // stop as soon as the download completes
-	// MaxDown and MaxUp cap the payload rates in bytes per second; 0 is
-	// unlimited. SetLimits changes them while running.
-	MaxDown, MaxUp int64
-	// Encryption is the MSE policy for peer connections; the zero value
-	// prefers encryption.
-	Encryption mse.Policy
-	PortMap    bool // open the listen port on the router (PCP, NAT-PMP or UPnP)
-	// PortMapKey is the file keeping the PCP secret across restarts; ""
-	// makes a new one each run.
-	PortMapKey string
-	// UDP is the listen port's shared UDP socket (the DHT's, uTP's); nil
-	// when neither is used.
-	UDP *udpmux.Endpoint
-	// UTP dials and accepts peers over uTP, with TCP as fallback; nil uses
-	// TCP alone. It runs on UDP. Like Port, it serves one torrent: the
-	// torrent takes its listener and closes it when the torrent ends.
-	UTP *utp.Socket
-	// UTPOnly leaves TCP out of dialling, for interop tests: peers are
-	// dialled over uTP alone.
-	UTPOnly bool
-	// DHT finds peers and announces us on public torrents; nil uses none.
-	// The caller runs it.
-	DHT *dht.Server
-	// LSD announces public torrents on the local network and finds peers
-	// there (BEP 14).
-	LSD    bool
-	Logger *slog.Logger // nil discards
-	// Storage holds the payload; nil opens the files under OutputDir. The
-	// Torrent closes it.
-	Storage piece.Storage
-	// Peers are dialled besides the trackers' peers, e.g. a magnet's x.pe.
-	Peers []netip.AddrPort
-}
 
 // State is where a Torrent is in its life.
 type State int
@@ -112,49 +64,67 @@ type Stats struct {
 	DHTNodes                                      int
 	Port                                          uint16
 	SeedingSince                                  time.Time
-	Err                                           error // why a Done torrent stopped; nil if it finished or was closed
+	Err                                           error // why a Done torrent stopped; nil if it finished or was stopped
 }
 
-// Torrent downloads one torrent, then seeds it until a seed limit is
-// reached, NoSeed is set, or it is closed.
+// Torrent is one torrent of a session. Open verifies its payload once;
+// Start and Stop then run and stop its network side, as often as needed.
+// A run downloads, then seeds until a seed limit is reached or NoSeed is
+// set, and ends on its own then or on a storage error.
 type Torrent struct {
 	tf       *torrent.TorrentFile
-	cfg      Config
+	cfg      TorrentConfig
+	sh       *Shared
+	log      *slog.Logger
 	m        *piece.Manager
 	store    piece.Storage
-	listener *session.PeerListener
-	swarm    *session.Swarm
-	ann      *tracker.Announcer
-	mapper   *portmap.Mapper // nil without Config.PortMap
-	complete bool            // every piece was on disk at New
+	book     *session.AddrBook // kept across runs: bans and failures stay known
 	down, up *ratelimit.Limiter
+	own      *standalone // set by New: a listener of its own
 
 	stats atomic.Pointer[Stats]
 
-	start        sync.Once
-	cancel       context.CancelFunc
-	done         chan struct{} // closed when run returns
-	err          error         // set before done closes
-	seedingSince time.Time     // owned by run
+	life     sync.Mutex // serializes Start, Stop and Close
+	closed   bool
+	closeErr error
 
-	closeOnce sync.Once
-	closeErr  error
+	mu   sync.Mutex
+	cur  *netRun // the running half; nil while stopped
+	last *netRun // the latest run, for Wait, Stop and Stats
 
-	trackerErrs map[string]string // last error logged per tracker URL; owned by refresh
-	listenErr   string            // last listener error logged; owned by refresh
+	// Owned by the run goroutine; Start resets them between runs, and
+	// others read them only after a run's done closes.
+	complete     bool // every piece is on disk and was announced so
+	err          error
+	seedingSince time.Time
+	trackerErrs  map[string]string // last error logged per tracker URL; owned by refresh
+	listenErr    string            // last listener error logged; owned by refresh
 }
 
-// New opens the payload, verifies any resume state against it and starts
-// listening. Verifying can take minutes on a large payload; it stops when
-// ctx ends. Call Start to begin, and Close when done.
-func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, retErr error) {
+// netRun is one Start-to-stop of a Torrent's network side.
+type netRun struct {
+	cancel context.CancelFunc
+	done   chan struct{} // closed once every goroutine and peer of the run is gone
+	opts   peer.Options
+	swarm  *session.Swarm
+	ann    *tracker.Announcer
+	// add feeds peers heard of (trackers, PEX, DHT, LSD) to this run's
+	// swarm; it does nothing once the run is no longer the current one.
+	add func([]netip.AddrPort, session.Source)
+}
+
+// Open opens the payload and verifies any resume state against it.
+// Verifying can take minutes on a large payload; it stops when ctx ends.
+// Call Start to begin, and Close when done.
+func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *Shared) (_ *Torrent, retErr error) {
 	if cfg.OutputDir == "" {
 		cfg.OutputDir = "."
 	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.New(slog.DiscardHandler)
+	t := &Torrent{tf: tf, cfg: cfg, sh: sh, log: sh.Logger, store: cfg.Storage}
+	if t.log == nil {
+		t.log = slog.New(slog.DiscardHandler)
 	}
-	t := &Torrent{tf: tf, cfg: cfg, store: cfg.Storage, done: make(chan struct{})}
+	log := t.log
 	// Looked up before opening, which creates the files.
 	_, statErr := os.Stat(filepath.Join(cfg.OutputDir, tf.Name))
 	if statErr != nil && !os.IsNotExist(statErr) {
@@ -210,8 +180,8 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 		t.store = fs
 	}
 	t.m = piece.NewManager(tf, nil)
-	t.m.SetLogger(cfg.Logger)
-	t.down, t.up = ratelimit.New(cfg.MaxDown), ratelimit.New(cfg.MaxUp)
+	t.m.SetLogger(log)
+	t.down, t.up = ratelimit.NewChild(sh.Down, cfg.MaxDown), ratelimit.NewChild(sh.Up, cfg.MaxUp)
 	t.m.SetLimits(t.down, t.up)
 	state, report, err := piece.LoadVerifiedResume(ctx, cfg.OutputDir, tf, t.store)
 	switch {
@@ -221,14 +191,14 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	case err == nil:
 		t.m.SetCompleted(state.Completed)
 		if report.ResetPieces > 0 {
-			cfg.Logger.Info("resume: pieces failed verification and will be downloaded again", "pieces", report.ResetPieces)
+			log.Info("resume: pieces failed verification and will be downloaded again", "pieces", report.ResetPieces)
 		}
 	case hasState && payloadExisted || mustMatch:
 		// No usable state file (older versions deleted it after a download,
 		// or it is damaged): check every piece instead of downloading it all
 		// again.
 		if hasState {
-			cfg.Logger.Warn("ignoring invalid resume state", "err", err)
+			log.Warn("ignoring invalid resume state", "err", err)
 		}
 		completed, recheckErr := piece.Recheck(ctx, tf, t.store)
 		if recheckErr != nil {
@@ -249,9 +219,9 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 			}
 		}
 		t.m.SetCompleted(completed)
-		cfg.Logger.Info("no resume state: checked the payload on disk", "pieces", piece.CountCompleted(completed))
+		log.Info("no resume state: checked the payload on disk", "pieces", piece.CountCompleted(completed))
 	case hasState:
-		cfg.Logger.Warn("ignoring invalid resume state", "err", err)
+		log.Warn("ignoring invalid resume state", "err", err)
 	}
 	statePath := piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash)
 	t.m.SetResumePath(statePath)
@@ -266,45 +236,9 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 	created = nil // the state file now vouches for them
 	t.complete = t.m.CompletedBytes() == t.m.TotalLength()
 
-	peerID := peer.GeneratePeerID()
-	t.m.SetLocalID(peerID)
-	t.listener, err = session.NewPeerListener(net.JoinHostPort("", strconv.Itoa(cfg.Port)), tf, peerID, t.m)
-	if err != nil {
-		t.store.Close()
-		return nil, fmt.Errorf("listening for inbound peers on port %d: %w", cfg.Port, err)
-	}
-	if cfg.UTP != nil {
-		t.listener.AddListener(cfg.UTP.Listener())
-	}
-	opts := t.peerOptions()
-	t.listener.SetOptions(opts)
-	book := session.NewAddrBook(time.Now)
-	t.m.SetBanHook(book.BanIP)
-	t.swarm = session.NewSwarm(book, t.m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
-		return peer.Dial(ctx, tf, ap, peerID, opts)
-	})
-	t.swarm.Add(cfg.Peers, session.SourceLink)
-	t.ann = tracker.NewAnnouncer(tracker.AnnouncerConfig{
-		Tiers:   tf.AnnounceTiers,
-		Private: tf.Private,
-		Request: func(ev tracker.AnnounceEvent) tracker.AnnounceRequest {
-			return tracker.AnnounceRequest{
-				InfoHash: tf.InfoHash, PeerID: peerID, Port: t.announcePort(), Port6: t.listener.Port(),
-				Uploaded: t.m.UploadedBytes(), Downloaded: t.m.SessionDownloadedBytes(),
-				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
-			}
-		},
-		Peers:   func(a []netip.AddrPort) { t.swarm.Add(a, session.SourceTracker) },
-		Starved: t.starved,
-	})
-	if cfg.PortMap {
-		t.mapper = portmap.New(portmap.Config{
-			Port:    t.listener.Port(),
-			UDP:     cfg.UDP != nil && cfg.UDP.Port() == t.listener.Port(), // one port number for both
-			KeyPath: cfg.PortMapKey,
-			Logger:  cfg.Logger,
-		})
-	}
+	t.m.SetLocalID(sh.PeerID)
+	t.book = session.NewAddrBook(time.Now)
+	t.m.SetBanHook(t.book.BanIP)
 	t.refresh(StateDownloading)
 	return t, nil
 }
@@ -314,12 +248,10 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (_ *Torrent, 
 // trackers at their next regular announce, not at once; routers nearly
 // always grant the port asked for.
 func (t *Torrent) announcePort() uint16 {
-	if t.mapper != nil {
-		if s := t.mapper.Status(); s.State == portmap.StateMapped {
-			return s.External.Port()
-		}
+	if s := t.portMapStatus(); s.State == portmap.StateMapped {
+		return s.External.Port()
 	}
-	return t.listener.Port()
+	return t.sh.Port
 }
 
 // dht is the DHT this torrent uses: none on private torrents (BEP 27).
@@ -327,12 +259,12 @@ func (t *Torrent) dht() *dht.Server {
 	if t.tf.Private {
 		return nil
 	}
-	return t.cfg.DHT
+	return t.sh.DHT
 }
 
-// useLSD reports whether this torrent is announced on the local network:
-// never a private one (BEP 27).
-func (t *Torrent) useLSD() bool { return t.cfg.LSD && !t.tf.Private }
+// useLSD reports whether tf is announced on the local network when LSD is
+// on: never a private torrent (BEP 27).
+func useLSD(tf *torrent.TorrentFile, on bool) bool { return on && !tf.Private }
 
 // DHT lookups: one every dhtInterval, announcing us (BEP 5 has peers
 // re-announce within 30 minutes), and one a minute while starved or until
@@ -342,7 +274,7 @@ const (
 	dhtStarvedRetry = time.Minute
 )
 
-func (t *Torrent) dhtLoop(ctx context.Context) {
+func (t *Torrent) dhtLoop(ctx context.Context, r *netRun) {
 	var looked, announced time.Time
 	tick := time.NewTicker(dhtStarvedRetry)
 	defer tick.Stop()
@@ -352,14 +284,14 @@ func (t *Torrent) dhtLoop(ctx context.Context) {
 		if announce || now.Sub(looked) >= dhtInterval || t.starved() {
 			var port, port6 uint16
 			if announce {
-				port, port6 = t.announcePort(), t.listener.Port() // no NAT on IPv6
+				port, port6 = t.announcePort(), t.sh.Port // no NAT on IPv6
 			}
 			peers, ok := t.dht().Peers(ctx, dht.ID(t.tf.InfoHash), port, port6)
 			if ok {
 				announced = now
 			}
 			looked = now
-			t.swarm.Add(peers, session.SourceDHT)
+			r.add(peers, session.SourceDHT)
 		}
 		select {
 		case <-ctx.Done():
@@ -372,14 +304,12 @@ func (t *Torrent) dhtLoop(ctx context.Context) {
 // pexInterval is how often peers hear about our connections (BEP 11).
 var pexInterval = time.Minute
 
-// peerOptions launches every connection: our availability message, then
-// our extended handshake.
 func (t *Torrent) publicPorts(pc *peer.PeerConnection) (tcp, udp uint16) {
 	var dhtPort uint16
 	if d := t.dht(); d != nil {
 		dhtPort = d.Port()
 	}
-	return publicPorts(pc.AddrPort().Addr(), t.listener.Port(), dhtPort, t.portMapStatus())
+	return publicPorts(pc.AddrPort().Addr(), t.sh.Port, dhtPort, t.portMapStatus())
 }
 
 // publicPorts are the TCP and DHT ports a peer at ip reaches us on: those
@@ -397,20 +327,9 @@ func publicPorts(ip netip.Addr, listen, dht uint16, s portmap.Status) (tcp, udp 
 	return s.External.Port(), dht
 }
 
-// transports are how cfg dials peers: uTP first with TCP after it when
-// cfg has a uTP socket, else TCP.
-func (cfg Config) transports() peer.Transports {
-	if cfg.UTP == nil {
-		return peer.Transports{}
-	}
-	tr := peer.Transports{UTP: cfg.UTP.DialContext}
-	if !cfg.UTPOnly {
-		tr.TCP = peer.DialTCP
-	}
-	return tr
-}
-
-func (t *Torrent) peerOptions() peer.Options {
+// peerOptions launches every connection of a run: our availability
+// message, then our extended handshake. Peers learnt over PEX go to add.
+func (t *Torrent) peerOptions(add func([]netip.AddrPort, session.Source)) peer.Options {
 	m := map[string]int{"ut_metadata": int(peer.ExtMetadataID)}
 	if !t.tf.Private {
 		m["ut_pex"] = int(peer.ExtPEXID) // BEP 27: no PEX on private torrents
@@ -418,7 +337,7 @@ func (t *Torrent) peerOptions() peer.Options {
 	meta := metadata.NewServer(t.tf.Info)
 	var pexIn *pex.Receiver
 	if !t.tf.Private {
-		pexIn = pex.NewReceiver(func(a []netip.AddrPort) { t.swarm.Add(a, session.SourcePEX) }, time.Now)
+		pexIn = pex.NewReceiver(func(a []netip.AddrPort) { add(a, session.SourcePEX) }, time.Now)
 	}
 	var dhtPort uint16
 	var onPort func(*peer.PeerConnection, uint16)
@@ -429,12 +348,12 @@ func (t *Torrent) peerOptions() peer.Options {
 	return peer.Options{
 		DHTPort:    dhtPort,
 		OnPort:     onPort,
-		Encryption: t.cfg.Encryption,
-		Transports: t.cfg.transports(),
+		Encryption: t.sh.Encryption,
+		Transports: t.sh.transports(),
 		Public:     t.publicPorts,
 		First:      t.m.BitfieldMessage,
 		Handshake: peer.ExtHandshake{
-			M: m, MetadataSize: len(t.tf.Info), Port: t.listener.Port(), Version: clientVersion,
+			M: m, MetadataSize: len(t.tf.Info), Port: t.sh.Port, Version: clientVersion,
 		},
 		OnExtended: func(pc *peer.PeerConnection, id uint8, payload []byte) {
 			switch {
@@ -447,74 +366,160 @@ func (t *Torrent) peerOptions() peer.Options {
 	}
 }
 
-// Start begins downloading or seeding in the background. It does nothing
-// after the first call or after Close.
+// Start runs the network side in the background until Stop, Close, the
+// end of ctx, or the run ending on its own. It does nothing while running
+// or after Close.
 func (t *Torrent) Start(ctx context.Context) {
-	t.start.Do(func() {
-		ctx, t.cancel = context.WithCancel(ctx)
-		go t.run(ctx)
+	t.life.Lock()
+	defer t.life.Unlock()
+	if t.closed || t.current() != nil {
+		return
+	}
+	t.stop() // a run that ended on its own may still be shutting down
+	r := &netRun{done: make(chan struct{})}
+	r.add = func(a []netip.AddrPort, src session.Source) {
+		if t.current() == r {
+			r.swarm.Add(a, src)
+		}
+	}
+	r.opts = t.peerOptions(r.add)
+	r.swarm = session.NewSwarm(t.book, t.m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
+		return peer.Dial(ctx, t.tf, ap, t.sh.PeerID, r.opts)
 	})
+	r.swarm.Add(t.cfg.Peers, session.SourceLink)
+	r.ann = tracker.NewAnnouncer(tracker.AnnouncerConfig{
+		Tiers:   t.tf.AnnounceTiers,
+		Private: t.tf.Private,
+		Request: func(ev tracker.AnnounceEvent) tracker.AnnounceRequest {
+			return tracker.AnnounceRequest{
+				InfoHash: t.tf.InfoHash, PeerID: t.sh.PeerID, Port: t.announcePort(), Port6: t.sh.Port,
+				Uploaded: t.m.UploadedBytes(), Downloaded: t.m.SessionDownloadedBytes(),
+				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
+			}
+		},
+		Peers:   func(a []netip.AddrPort) { r.add(a, session.SourceTracker) },
+		Starved: t.starved,
+	})
+	t.err, t.seedingSince = nil, time.Time{}
+	t.m.AdmitPeers()
+	if t.own != nil {
+		t.own.start(ctx, t)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	t.mu.Lock()
+	t.cur, t.last = r, r
+	t.mu.Unlock()
+	go t.run(runCtx, r)
 }
 
-// Wait blocks until the Torrent stops on its own (seed limit, NoSeed, or a
-// storage error) or is closed, and returns the error that stopped it.
+// Stop ends the running half and returns once every goroutine, peer and
+// callback of it has; a stopped Torrent returns at once.
+func (t *Torrent) Stop() {
+	t.life.Lock()
+	defer t.life.Unlock()
+	t.stop()
+}
+
+// stop is Stop with t.life held.
+func (t *Torrent) stop() {
+	t.mu.Lock()
+	r := t.last
+	t.mu.Unlock()
+	if r == nil {
+		return
+	}
+	r.cancel()
+	<-r.done
+}
+
+// current is the running half, nil while stopped.
+func (t *Torrent) current() *netRun {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cur
+}
+
+// Running reports whether the network side runs.
+func (t *Torrent) Running() bool { return t.current() != nil }
+
+// Inbound is what the session's router needs to hand this torrent a peer;
+// false unless it is running.
+func (t *Torrent) Inbound() (session.Inbound, bool) {
+	r := t.current()
+	if r == nil {
+		return session.Inbound{}, false
+	}
+	return session.Inbound{Torrent: t.tf, Manager: t.m, Options: r.opts}, true
+}
+
+// addPeers feeds the current run's swarm; nothing while stopped.
+func (t *Torrent) addPeers(a []netip.AddrPort, src session.Source) {
+	if r := t.current(); r != nil {
+		r.add(a, src)
+	}
+}
+
+// Wait blocks until the latest run ends, on its own (seed limit, NoSeed,
+// a storage error) or by Stop or Close, and returns the error that ended
+// it. It returns at once if the Torrent never started.
 func (t *Torrent) Wait() error {
-	<-t.done
+	t.mu.Lock()
+	r := t.last
+	t.mu.Unlock()
+	if r != nil {
+		<-r.done
+	}
 	return t.err
 }
 
 // Close stops the Torrent, tells the trackers it left, and closes its
 // storage. Calling it again does nothing.
 func (t *Torrent) Close() error {
-	t.start.Do(func() { // never started
-		t.cancel = func() {}
-		t.listener.Close()
-		close(t.done)
-	})
-	t.cancel()
-	<-t.done
-	t.closeOnce.Do(func() { t.closeErr = t.store.Close() })
+	t.life.Lock()
+	defer t.life.Unlock()
+	if !t.closed {
+		t.closed = true
+		t.stop()
+		if t.own != nil {
+			t.own.close()
+		}
+		t.closeErr = t.store.Close()
+	}
 	return t.closeErr
 }
 
 // Stats returns the latest snapshot. It never blocks.
 func (t *Torrent) Stats() *Stats { return t.stats.Load() }
 
-// Limits returns the download and upload caps in bytes per second; 0 is
-// unlimited.
+// Limits returns this torrent's own download and upload caps in bytes per
+// second; 0 is unlimited but for the session's.
 func (t *Torrent) Limits() (down, up int64) { return t.down.Rate(), t.up.Rate() }
 
 // SetLimits changes the download and upload caps at once; 0 is unlimited.
 func (t *Torrent) SetLimits(down, up int64) { t.down.SetRate(down); t.up.SetRate(up) }
 
-// Reannounce asks the trackers for peers now; see tracker.Announcer.
-func (t *Torrent) Reannounce() (retryAfter time.Duration, ok bool) { return t.ann.Reannounce() }
-
-// run owns every goroutine of a started Torrent.
-func (t *Torrent) run(ctx context.Context) {
-	defer close(t.done)
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		if err := t.listener.Run(ctx); err != nil {
-			t.cfg.Logger.Error("inbound listener stopped; only outgoing connections from now on", "err", err)
-		}
-	})
-	wg.Go(func() { t.swarm.Run(ctx) })
-	wg.Go(func() { t.ann.Run(ctx) })
-	if t.mapper != nil {
-		wg.Go(func() { t.mapper.Run(ctx) }) // removes the mapping as ctx ends
+// Reannounce asks the trackers for peers now; see tracker.Announcer. It
+// does nothing while stopped.
+func (t *Torrent) Reannounce() (retryAfter time.Duration, ok bool) {
+	r := t.current()
+	if r == nil {
+		return 0, false
 	}
+	return r.ann.Reannounce()
+}
+
+// run owns every goroutine of one run.
+func (t *Torrent) run(ctx context.Context, r *netRun) {
+	defer close(r.done)
+	var wg sync.WaitGroup
+	wg.Go(func() { r.swarm.Run(ctx) })
+	wg.Go(func() { r.ann.Run(ctx) })
 	if !t.tf.Private {
 		wg.Go(func() { pex.Run(ctx, t.m.Peers, pexInterval) })
 	}
 	if t.dht() != nil {
-		wg.Go(func() { t.dhtLoop(ctx) })
-	}
-	if t.useLSD() {
-		wg.Go(func() {
-			lsd.Run(ctx, lsd.Config{InfoHash: t.tf.InfoHash, Port: t.listener.Port(), Logger: t.cfg.Logger,
-				Peers: func(a []netip.AddrPort) { t.swarm.Add(a, session.SourceLSD) }})
-		})
+		wg.Go(func() { t.dhtLoop(ctx, r) })
 	}
 	completed := make(chan struct{}, 1)
 	runErr := make(chan error, 1)
@@ -530,7 +535,7 @@ loop:
 		case <-completed:
 			state, t.seedingSince = StateSeeding, time.Now()
 			if !t.complete {
-				wg.Go(func() { t.event(ctx, tracker.EventCompleted) })
+				wg.Go(func() { t.event(ctx, r, tracker.EventCompleted) })
 			}
 			if t.cfg.NoSeed {
 				break loop
@@ -550,28 +555,32 @@ loop:
 		}
 		t.refresh(state)
 	}
-	t.cancel()
+	// Detached first: from here on no callback, inbound peer or Start sees
+	// this run as the live one.
+	t.mu.Lock()
+	t.cur = nil
+	t.mu.Unlock()
+	r.cancel()
 	if running {
 		<-runErr
 	}
 	wg.Wait() // includes the completed announce, so stopped comes after it
-	for _, pc := range t.m.Peers() {
-		pc.Close()
-	}
+	t.m.ClosePeers()
 	if t.m.CompletedBytes() == t.m.TotalLength() && !t.complete { // not state: Ctrl-C can win the race
 		// A "started" answered after the completed event above is still
 		// owed one; Event sends only to such trackers.
-		t.event(ctx, tracker.EventCompleted)
+		t.event(ctx, r, tracker.EventCompleted)
 	}
-	t.event(ctx, tracker.EventStopped)
+	t.event(ctx, r, tracker.EventStopped)
+	t.complete = t.m.CompletedBytes() == t.m.TotalLength()
 	t.refresh(StateDone)
 }
 
 // event announces ev, even after ctx ends, for at most trackerEventTimeout.
-func (t *Torrent) event(ctx context.Context, ev tracker.AnnounceEvent) {
+func (t *Torrent) event(ctx context.Context, r *netRun, ev tracker.AnnounceEvent) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trackerEventTimeout)
 	defer cancel()
-	t.ann.Event(ctx, ev)
+	r.ann.Event(ctx, ev)
 }
 
 func (t *Torrent) seedLimitReached() bool {
@@ -582,13 +591,23 @@ func (t *Torrent) seedLimitReached() bool {
 
 func (t *Torrent) refresh(state State) {
 	completed := t.m.Completed()
+	var trackers []tracker.TrackerStatus
+	t.mu.Lock()
+	if t.last != nil {
+		trackers = t.last.ann.Snapshot()
+	}
+	t.mu.Unlock()
+	var listener session.ListenerSnapshot
+	if t.sh.Listener != nil {
+		listener = t.sh.Listener()
+	}
 	t.stats.Store(&Stats{
 		Name: torrent.Printable(t.m.TorrentName()), State: state,
 		TotalLength: t.m.TotalLength(), Completed: t.m.CompletedBytes(),
 		Uploaded: t.m.UploadedBytes(), Transferred: t.m.TransferredBytes(),
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
-		Sources: t.m.SourceSnapshots(), Trackers: t.ann.Snapshot(),
-		Listener: t.listener.Snapshot(), PortMap: t.portMapStatus(), Port: t.listener.Port(), SeedingSince: t.seedingSince,
+		Sources: t.m.SourceSnapshots(), Trackers: trackers,
+		Listener: listener, PortMap: t.portMapStatus(), Port: t.sh.Port, SeedingSince: t.seedingSince,
 		DHT: t.dht() != nil, DHTNodes: t.dhtNodes(),
 		Err: t.errIfDone(state),
 	})
@@ -603,10 +622,10 @@ func (t *Torrent) dhtNodes() int {
 }
 
 func (t *Torrent) portMapStatus() portmap.Status {
-	if t.mapper == nil {
+	if t.sh.PortMap == nil {
 		return portmap.Status{State: portmap.StateOff}
 	}
-	return t.mapper.Status()
+	return t.sh.PortMap()
 }
 
 // errIfDone is t.err once run has finished with it; run sets t.err before
@@ -623,7 +642,7 @@ func (t *Torrent) errIfDone(state State) error {
 func (t *Torrent) logTrackerErrors() {
 	if e := t.stats.Load().Listener.AcceptError; e != t.listenErr {
 		t.listenErr = e
-		t.cfg.Logger.Warn("inbound listener error; still accepting", "err", e)
+		t.log.Warn("inbound listener error; still accepting", "err", e)
 	}
 	if t.trackerErrs == nil {
 		t.trackerErrs = map[string]string{}
@@ -635,9 +654,9 @@ func (t *Torrent) logTrackerErrors() {
 		}
 		if prev := t.trackerErrs[tr.URL]; msg != prev {
 			if msg != "" {
-				t.cfg.Logger.Warn("tracker announce failed", "tracker", trackerHost(tr.URL), "err", msg)
+				t.log.Warn("tracker announce failed", "tracker", trackerHost(tr.URL), "err", msg)
 			} else {
-				t.cfg.Logger.Info("tracker announce ok", "tracker", trackerHost(tr.URL))
+				t.log.Info("tracker announce ok", "tracker", trackerHost(tr.URL))
 			}
 			t.trackerErrs[tr.URL] = msg
 		}

@@ -39,23 +39,35 @@ func buildHandshake(infoHash torrent.InfoHash, peerID PeerID) []byte {
 	return buf
 }
 
-func readHandshake(conn net.Conn, expectedInfoHash torrent.InfoHash) (remotePeerID PeerID, reserved Reserved, err error) {
+// ReadHandshake reads a peer's BitTorrent handshake and returns the
+// torrent it asks for. It sets no deadline: the caller owns it.
+func ReadHandshake(conn net.Conn) (ih torrent.InfoHash, remotePeerID PeerID, reserved Reserved, err error) {
 	resp := make([]byte, handshakeLength)
 	if _, err = io.ReadFull(conn, resp); err != nil {
-		return remotePeerID, reserved, err
+		return ih, remotePeerID, reserved, err
 	}
 	const protocol = "BitTorrent protocol"
 	if resp[0] != byte(len(protocol)) || string(resp[1:20]) != protocol {
-		return remotePeerID, reserved, ErrInvalidHandshake
+		return ih, remotePeerID, reserved, ErrInvalidHandshake
 	}
-	var receivedInfoHash torrent.InfoHash
-	copy(receivedInfoHash[:], resp[28:48])
-	if receivedInfoHash != expectedInfoHash {
-		return remotePeerID, reserved, ErrInvalidHandshake
-	}
+	copy(ih[:], resp[28:48])
 	copy(reserved[:], resp[20:28])
 	copy(remotePeerID[:], resp[48:68])
-	return remotePeerID, reserved, nil
+	return ih, remotePeerID, reserved, nil
+}
+
+// WriteHandshake sends our handshake for ih.
+func WriteHandshake(conn net.Conn, ih torrent.InfoHash, peerID PeerID) error {
+	_, err := conn.Write(buildHandshake(ih, peerID))
+	return err
+}
+
+func readHandshake(conn net.Conn, expectedInfoHash torrent.InfoHash) (remotePeerID PeerID, reserved Reserved, err error) {
+	ih, remotePeerID, reserved, err := ReadHandshake(conn)
+	if err == nil && ih != expectedInfoHash {
+		err = ErrInvalidHandshake
+	}
+	return remotePeerID, reserved, err
 }
 
 // Handshake sends a handshake message to an outbound peer and validates its
@@ -71,8 +83,10 @@ func Handshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (remoteP
 	return readHandshake(conn, infoHash)
 }
 
-// AcceptHandshake validates an inbound peer before returning this client's
-// handshake. It returns the remote's ID and reserved bytes.
+// AcceptHandshake answers an inbound peer of the one torrent infoHash, with
+// its own 10 s deadline, and returns the remote's ID and reserved bytes.
+// The session's router serves many torrents with ReadHandshake instead;
+// this serves a single-torrent acceptor, such as a test's fake peer.
 func AcceptHandshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (remotePeerID PeerID, reserved Reserved, err error) {
 	if err = conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return remotePeerID, reserved, err
@@ -82,6 +96,5 @@ func AcceptHandshake(conn net.Conn, infoHash torrent.InfoHash, peerID PeerID) (r
 	if err != nil {
 		return remotePeerID, reserved, err
 	}
-	_, err = conn.Write(buildHandshake(infoHash, peerID))
-	return remotePeerID, reserved, err
+	return remotePeerID, reserved, WriteHandshake(conn, infoHash, peerID)
 }

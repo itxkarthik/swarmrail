@@ -245,3 +245,16 @@ func TestHandshake_ShortResponse(t *testing.T) {
 		t.Fatal("expected error from short response")
 	}
 }
+
+// ReadHandshake reports which torrent the peer asked for: the router
+// looks it up instead of expecting one.
+func TestReadHandshakeReturnsHash(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go client.Write(buildHandshake([20]byte{0xB}, [20]byte{7}))
+	ih, id, _, err := ReadHandshake(server)
+	if err != nil || ih != [20]byte{0xB} || id != [20]byte{7} {
+		t.Fatalf("ReadHandshake = %x, %x, %v", ih, id, err)
+	}
+}
