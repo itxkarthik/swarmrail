@@ -26,12 +26,22 @@ type Limiter struct {
 	paid    float64 // all tokens ever refilled: a waiter's debt is paid at a fixed total
 	last    time.Time
 	changed chan struct{} // closed and replaced by SetRate, to wake waiters
+	parent  *Limiter      // every charge is also a charge on it; nil: none
 }
 
 // New returns a Limiter at rate bytes per second; 0 is unlimited.
 func New(rate int64) *Limiter {
 	l := &Limiter{now: time.Now, rate: float64(max(rate, 0)), changed: make(chan struct{})}
 	l.last = l.now()
+	return l
+}
+
+// NewChild returns a Limiter at rate bytes per second (0 is unlimited)
+// whose every charge also goes to parent: a per-torrent limit under the
+// session's.
+func NewChild(parent *Limiter, rate int64) *Limiter {
+	l := New(rate)
+	l.parent = parent
 	return l
 }
 
@@ -65,6 +75,10 @@ func (l *Limiter) Available() int {
 	if l == nil {
 		return math.MaxInt
 	}
+	return min(l.own(), l.parent.Available())
+}
+
+func (l *Limiter) own() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.rate == 0 {
@@ -80,11 +94,12 @@ func (l *Limiter) Take(n int) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.rate > 0 {
 		l.refill()
 		l.tokens -= float64(n)
 	}
+	l.mu.Unlock()
+	l.parent.Take(n)
 }
 
 // Delay is how long until n bytes are available.
@@ -93,8 +108,9 @@ func (l *Limiter) Delay(n int) time.Duration {
 		return 0
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.delay(float64(n))
+	d := l.delay(float64(n))
+	l.mu.Unlock()
+	return max(d, l.parent.Delay(n))
 }
 
 // Wait charges n bytes and returns once the debt up to this charge is paid
@@ -103,6 +119,13 @@ func (l *Limiter) Wait(ctx context.Context, n int) error {
 	if l == nil {
 		return nil
 	}
+	if err := l.wait(ctx, n); err != nil {
+		return err
+	}
+	return l.parent.Wait(ctx, n)
+}
+
+func (l *Limiter) wait(ctx context.Context, n int) error {
 	l.mu.Lock()
 	if l.rate == 0 { // unlimited: nothing to charge, as in Take
 		l.mu.Unlock()

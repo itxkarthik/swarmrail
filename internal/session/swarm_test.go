@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -194,7 +195,7 @@ func TestListenerRejectsAtMaxPeers(t *testing.T) {
 	for i := range maxPeers {
 		m.AddPeers([]*peer.PeerConnection{pipeConn(t, addrN(i))})
 	}
-	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, m)
+	listener, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,4 +272,32 @@ func failuresOf(s *Swarm, ap netip.AddrPort) int {
 		return e.failures
 	}
 	return 0
+}
+
+// A swarm stopped with a peer connected and a dial in flight leaves both
+// addresses dialable at once: the next run of the same torrent must not
+// find them "connected" or backed off for our own stop.
+func TestSwarmStopReleasesAddresses(t *testing.T) {
+	m := piece.NewManager(swarmTorrent(), nil)
+	book := NewAddrBook(time.Now)
+	s := NewSwarm(book, m, func(ctx context.Context, ap netip.AddrPort) (*peer.PeerConnection, error) {
+		if ap == addrN(1) { // still dialling when the run stops
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return pipeConn(t, ap), nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+	s.Add([]netip.AddrPort{addrN(0), addrN(1)}, SourceTracker)
+	eventually(t, "a connection", func() bool { return m.PeerCount() == 1 })
+	cancel()
+	<-done
+	m.ClosePeers()
+	got := book.Candidates(10)
+	slices.SortFunc(got, netip.AddrPort.Compare)
+	if want := []netip.AddrPort{addrN(0), addrN(1)}; !slices.Equal(got, want) {
+		t.Fatalf("dialable after the stop: %v, want %v", got, want)
+	}
 }

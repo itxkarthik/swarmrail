@@ -34,11 +34,11 @@ func (f *failOnce) Accept() (net.Conn, error) {
 // the listener for good: it backs off and keeps accepting.
 func TestPeerListenerSurvivesAcceptError(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "retry", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
-	l, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, piece.NewManager(tf, nil))
+	l, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, piece.NewManager(tf, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.listener = &failOnce{Listener: l.listener}
+	l.tcp = &failOnce{Listener: l.tcp}
 	done := make(chan error, 1)
 	go func() { done <- l.Run(t.Context()) }()
 
@@ -77,12 +77,12 @@ func TestPeerListenerSurvivesAcceptError(t *testing.T) {
 // than retried forever while claiming to accept.
 func TestPeerListenerStopsOnPermanentAcceptError(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "retry", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
-	l, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, piece.NewManager(tf, nil))
+	l, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, piece.NewManager(tf, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	broken := errors.New("socket is broken")
-	l.listener = &failOnce{Listener: l.listener, err: broken}
+	l.tcp = &failOnce{Listener: l.tcp, err: broken}
 	done := make(chan error, 1)
 	go func() { done <- l.Run(t.Context()) }()
 	select {

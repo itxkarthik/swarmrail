@@ -68,13 +68,15 @@ var prime, _ = new(big.Int).SetString("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B8
 var btHeader = []byte("\x13BitTorrent protocol")
 
 var (
-	errPlainRefused  = errors.New("mse: plaintext connection refused by policy")
-	errMSERefused    = errors.New("mse: encrypted connection refused by policy")
-	errWeakKey       = errors.New("mse: weak public key")
-	errNoSync        = errors.New("mse: handshake marker not found within the padding limit")
-	errOtherTorrent  = errors.New("mse: peer asked for another torrent")
-	errBadHandshake  = errors.New("mse: malformed handshake")
-	errNoCommonCrypt = errors.New("mse: no encryption method in common")
+	errPlainRefused = errors.New("mse: plaintext connection refused by policy")
+	errMSERefused   = errors.New("mse: encrypted connection refused by policy")
+	errWeakKey      = errors.New("mse: weak public key")
+	errNoSync       = errors.New("mse: handshake marker not found within the padding limit")
+	// ErrUnknownTorrent: an encrypted peer asked for none of the
+	// torrents offered.
+	ErrUnknownTorrent = errors.New("mse: peer asked for a torrent we do not serve")
+	errBadHandshake   = errors.New("mse: malformed handshake")
+	errNoCommonCrypt  = errors.New("mse: no encryption method in common")
 )
 
 // Initiate runs the key exchange on an outgoing connection for the
@@ -143,86 +145,93 @@ func initiate(c net.Conn, skey [20]byte, provide uint32) (net.Conn, error) {
 	return newConn(c, br, nil, sel, encA, decB), nil
 }
 
-// Accept answers an incoming connection for the torrent with info hash
-// skey. A plain BitTorrent handshake is passed through when the policy
-// allows; anything else must be a key exchange.
-func Accept(c net.Conn, skey [20]byte, p Policy) (net.Conn, error) {
-	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return nil, err
-	}
+// Accept answers an incoming connection for one of the torrents skeys
+// returns (it is called once), and returns which one: the info hash an
+// encrypted peer asked for, or the zero hash for a plain BitTorrent
+// handshake, passed through when the policy allows; anything else must be
+// a key exchange. It sets no deadline: the caller's covers the whole
+// inbound handshake.
+func Accept(c net.Conn, skeys func() [][20]byte, p Policy) (net.Conn, [20]byte, error) {
+	var none [20]byte
 	br := bufio.NewReader(c)
 	first, err := br.Peek(len(btHeader))
 	if err != nil {
-		return nil, err
+		return nil, none, err
 	}
 	switch plain := bytes.Equal(first, btHeader); {
 	case plain && p == Require:
-		return nil, errPlainRefused
+		return nil, none, errPlainRefused
 	case plain:
-		if err := c.SetDeadline(time.Time{}); err != nil {
-			return nil, err
-		}
-		return newConn(c, br, nil, cryptoPlain, nil, nil), nil
+		return newConn(c, br, nil, cryptoPlain, nil, nil), none, nil
 	case p == Disable:
-		return nil, errMSERefused
+		return nil, none, errMSERefused
 	}
+	return accept(c, br, skeys, p)
+}
+
+func accept(c net.Conn, br *bufio.Reader, skeys func() [][20]byte, p Policy) (net.Conn, [20]byte, error) {
+	var skey [20]byte
 	y, yb := keyPair()
 	if _, err := c.Write(append(yb, pad()...)); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	ya := make([]byte, keyLen)
 	if _, err := io.ReadFull(br, ya); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	s, err := secret(ya, y)
 	if err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	// HASH('req1', S) follows up to 512 bytes of PadA.
 	if err := skipTo(br, hash("req1", s)); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	got := make([]byte, sha1.Size)
 	if _, err := io.ReadFull(br, got); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
-	if !bytes.Equal(got, xorHash(skey, s)) {
-		return nil, errOtherTorrent
+	found := false
+	for _, k := range skeys() {
+		if bytes.Equal(got, xorHash(k, s)) {
+			skey, found = k, true
+			break
+		}
+	}
+	if !found {
+		return nil, skey, ErrUnknownTorrent
 	}
 	decA, encB := newCipher("keyA", s, skey), newCipher("keyB", s, skey)
 	head := make([]byte, 8+4+2) // VC, crypto_provide, len(PadC)
 	if _, err := io.ReadFull(br, head); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	decA.XORKeyStream(head, head)
 	provide, padC := binary.BigEndian.Uint32(head[8:12]), int(binary.BigEndian.Uint16(head[12:14]))
 	if !bytes.Equal(head[:8], make([]byte, 8)) || padC > maxPad {
-		return nil, fmt.Errorf("%w: VC %x, len(PadC) %d", errBadHandshake, head[:8], padC)
+		return nil, skey, fmt.Errorf("%w: VC %x, len(PadC) %d", errBadHandshake, head[:8], padC)
 	}
 	rest := make([]byte, padC+2) // PadC, len(IA)
 	if _, err := io.ReadFull(br, rest); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	decA.XORKeyStream(rest, rest)
 	ia := make([]byte, binary.BigEndian.Uint16(rest[padC:]))
 	if _, err := io.ReadFull(br, ia); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
 	decA.XORKeyStream(ia, ia)
 	sel := choose(provide, p)
 	if sel == 0 {
-		return nil, fmt.Errorf("%w: crypto_provide %d", errNoCommonCrypt, provide)
+		return nil, skey, fmt.Errorf("%w: crypto_provide %d", errNoCommonCrypt, provide)
 	}
 	reply := make([]byte, 8+4+2) // VC, crypto_select, len(PadD) = 0
 	binary.BigEndian.PutUint32(reply[8:12], sel)
 	encB.XORKeyStream(reply, reply)
 	if _, err := c.Write(reply); err != nil {
-		return nil, err
+		return nil, skey, err
 	}
-	if err := c.SetDeadline(time.Time{}); err != nil {
-		return nil, err
-	}
-	return newConn(c, br, ia, sel, encB, decA), nil
+	return newConn(c, br, ia, sel, encB, decA), skey, nil
 }
 
 // choose picks RC4 when offered, else header obfuscation if the policy

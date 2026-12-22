@@ -17,6 +17,9 @@ import (
 
 var skey = [20]byte{1, 2, 3, 4, 5}
 
+// keys offers Accept a fixed set of info hashes.
+func keys(k ...[20]byte) func() [][20]byte { return func() [][20]byte { return k } }
+
 // tcpPair returns two ends of a loopback TCP connection: net.Pipe has no
 // buffer, and both sides of the handshake write before they read.
 func tcpPair(t *testing.T) (a, b net.Conn) {
@@ -70,7 +73,7 @@ func connect(t *testing.T, initiator func(net.Conn) (net.Conn, error), receiver 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if b, errB = Accept(wire, skey, receiver); errB != nil {
+		if b, _, errB = Accept(wire, keys(skey), receiver); errB != nil {
 			wire.Close() // the initiator sees EOF instead of waiting out its deadline
 		}
 	}()
@@ -237,8 +240,8 @@ func TestAcceptRejects(t *testing.T) {
 	other := [20]byte{9}
 	a, b := tcpPair(t)
 	go initiate(a, other, cryptoRC4)
-	if _, err := Accept(b, skey, Prefer); !errors.Is(err, errOtherTorrent) {
-		t.Fatalf("other torrent: %v, want %v", err, errOtherTorrent)
+	if _, _, err := Accept(b, keys(skey), Prefer); !errors.Is(err, ErrUnknownTorrent) {
+		t.Fatalf("other torrent: %v, want %v", err, ErrUnknownTorrent)
 	}
 	for name, send := range map[string]func(c net.Conn){
 		"garbage":    func(c net.Conn) { c.Write(bytes.Repeat([]byte{0xAB}, 96+600)) },
@@ -252,7 +255,7 @@ func TestAcceptRejects(t *testing.T) {
 			a, b := tcpPair(t)
 			go send(a)
 			start := time.Now()
-			if c, err := Accept(b, skey, Prefer); err == nil {
+			if c, _, err := Accept(b, keys(skey), Prefer); err == nil {
 				t.Fatalf("accepted: encrypted %v", encrypted(c))
 			}
 			if time.Since(start) > 2*time.Second {
@@ -291,7 +294,7 @@ func FuzzAccept(f *testing.F) {
 	f.Add(append(make([]byte, 95), 1))
 	f.Add(bytes.Repeat([]byte{0xAB}, 96+600))
 	f.Fuzz(func(t *testing.T, in []byte) {
-		c, err := Accept(&fuzzConn{r: bytes.NewReader(in)}, skey, Prefer)
+		c, _, err := Accept(&fuzzConn{r: bytes.NewReader(in)}, keys(skey), Prefer)
 		if err == nil && !bytes.HasPrefix(in, btHeader) {
 			t.Fatalf("accepted %x: encrypted %v", in, encrypted(c))
 		}
@@ -328,5 +331,59 @@ func TestWriteBuffersIsOneWrite(t *testing.T) {
 	got := make([]byte, 12)
 	if _, err := io.ReadFull(b, got); err != nil || string(got) != "head:payload" {
 		t.Fatalf("peer read %q (err %v)", got, err)
+	}
+}
+
+// Accept finds which of the offered torrents an encrypted peer wants.
+func TestAcceptPicksMatchingHash(t *testing.T) {
+	A, B, C := [20]byte{0xA}, [20]byte{0xB}, [20]byte{0xC}
+	a, b := tcpPair(t)
+	res := make(chan net.Conn, 1)
+	go func() {
+		c, err := Initiate(a, B, Prefer)
+		if err != nil {
+			t.Error(err)
+		}
+		res <- c
+	}()
+	got, ih, err := Accept(b, keys(A, B, C), Prefer)
+	if err != nil || ih != B {
+		t.Fatalf("Accept = %x, %v; want torrent B", ih, err)
+	}
+	ca := <-res
+	go ca.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(got, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("stream: %q, %v", buf, err)
+	}
+}
+
+func TestAcceptUnknownHash(t *testing.T) {
+	a, b := tcpPair(t)
+	go Initiate(a, [20]byte{0xD}, Prefer)
+	if _, _, err := Accept(b, keys([20]byte{0xA}, [20]byte{0xB}), Prefer); !errors.Is(err, ErrUnknownTorrent) {
+		t.Fatalf("err %v, want ErrUnknownTorrent", err)
+	}
+}
+
+// deadlineSpy records SetDeadline calls.
+type deadlineSpy struct {
+	net.Conn
+	calls int
+}
+
+func (d *deadlineSpy) SetDeadline(t time.Time) error { d.calls++; return d.Conn.SetDeadline(t) }
+
+// The caller owns the inbound deadline: one budget for the whole
+// identification, never reset in here.
+func TestAcceptSetsNoDeadline(t *testing.T) {
+	a, b := tcpPair(t)
+	go Initiate(a, skey, Prefer)
+	spy := &deadlineSpy{Conn: b}
+	if _, _, err := Accept(spy, keys(skey), Prefer); err != nil {
+		t.Fatal(err)
+	}
+	if spy.calls != 0 {
+		t.Fatalf("Accept set the deadline %d times", spy.calls)
 	}
 }

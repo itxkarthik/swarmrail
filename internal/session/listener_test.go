@@ -22,7 +22,7 @@ func TestPeerListenerAcceptsInboundPeer(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "inbound", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
 	manager := piece.NewManager(tf, nil)
 	localID := [20]byte{2}
-	listener, err := NewPeerListener("127.0.0.1:0", tf, localID, manager)
+	listener, err := newTestListener("127.0.0.1:0", tf, localID, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestPeerListenerRejectsSelfConnection(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "self", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
 	manager := piece.NewManager(tf, nil)
 	localID := [20]byte{2}
-	listener, err := NewPeerListener("127.0.0.1:0", tf, localID, manager)
+	listener, err := newTestListener("127.0.0.1:0", tf, localID, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestPeerListenerRejectsSelfConnection(t *testing.T) {
 
 func TestPeerListenerCancellationClosesPendingHandshake(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "cancel", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
-	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, piece.NewManager(tf, nil))
+	listener, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, piece.NewManager(tf, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestInboundPeerCompletesWaitingDownload(t *testing.T) {
 	data := []byte("data")
 	tf := &torrent.TorrentFile{Name: "inbound.bin", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{sha1.Sum(data)}, InfoHash: [20]byte{1}}
 	manager := piece.NewManager(tf, nil)
-	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
+	listener, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestInboundPeerReceivesBitfieldFirst(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "seed.bin", Length: 4, PieceLength: 4, PieceHashes: [][20]byte{sha1.Sum(data)}, InfoHash: [20]byte{1}}
 	manager := piece.NewManager(tf, nil)
 	manager.SetCompleted([]bool{true})
-	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
+	listener, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestInboundPeerReceivesBitfieldFirst(t *testing.T) {
 func TestPeerListenerAcceptsBothFamilies(t *testing.T) {
 	tf := &torrent.TorrentFile{Name: "dual", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
 	manager := piece.NewManager(tf, nil)
-	listener, err := NewPeerListener(":0", tf, [20]byte{2}, manager)
+	listener, err := newTestListener(":0", tf, [20]byte{2}, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestPeerListenerEncryption(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tf := &torrent.TorrentFile{Name: "enc", Length: 4, PieceLength: 4, PieceHashes: make([][20]byte, 1), InfoHash: [20]byte{1}}
 			manager := piece.NewManager(tf, nil)
-			listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
+			listener, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, manager)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -323,9 +323,9 @@ func utpSocket(t *testing.T) (*utp.Socket, netip.AddrPort) {
 }
 
 // runListener runs a listener for tf until the test ends, taking uTP too.
-func runListener(t *testing.T, tf *torrent.TorrentFile, manager *piece.Manager) (*PeerListener, netip.AddrPort) {
+func runListener(t *testing.T, tf *torrent.TorrentFile, manager *piece.Manager) (*testListener, netip.AddrPort) {
 	t.Helper()
-	listener, err := NewPeerListener("127.0.0.1:0", tf, [20]byte{2}, manager)
+	listener, err := newTestListener("127.0.0.1:0", tf, [20]byte{2}, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,4 +390,55 @@ func TestOneSessionAcrossTransports(t *testing.T) {
 	if n := manager.PeerCount(); n != 1 {
 		t.Fatalf("%d sessions with one peer over two transports", n)
 	}
+}
+
+// testListener is a Router serving one torrent on a TCP listener and any
+// added ones, as the single-torrent listener did.
+type testListener struct {
+	r     *Router
+	dir   *testDir
+	ih    torrent.InfoHash
+	tcp   net.Listener
+	extra []net.Listener
+}
+
+func newTestListener(addr string, tf *torrent.TorrentFile, id peer.PeerID, m *piece.Manager) (*testListener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	dir := &testDir{
+		in:      map[torrent.InfoHash]Inbound{tf.InfoHash: {Torrent: tf, Manager: m, Options: peer.Options{First: m.BitfieldMessage}}},
+		running: map[torrent.InfoHash]bool{tf.InfoHash: true},
+	}
+	return &testListener{r: NewRouter(id, 0, dir), dir: dir, ih: tf.InfoHash, tcp: ln}, nil
+}
+
+func (l *testListener) SetOptions(o peer.Options) {
+	in := l.dir.in[l.ih]
+	in.Options = o
+	l.dir.in[l.ih] = in
+	l.r.enc = o.Encryption
+}
+
+func (l *testListener) AddListener(ln net.Listener) { l.extra = append(l.extra, ln) }
+func (l *testListener) Addr() net.Addr              { return l.tcp.Addr() }
+func (l *testListener) Snapshot() ListenerSnapshot  { return l.r.Snapshot() }
+
+func (l *testListener) Run(ctx context.Context) error {
+	all := append([]net.Listener{l.tcp}, l.extra...)
+	errs := make(chan error, len(all))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, ln := range all {
+		go func() { errs <- l.r.Serve(ctx, ln) }()
+	}
+	var first error
+	for range all {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+			cancel()
+		}
+	}
+	return first
 }

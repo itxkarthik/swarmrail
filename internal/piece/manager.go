@@ -69,6 +69,8 @@ type Manager struct {
 	admit       chan<- *peer.PeerConnection // the running loop's; nil when idle
 	loopDone    <-chan struct{}
 	downloading bool
+	refusing    bool           // set by ClosePeers until AdmitPeers
+	watchers    sync.WaitGroup // one per registered peer, until it is unregistered
 
 	// Status output
 	log *slog.Logger // bans and resume-save failures; discarded by default
@@ -108,7 +110,7 @@ func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager 
 // watchPeer unregisters p once its connection closes, so the same peer can
 // reconnect and closed peers stop counting toward limits.
 func (m *Manager) watchPeer(p *peer.PeerConnection) {
-	go func() {
+	m.watchers.Go(func() {
 		<-p.Done()
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -116,7 +118,28 @@ func (m *Manager) watchPeer(p *peer.PeerConnection) {
 		// at most one block per disconnect, fine for tracker stats.
 		m.uploadedGone += p.UploadedBytes()
 		m.peers = slices.DeleteFunc(m.peers, func(q *peer.PeerConnection) bool { return q == p })
-	}()
+	})
+}
+
+// ClosePeers closes every peer and returns once none is registered; until
+// AdmitPeers, AddPeers refuses and closes new ones. A stopped torrent's
+// manager drains this way, so a late inbound or dialled peer cannot join it.
+func (m *Manager) ClosePeers() {
+	m.mu.Lock()
+	m.refusing = true
+	peers := slices.Clone(m.peers)
+	m.mu.Unlock()
+	for _, p := range peers {
+		p.Close()
+	}
+	m.watchers.Wait() // no watcher starts while refusing
+}
+
+// AdmitPeers lets AddPeers take peers again after ClosePeers.
+func (m *Manager) AdmitPeers() {
+	m.mu.Lock()
+	m.refusing = false
+	m.mu.Unlock()
 }
 
 // Run fetches every missing piece from the registered peers, peers added
@@ -288,6 +311,15 @@ func (m *Manager) prefer(candidate, existing *peer.PeerConnection) bool {
 // when a download is active. It returns the number of accepted connections.
 func (m *Manager) AddPeers(peers []*peer.PeerConnection) int {
 	m.mu.Lock()
+	if m.refusing {
+		m.mu.Unlock()
+		for _, p := range peers {
+			if p != nil {
+				p.Close()
+			}
+		}
+		return 0
+	}
 	seenIDs := make(map[peer.PeerID]*peer.PeerConnection, len(m.peers)+len(peers))
 	seenEndpoints := make(map[netip.AddrPort]struct{}, len(m.peers)+len(peers))
 	for _, existing := range m.peers {

@@ -36,6 +36,7 @@ type Swarm struct {
 
 	mu       sync.Mutex
 	inflight int
+	watchers sync.WaitGroup
 }
 
 // NewSwarm returns a Swarm that is idle until Run.
@@ -57,11 +58,13 @@ func (s *Swarm) signal() {
 }
 
 // Run dials until ctx ends, then returns once every dial in flight has
-// returned. Connections already handed to the manager stay open.
+// returned. Connections already handed to the manager stay open; their
+// addresses, and those of dials cut short, go back to the book due at
+// once, so a later Run dials them again.
 func (s *Swarm) Run(ctx context.Context) {
 	var g errgroup.Group
 	g.SetLimit(maxDials)
-	defer func() { _ = g.Wait() }()
+	defer func() { _ = g.Wait(); s.watchers.Wait() }()
 	ticker := time.NewTicker(s.tick)
 	defer ticker.Stop()
 	for {
@@ -103,13 +106,18 @@ func (s *Swarm) dialOne(ctx context.Context, ap netip.AddrPort) {
 	}()
 	pc, err := s.dial(ctx, ap)
 	switch {
+	case ctx.Err() != nil: // our stop, not the peer's fault
+		if pc != nil {
+			pc.Close()
+		}
+		s.book.Release(ap)
 	case errors.Is(err, peer.ErrSelfConnection):
 		s.book.Ban(ap)
 	case err != nil:
 		s.book.Failed(ap)
 	case s.m.AddPeers([]*peer.PeerConnection{pc}) == 1:
 		s.book.Connected(ap)
-		go s.watch(ctx, ap, pc)
+		s.watchers.Go(func() { s.watch(ctx, ap, pc) })
 	case s.m.PeerCount() >= maxPeers: // the cap filled during our dial
 		s.book.Release(ap)
 	default: // already connected another way: back off
@@ -124,5 +132,6 @@ func (s *Swarm) watch(ctx context.Context, ap netip.AddrPort, pc *peer.PeerConne
 		s.book.Disconnected(ap)
 		s.signal()
 	case <-ctx.Done():
+		s.book.Release(ap)
 	}
 }

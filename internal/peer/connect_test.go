@@ -526,7 +526,10 @@ func TestDialHandshakeEncryption(t *testing.T) {
 		return netip.MustParseAddrPort(ln.Addr().String()), &conns
 	}
 	plainOnly := func(c net.Conn) (net.Conn, error) { return c, nil }
-	mseOnly := func(c net.Conn) (net.Conn, error) { return mse.Accept(c, ih, mse.Require) }
+	mseOnly := func(c net.Conn) (net.Conn, error) {
+		conn, _, err := mse.Accept(c, func() [][20]byte { return [][20]byte{ih} }, mse.Require)
+		return conn, err
+	}
 	for name, c := range map[string]struct {
 		server func(net.Conn) (net.Conn, error)
 		policy mse.Policy
