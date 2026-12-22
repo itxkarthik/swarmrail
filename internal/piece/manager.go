@@ -43,6 +43,7 @@ type Manager struct {
 	peers        []*peer.PeerConnection
 	localID      peer.PeerID         // ours; zero if unknown
 	uploadedGone uint64              // bytes uploaded to peers since pruned; guarded by mu
+	uploadedBase uint64              // uploaded in earlier runs of the program; guarded by mu
 	banned       map[netip.Addr]bool // peers that kept sending bad pieces; guarded by mu
 	banHook      func(netip.Addr)    // told about each new ban; guarded by mu
 	webseeds     []webseed.Source
@@ -156,7 +157,7 @@ func (m *Manager) Run(parent context.Context, store Storage, onComplete func()) 
 	if parent == nil {
 		parent = context.Background()
 	}
-	defer m.saveResume() // on shutdown
+	defer m.saveResume(store) // on shutdown
 
 	l := newLoop(m, store)
 	m.mu.Lock()
@@ -442,9 +443,15 @@ func (m *Manager) Completed() []bool {
 	return out
 }
 
-// saveResume writes the completed pieces to the resume file, if one is set.
-func (m *Manager) saveResume() {
+// saveResume writes the completed pieces to the resume file, if one is
+// set, once store has flushed them. A failed flush keeps the previous
+// file: it vouches only for pieces flushed before.
+func (m *Manager) saveResume(store Storage) {
 	if m.savePath == "" {
+		return
+	}
+	if err := store.Sync(); err != nil {
+		m.log.Warn("flushing the payload failed; resume state not saved", "err", err)
 		return
 	}
 	if err := SaveResume(m.savePath, m.infoHash, m.Completed()); err != nil {
@@ -523,11 +530,20 @@ func (m *Manager) TransferredBytes() uint64 { return m.transferred.Load() }
 // started, excluding pieces resumed from disk. It is BEP 3's "downloaded".
 func (m *Manager) SessionDownloadedBytes() uint64 { return m.sessionDownloaded.Load() }
 
-// UploadedBytes returns payload bytes successfully written to remote peers.
+// SetUploadedBase counts n bytes uploaded before this Manager existed into
+// UploadedBytes, so seed limits span restarts.
+func (m *Manager) SetUploadedBase(n uint64) {
+	m.mu.Lock()
+	m.uploadedBase = n
+	m.mu.Unlock()
+}
+
+// UploadedBytes returns payload bytes successfully written to remote peers,
+// the SetUploadedBase included.
 func (m *Manager) UploadedBytes() uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	total := m.uploadedGone
+	total := m.uploadedBase + m.uploadedGone
 	for _, connection := range m.peers {
 		if connection != nil {
 			total += connection.UploadedBytes()

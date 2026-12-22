@@ -94,3 +94,25 @@ func TestRapidStopStartIgnoresOldCallbacks(t *testing.T) {
 		t.Fatalf("a stopped run's callback reached the new run: book %d -> %d", before, n)
 	}
 }
+
+// Trackers hear each run's upload from its started event on, never bytes
+// an earlier run or an earlier program already reported.
+func TestAnnounceCountsPerRun(t *testing.T) {
+	ft, url := newFakeTracker(t)
+	tf, _ := testTorrent(t, url)
+	tor, err := New(t.Context(), tf, Config{OutputDir: t.TempDir(), Storage: piece.NewMemStorage(tf.Length)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tor.Close()
+	tor.SetSeedProgress(5000, time.Minute)
+	if st := tor.Stats(); st.Uploaded != 5000 || st.Seeded != time.Minute {
+		t.Fatalf("before the first run: uploaded %d, seeded %v", st.Uploaded, st.Seeded)
+	}
+	tor.Start(t.Context())
+	port := int(tor.Stats().Port)
+	waitUntil(t, "the started announce", func() bool { return len(ft.events(port)) > 0 })
+	if got := ft.events(port)[0]; got.event != "started" || got.uploaded != "0" {
+		t.Fatalf("first announce: %+v, want started with uploaded 0", got)
+	}
+}

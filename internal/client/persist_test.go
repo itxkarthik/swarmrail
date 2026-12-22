@@ -15,7 +15,7 @@ import (
 func testSessionFile() sessionFile {
 	return sessionFile{
 		Version: sessionVersion,
-		Settings: settings{MaxDown: 1 << 20, MaxSeeds: 3, MaxDownloads: 2, SaveDir: "/data", Port: 6881,
+		Settings: Settings{MaxDown: 1 << 20, MaxSeeds: 3, MaxDownloads: 2, SaveDir: "/data", Port: 6881,
 			Encryption: "prefer", DHT: true, LSD: true, UTP: true},
 		Torrents: []entry{
 			{InfoHash: strings.Repeat("ab", 20), Source: "magnet:?xt=urn:btih:" + strings.Repeat("ab", 20), SaveDir: "/data",

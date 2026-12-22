@@ -43,12 +43,19 @@ const (
 	StateDownloading State = iota
 	StateSeeding
 	StateDone
-	StateFetching // a magnet fetching its metadata
-	StateError    // failed to open; Entry.Err says why
+	// A session's torrents, as Entry.State shows them, also:
+	StateFetching    // a magnet fetching its metadata
+	StateError       // stopped by an error; Entry.Err says why
+	StateQueued      // waiting for a download or seed slot
+	StatePaused      // stopped until resumed
+	StateChecking    // verifying its data
+	StateSeedingIdle // seeding, but too quiet to hold a slot
+	StateFinished    // reached its seed limit
 )
 
 func (s State) String() string {
-	return [...]string{"Downloading", "Seeding", "Done", "Fetching metadata", "Error"}[s]
+	return [...]string{"Downloading", "Seeding", "Done", "Fetching metadata", "Error", "Queued", "Paused",
+		"Checking", "Seeding (idle)", "Finished"}[s]
 }
 
 // Stats is a read-only snapshot of a Torrent. Never modify one.
@@ -66,7 +73,8 @@ type Stats struct {
 	DHTNodes                                      int
 	Port                                          uint16
 	SeedingSince                                  time.Time
-	Err                                           error // why a Done torrent stopped; nil if it finished or was stopped
+	Seeded                                        time.Duration // seeding time over every run, SetSeedProgress's included
+	Err                                           error         // why a Done torrent stopped; nil if it finished or was stopped
 }
 
 // Torrent is one torrent of a session. Open verifies its payload once;
@@ -98,6 +106,7 @@ type Torrent struct {
 	complete     bool // every piece is on disk and was announced so
 	err          error
 	seedingSince time.Time
+	seeded       time.Duration     // seeding time of earlier runs
 	trackerErrs  map[string]string // last error logged per tracker URL; owned by refresh
 	listenErr    string            // last listener error logged; owned by refresh
 }
@@ -112,6 +121,9 @@ type netRun struct {
 	// add feeds peers heard of (trackers, PEX, DHT, LSD) to this run's
 	// swarm; it does nothing once the run is no longer the current one.
 	add func([]netip.AddrPort, session.Source)
+	// up0 and down0 are the byte counts at Start: trackers hear of each
+	// run's transfers only, from its started event on.
+	up0, down0 uint64
 }
 
 // Open opens the payload and verifies any resume state against it.
@@ -394,7 +406,7 @@ func (t *Torrent) Start(ctx context.Context) {
 		Request: func(ev tracker.AnnounceEvent) tracker.AnnounceRequest {
 			return tracker.AnnounceRequest{
 				InfoHash: t.tf.InfoHash, PeerID: t.sh.PeerID, Port: t.announcePort(), Port6: t.sh.Port,
-				Uploaded: t.m.UploadedBytes(), Downloaded: t.m.SessionDownloadedBytes(),
+				Uploaded: t.m.UploadedBytes() - r.up0, Downloaded: t.m.SessionDownloadedBytes() - r.down0,
 				Left: t.m.TotalLength() - t.m.CompletedBytes(), Event: ev,
 			}
 		},
@@ -402,6 +414,7 @@ func (t *Torrent) Start(ctx context.Context) {
 		Starved: t.starved,
 	})
 	t.err, t.seedingSince = nil, time.Time{}
+	r.up0, r.down0 = t.m.UploadedBytes(), t.m.SessionDownloadedBytes()
 	t.m.AdmitPeers()
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
@@ -568,8 +581,55 @@ loop:
 	}
 	t.event(ctx, r, tracker.EventStopped)
 	t.complete = t.m.CompletedBytes() == t.m.TotalLength()
+	if !t.seedingSince.IsZero() {
+		t.seeded += time.Since(t.seedingSince)
+		t.seedingSince = time.Time{}
+	}
 	t.refresh(StateDone)
 }
+
+// SetSeedProgress counts uploaded bytes and seeded time from earlier runs
+// of the program into the seed limits. Call it before the first Start.
+func (t *Torrent) SetSeedProgress(uploaded uint64, seeded time.Duration) {
+	t.life.Lock()
+	defer t.life.Unlock()
+	t.m.SetUploadedBase(uploaded)
+	t.seeded = seeded
+	t.mu.Lock()
+	started := t.last != nil
+	t.mu.Unlock()
+	if !started {
+		t.refresh(t.Stats().State) // no run to show it yet
+	}
+}
+
+// seedTime is the time seeded over every run.
+func (t *Torrent) seedTime() time.Duration {
+	if t.seedingSince.IsZero() {
+		return t.seeded
+	}
+	return t.seeded + time.Since(t.seedingSince)
+}
+
+// ended reports whether the latest run is over, its final Stats stored,
+// and the error that ended it.
+func (t *Torrent) ended() (bool, error) {
+	t.mu.Lock()
+	r := t.last
+	t.mu.Unlock()
+	if r == nil {
+		return false, nil
+	}
+	select {
+	case <-r.done:
+		return true, t.err
+	default:
+		return false, nil
+	}
+}
+
+// done reports whether every piece is verified.
+func (t *Torrent) done() bool { return t.m.CompletedBytes() == t.m.TotalLength() }
 
 // event announces ev, even after ctx ends, for at most trackerEventTimeout.
 func (t *Torrent) event(ctx context.Context, r *netRun, ev tracker.AnnounceEvent) {
@@ -580,7 +640,7 @@ func (t *Torrent) event(ctx context.Context, r *netRun, ev tracker.AnnounceEvent
 
 func (t *Torrent) seedLimitReached() bool {
 	ratio := t.cfg.SeedRatio > 0 && float64(t.m.UploadedBytes()) >= t.cfg.SeedRatio*float64(t.m.TotalLength())
-	timeUp := t.cfg.SeedTime > 0 && time.Since(t.seedingSince) >= t.cfg.SeedTime
+	timeUp := t.cfg.SeedTime > 0 && t.seedTime() >= t.cfg.SeedTime
 	return ratio || timeUp
 }
 
@@ -602,7 +662,7 @@ func (t *Torrent) refresh(state State) {
 		Uploaded: t.m.UploadedBytes(), Transferred: t.m.TransferredBytes(),
 		PiecesDone: piece.CountCompleted(completed), PiecesTotal: len(completed), Pieces: completed,
 		Sources: t.m.SourceSnapshots(), Trackers: trackers,
-		Listener: listener, PortMap: t.portMapStatus(), Port: t.sh.Port, SeedingSince: t.seedingSince,
+		Listener: listener, PortMap: t.portMapStatus(), Port: t.sh.Port, SeedingSince: t.seedingSince, Seeded: t.seedTime(),
 		DHT: t.dht() != nil, DHTNodes: t.dhtNodes(),
 		Err: t.errIfDone(state),
 	})

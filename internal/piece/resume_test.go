@@ -351,3 +351,62 @@ func TestFilesAllZeroStopsWhenCancelled(t *testing.T) {
 		t.Fatalf("cancelled: err %v, want context.Canceled", err)
 	}
 }
+
+// syncStorage records, at each Sync, what the resume file at path says.
+type syncStorage struct {
+	*MemStorage
+	path, ih string
+	err      error
+	seen     [][]bool
+}
+
+func (s *syncStorage) Sync() error {
+	var ih torrent.InfoHash
+	copy(ih[:], s.ih)
+	st, err := LoadResume(s.path, ih, 2)
+	if err == nil {
+		s.seen = append(s.seen, st.Completed)
+	}
+	return s.err
+}
+
+// newSyncManager is a manager of a 2-piece torrent with piece 0 just
+// completed and a resume file in dir still listing none.
+func newSyncManager(t *testing.T, dir string, syncErr error) (*Manager, *syncStorage, string) {
+	t.Helper()
+	tf := resumeTestTorrent("payload.bin", []byte("abcd"), []byte("efgh"))
+	path := StateFilePath(dir, tf.Name, tf.InfoHash)
+	if err := SaveResume(path, tf.InfoHash, []bool{false, false}); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(tf, nil)
+	m.SetResumePath(path)
+	m.SetCompleted([]bool{true, false})
+	return m, &syncStorage{MemStorage: NewMemStorage(tf.Length), path: path, ih: string(tf.InfoHash[:]), err: syncErr}, path
+}
+
+func TestSyncBeforeResume(t *testing.T) {
+	m, store, path := newSyncManager(t, t.TempDir(), nil)
+	m.saveResume(store)
+	if len(store.seen) != 1 || store.seen[0][0] {
+		t.Fatalf("at Sync the resume file said %v; want it not yet listing piece 0", store.seen)
+	}
+	var ih torrent.InfoHash
+	copy(ih[:], store.ih)
+	if st, err := LoadResume(path, ih, 2); err != nil || !st.Completed[0] {
+		t.Fatalf("after the save: %v, %v; want piece 0 listed", st, err)
+	}
+}
+
+func TestSyncFailureKeepsSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	m, store, path := newSyncManager(t, dir, errors.New("disk gone"))
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.saveResume(store)
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatalf("resume file changed after a failed Sync: %s → %s", before, after)
+	}
+}

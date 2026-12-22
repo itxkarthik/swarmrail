@@ -257,6 +257,17 @@ func (pw *FileStorage) WriteAt(p []byte, off int64) (int, error) {
 }
 
 // Close closes all open files and returns the first error.
+// Sync flushes every payload file to disk.
+func (pw *FileStorage) Sync() error {
+	var errs []error
+	for _, f := range pw.files {
+		if f != nil { // nil: a pad file
+			errs = append(errs, f.Sync())
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (pw *FileStorage) Close() error {
 	var firstErr error
 	for _, f := range pw.files {

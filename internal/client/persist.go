@@ -20,11 +20,12 @@ const sessionVersion = 1
 // sessionFile is a session's state directory's session.json.
 type sessionFile struct {
 	Version  int      `json:"version"`
-	Settings settings `json:"settings"`
+	Settings Settings `json:"settings"`
 	Torrents []entry  `json:"torrents"` // queue order
 }
 
-type settings struct {
+// Settings are a session's settings that session.json keeps.
+type Settings struct {
 	MaxDown      int64  `json:"max_down,omitempty"`
 	MaxUp        int64  `json:"max_up,omitempty"`
 	MaxDownloads int    `json:"max_downloads,omitempty"`
