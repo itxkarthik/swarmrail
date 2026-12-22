@@ -149,7 +149,7 @@ func newSeeder(t *testing.T, tf *torrent.TorrentFile, payload []byte, cfg Config
 	store.WriteAt(payload, 0)
 	cfg.OutputDir, cfg.Storage = t.TempDir(), store
 	all := slices.Repeat([]bool{true}, len(tf.PieceHashes))
-	if err := piece.SaveResume(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash), tf.InfoHash, all); err != nil {
+	if err := piece.SaveResume(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash), tf.InfoHash, all, nil); err != nil {
 		t.Fatal(err)
 	}
 	tor, err := New(t.Context(), tf, cfg)
@@ -534,7 +534,7 @@ func TestNewIgnoresOtherTorrentsLegacyState(t *testing.T) {
 	}
 	other := tf.InfoHash
 	other[0]++
-	if err := piece.SaveResume(piece.LegacyStateFilePath(dir, tf.Name), other, make([]bool, len(tf.PieceHashes))); err != nil {
+	if err := piece.SaveResume(piece.LegacyStateFilePath(dir, tf.Name), other, make([]bool, len(tf.PieceHashes)), nil); err != nil {
 		t.Fatal(err)
 	}
 	if tor, err := New(t.Context(), tf, Config{OutputDir: dir}); err == nil {

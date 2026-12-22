@@ -381,6 +381,33 @@ func (s *Session) Move(id ID, position int) error {
 
 // SetLimits sets torrent id's own speed limits, under the session's; 0 is
 // unlimited.
+// Recheck stops torrent id, hashes its whole payload again and keeps only
+// the pieces that match: for data changed on disk in a way its size and
+// modification time do not show. The scheduler then starts it as usual.
+// It holds every other control until done; ending the session's context
+// stops it.
+func (s *Session) Recheck(id ID) error {
+	return s.control(id, func(it *item) error {
+		if it.t == nil {
+			return fmt.Errorf("%s has no data to check yet", it.name)
+		}
+		s.set(func() { it.checking = true })
+		defer s.set(func() { it.checking = false })
+		if it.running {
+			it.t.Stop()
+			s.set(func() { it.running, it.samples = false, nil })
+			s.keepProgress(it)
+		}
+		if err := it.t.recheck(s.ctx); err != nil {
+			return err
+		}
+		if !it.t.done() {
+			s.set(func() { it.e.Finished = false }) // pieces to download again
+		}
+		return nil
+	})
+}
+
 func (s *Session) SetLimits(id ID, down, up int64) error {
 	return s.control(id, func(it *item) error {
 		s.set(func() { it.e.MaxDown, it.e.MaxUp = down, up })

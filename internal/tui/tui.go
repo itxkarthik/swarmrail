@@ -416,12 +416,7 @@ func listenerLine(s *client.Stats) string {
 	return fmt.Sprintf("Inbound: %s on %s  accepted %d  rejected %d  ·  port mapping: %s  ·  DHT: %s", state, s.Listener.Address, s.Listener.Accepted, s.Listener.Rejected, s.PortMap, dht)
 }
 
-func (m Model) wrap(content string) string {
-	if m.bare() {
-		return lipgloss.NewStyle().MaxWidth(max(1, m.width)).Padding(0, 1).Render(content)
-	}
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(indigo).Padding(0, 1).Width(max(1, m.width-4)).Render(content)
-}
+func (m Model) wrap(content string) string { return frame(m.width, m.bare(), content) }
 
 func (m Model) status() string {
 	if m.localStatus != "" {
@@ -431,6 +426,10 @@ func (m Model) status() string {
 	switch {
 	case s.State == client.StateSeeding:
 		return fmt.Sprintf("Seeding to %d peer(s)", len(s.Sources))
+	case s.Err != nil:
+		return "Stopped: " + torrent.Printable(s.Err.Error())
+	case s.State != client.StateDownloading:
+		return s.State.String()
 	case len(s.Sources) > 0:
 		return fmt.Sprintf("Downloading from %d source(s)", len(s.Sources))
 	}
@@ -538,10 +537,4 @@ func formatETA(speed float64, remaining uint64) string {
 		return fmt.Sprintf("%.0fm %.0fs", math.Floor(seconds/60), math.Mod(seconds, 60))
 	}
 	return fmt.Sprintf("%.0fh %.0fm", math.Floor(seconds/3600), math.Mod(seconds/60, 60))
-}
-
-// Run shows the TUI until the user quits; cancel is called on quit.
-func Run(src Source, cancel context.CancelFunc) error {
-	_, err := tea.NewProgram(NewModel(src, cancel)).Run()
-	return err
 }

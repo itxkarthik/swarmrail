@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -791,5 +793,175 @@ func TestGlobalLimitsSaved(t *testing.T) {
 	defer s.Close()
 	if down, up := s.GlobalLimits(); down != 2000 || up != 3000 {
 		t.Fatalf("limits after restart %d/%d, want 2000/3000", down, up)
+	}
+}
+
+// countingStorage counts payload reads.
+type countingStorage struct {
+	piece.Storage
+	n *atomic.Int64
+}
+
+func (c countingStorage) ReadAt(p []byte, off int64) (int, error) {
+	c.n.Add(1)
+	return c.Storage.ReadAt(p, off)
+}
+
+// countReads makes every torrent opened from now on count its payload
+// reads; the result gives the count for a torrent name.
+func countReads(t *testing.T) func(name string) int64 {
+	var mu sync.Mutex
+	reads := map[string]*atomic.Int64{}
+	old := openStorage
+	openStorage = func(dir string, tf *torrent.TorrentFile, resume, prealloc bool) (piece.Storage, error) {
+		s, err := old(dir, tf, resume, prealloc)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if reads[tf.Name] == nil {
+			reads[tf.Name] = new(atomic.Int64)
+		}
+		return countingStorage{s, reads[tf.Name]}, nil
+	}
+	t.Cleanup(func() { openStorage = old })
+	return func(name string) int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		if n := reads[name]; n != nil {
+			return n.Load()
+		}
+		return 0
+	}
+}
+
+// completeSession adds a finished torrent for each name, from data on
+// disk, then closes the session.
+func completeSession(t *testing.T, state, save string, names ...string) map[string]*torrent.TorrentFile {
+	t.Helper()
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tfs := map[string]*torrent.TorrentFile{}
+	for _, n := range names {
+		path, tf := diskTorrent(t, save, n, true)
+		if _, err := s.Add(t.Context(), path, TorrentConfig{OutputDir: save}); err != nil {
+			t.Fatal(err)
+		}
+		tfs[n] = tf
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return tfs
+}
+
+// complete reports whether the session's torrent named name has every
+// piece.
+func complete(t *testing.T, s *Session, name string) bool {
+	t.Helper()
+	for _, e := range s.List() {
+		if e.Name == name {
+			st, _ := s.Torrent(e.ID)
+			return st != nil && st.PiecesDone == st.PiecesTotal
+		}
+	}
+	t.Fatalf("%s is not in the session", name)
+	return false
+}
+
+// corrupt flips the first byte of file.
+func corrupt(t *testing.T, file string) {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFastResumeSkipsHashing(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	completeSession(t, state, save, "a.bin", "b.bin", "c.bin")
+	reads := countReads(t)
+	s := testSession(t, SessionConfig{StateDir: state})
+	for _, n := range []string{"a.bin", "b.bin", "c.bin"} {
+		if got := reads(n); got != 0 {
+			t.Errorf("%s: %d payload reads while opening", n, got)
+		}
+		if !complete(t, s, n) {
+			t.Errorf("%s not complete after a fast resume", n)
+		}
+	}
+}
+
+func TestFastResumeMismatchRechecksOnlyThat(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	completeSession(t, state, save, "a.bin", "b.bin", "c.bin")
+	b := filepath.Join(save, "b.bin")
+	corrupt(t, b)
+	if err := os.Chtimes(b, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	reads := countReads(t)
+	s := testSession(t, SessionConfig{StateDir: state})
+	if reads("a.bin") != 0 || reads("c.bin") != 0 || reads("b.bin") == 0 {
+		t.Fatalf("reads: a %d, b %d, c %d; want only b's", reads("a.bin"), reads("b.bin"), reads("c.bin"))
+	}
+	if complete(t, s, "b.bin") || !complete(t, s, "a.bin") {
+		t.Fatal("b's corrupted piece was kept, or a's lost")
+	}
+}
+
+// A state file from before fast resume (no version, no file stamps) is
+// verified in full, as before.
+func TestFastResumeV1Fallback(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	v1, err := json.Marshal(map[string]any{"info_hash": tf.InfoHash.String(), "bitfield": []byte{0x80}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(piece.StateFilePath(save, tf.Name, tf.InfoHash), v1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reads := countReads(t)
+	s := testSession(t, SessionConfig{StateDir: state})
+	if reads("a.bin") == 0 || !complete(t, s, "a.bin") {
+		t.Fatalf("v1 state: %d reads, complete %v", reads("a.bin"), complete(t, s, "a.bin"))
+	}
+}
+
+// Size and mtime are a heuristic: a byte changed in place with the mtime
+// put back is trusted, until a recheck finds it.
+func TestRecheckResetsBadPiece(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	a := filepath.Join(save, "a.bin")
+	fi, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt(t, a)
+	if err := os.Chtimes(a, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	s := testSession(t, SessionConfig{StateDir: state})
+	if !complete(t, s, "a.bin") {
+		t.Fatal("fast resume did not trust the unchanged stamps")
+	}
+	if err := s.Recheck(s.List()[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if complete(t, s, "a.bin") {
+		t.Fatal("recheck kept the corrupted piece")
+	}
+	if got, ok := piece.LoadFastResume(save, tf); !ok || got[0] {
+		t.Fatalf("saved after recheck: %v %v", got, ok)
 	}
 }

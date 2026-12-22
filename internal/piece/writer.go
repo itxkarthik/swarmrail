@@ -192,10 +192,16 @@ func OpenFileStorage(outputPath string, tf *torrent.TorrentFile, resume, preallo
 			return nil, fmt.Errorf("opening file %s: %w", t.path, err)
 		}
 		var sizeErr error
-		if preallocate {
+		// A file already its full size is left alone: sizing it again would
+		// change its mtime, which fast resume reads as the data changing.
+		sized := false
+		if fi, err := f.Stat(); err == nil && resume {
+			sized = fi.Size() == t.length
+		}
+		if preallocate && !sized {
 			sizeErr = preallocateFile(f, t.length)
 		}
-		if sizeErr == nil && resume {
+		if sizeErr == nil && resume && !sized {
 			// Exact size, so WriteAt works at any offset.
 			sizeErr = f.Truncate(t.length)
 		}

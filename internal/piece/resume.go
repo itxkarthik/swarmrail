@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/atomicfile"
@@ -26,13 +27,65 @@ type ResumeState struct {
 	Completed []bool
 }
 
+// resumeVersion 2 adds the payload files' stamps, for fast resume.
+const resumeVersion = 2
+
 // resumeFile is the on-disk form: the completed pieces as a BEP 3 style
 // packed bitfield. Files written before #25 hold a bool per piece in
 // "completed" instead; they still load.
 type resumeFile struct {
-	InfoHash string `json:"info_hash"`
-	Bitfield []byte `json:"bitfield,omitempty"`
-	Legacy   []bool `json:"completed,omitempty"`
+	Version  int         `json:"version,omitempty"`
+	InfoHash string      `json:"info_hash"`
+	Bitfield []byte      `json:"bitfield,omitempty"`
+	Legacy   []bool      `json:"completed,omitempty"`
+	Files    []FileStamp `json:"files,omitempty"`
+}
+
+// FileStamp is a payload file's size and modification time when its
+// pieces were saved; Path is relative to the save folder.
+type FileStamp struct {
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	MtimeNS int64  `json:"mtime_ns"`
+}
+
+// Stamps are tf's payload files under dir as they are now, in metainfo
+// order, or nil if one cannot be read.
+func Stamps(dir string, tf *torrent.TorrentFile) []FileStamp {
+	var out []FileStamp
+	for _, f := range payloadFiles(dir, tf) {
+		fi, err := os.Stat(f.path)
+		if err != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, f.path)
+		if err != nil {
+			return nil
+		}
+		out = append(out, FileStamp{Path: filepath.ToSlash(rel), Size: fi.Size(), MtimeNS: fi.ModTime().UnixNano()})
+	}
+	return out
+}
+
+// LoadFastResume returns the completed pieces saved in dir without
+// reading the payload: only from a version 2 state whose file stamps all
+// still match. Size and mtime are a heuristic: data changed in place with
+// both kept is trusted until a recheck.
+func LoadFastResume(dir string, tf *torrent.TorrentFile) (completed []bool, ok bool) {
+	path := StateFilePath(dir, tf.Name, tf.InfoHash)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var f resumeFile
+	if json.Unmarshal(data, &f) != nil || f.Version != resumeVersion || len(f.Files) == 0 || !slices.Equal(f.Files, Stamps(dir, tf)) {
+		return nil, false
+	}
+	state, err := LoadResume(path, tf.InfoHash, len(tf.PieceHashes))
+	if err != nil {
+		return nil, false
+	}
+	return state.Completed, true
 }
 
 // ResumeReport describes corrections made while validating persisted state.
@@ -52,11 +105,14 @@ func LegacyStateFilePath(outputPath, torrentName string) string {
 	return filepath.Join(outputPath, torrentName+resumeSuffix)
 }
 
-// SaveResume writes the current download state to disk atomically.
-func SaveResume(path string, infoHash torrent.InfoHash, completed []bool) error {
+// SaveResume writes the current download state to disk atomically, with
+// files: the payload's stamps once completed is flushed, or nil.
+func SaveResume(path string, infoHash torrent.InfoHash, completed []bool, files []FileStamp) error {
 	data, err := json.Marshal(resumeFile{
+		Version:  resumeVersion,
 		InfoHash: infoHash.String(),
 		Bitfield: peer.BuildBitfieldBytes(completed),
+		Files:    files,
 	})
 	if err != nil {
 		return fmt.Errorf("marshalling resume state: %w", err)
@@ -123,7 +179,7 @@ func LoadVerifiedResume(ctx context.Context, outputPath string, tf *torrent.Torr
 	}
 
 	if legacy {
-		if err := SaveResume(path, tf.InfoHash, state.Completed); err != nil {
+		if err := SaveResume(path, tf.InfoHash, state.Completed, nil); err != nil {
 			return nil, report, fmt.Errorf("migrating legacy resume state: %w", err)
 		}
 		if err := os.Remove(LegacyStateFilePath(outputPath, tf.Name)); err != nil && !os.IsNotExist(err) {

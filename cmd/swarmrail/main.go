@@ -231,11 +231,12 @@ func run() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
+	defaults := client.TorrentConfig{OutputDir: s.Settings().SaveDir, Preallocate: o.cfg.Preallocate,
+		SeedRatio: o.cfg.SeedRatio, SeedTime: o.cfg.SeedTime, NoSeed: o.cfg.NoSeed}
 	var own []client.ID
 	for _, src := range o.sources {
 		fmt.Fprintf(os.Stderr, "Adding %s: checking any data already on disk (Ctrl-C stops)...\n", torrent.Printable(src))
-		id, err := s.Add(ctx, src, client.TorrentConfig{OutputDir: s.Settings().SaveDir, Preallocate: o.cfg.Preallocate,
-			SeedRatio: o.cfg.SeedRatio, SeedTime: o.cfg.SeedTime, NoSeed: o.cfg.NoSeed})
+		id, err := s.Add(ctx, src, defaults)
 		switch {
 		case errors.Is(err, client.ErrExists):
 			fmt.Fprintf(os.Stderr, "%s is already in the session\n", torrent.Printable(src))
@@ -247,28 +248,11 @@ func run() (err error) {
 		own = append(own, id)
 	}
 	if o.tui {
-		return runTUI(s, own, cancel)
+		return tui.Run(s, defaults, cancel)
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	return watch(ctx, s, own, o.cfg.NoSeed, os.Stderr, tty, tick.C)
-}
-
-// runTUI shows one torrent: the first given on the command line, else the
-// first in the queue. shortcut: one torrent until the TUI lists them all.
-func runTUI(s *client.Session, own []client.ID, cancel context.CancelFunc) error {
-	list := s.List()
-	if len(own) == 0 && len(list) == 0 {
-		return errors.New("the session has no torrent to show: give a torrent file or magnet link")
-	}
-	id := list[0].ID
-	if len(own) > 0 {
-		id = own[0]
-	}
-	if st, ok := s.Torrent(id); !ok || st == nil {
-		return errors.New("that torrent is not open yet (fetching its metadata or failed); run without -tui to follow it")
-	}
-	return tui.Run(sessionTorrent{s, id}, cancel)
 }
 
 // lister is what watch needs of a session.
@@ -382,22 +366,6 @@ func stateLines(list []client.Entry, states map[client.ID]client.State) []string
 	}
 	return out
 }
-
-// sessionTorrent is the TUI's view of one torrent of the session; the
-// speed limits it changes are the session's.
-type sessionTorrent struct {
-	s  *client.Session
-	id client.ID
-}
-
-func (a sessionTorrent) Stats() *client.Stats {
-	st, _ := a.s.Torrent(a.id)
-	return st
-}
-
-func (a sessionTorrent) Reannounce() (time.Duration, bool) { return a.s.Reannounce(a.id) }
-func (a sessionTorrent) Limits() (down, up int64)          { return a.s.GlobalLimits() }
-func (a sessionTorrent) SetLimits(down, up int64)          { a.s.SetGlobalLimits(down, up) }
 
 // isTerminal reports whether f is a terminal rather than a file or pipe.
 func isTerminal(f *os.File) bool {
