@@ -7,7 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/itxkarthik/swarmrail/internal/atomicfile"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
@@ -47,6 +51,7 @@ type entry struct {
 	SeedTime    time.Duration `json:"seed_time,omitempty"`
 	NoSeed      bool          `json:"no_seed,omitempty"`
 	Preallocate bool          `json:"preallocate,omitempty"`
+	Opened      bool          `json:"opened,omitempty"` // it had its files open once: they are its own
 	Paused      bool          `json:"paused,omitempty"`
 	Force       bool          `json:"force,omitempty"`
 	Finished    bool          `json:"finished,omitempty"`
@@ -54,6 +59,22 @@ type entry struct {
 	MaxUp       int64         `json:"max_up,omitempty"`
 	Uploaded    uint64        `json:"uploaded"` // seed progress across runs
 	Seeded      time.Duration `json:"seeded"`
+}
+
+// packPath makes a path safe for JSON, which would replace the bytes of a
+// name that is not UTF-8: such a path is kept quoted. unpackPath undoes it.
+func packPath(p string) string {
+	if utf8.ValidString(p) && !strings.HasPrefix(p, `"`) {
+		return p
+	}
+	return strconv.Quote(p)
+}
+
+func unpackPath(p string) string {
+	if raw, err := strconv.Unquote(p); err == nil && strings.HasPrefix(p, `"`) {
+		return raw
+	}
+	return p
 }
 
 func sessionPath(dir string) string { return filepath.Join(dir, "session.json") }
@@ -69,24 +90,38 @@ func loadSession(dir string) (sessionFile, error) {
 	if err == nil {
 		err = json.Unmarshal(raw, &f)
 	}
+	if err == nil && f.Version < 1 {
+		err = errors.New("no version: not a session file, or a damaged one")
+	}
 	if err == nil && f.Version > sessionVersion {
 		err = fmt.Errorf("version %d is newer than this SwarmRail's %d", f.Version, sessionVersion)
 	}
 	if err != nil {
 		return sessionFile{}, fmt.Errorf("session file %s: %w", path, err)
 	}
+	f.Settings.SaveDir = unpackPath(f.Settings.SaveDir)
+	for i := range f.Torrents {
+		f.Torrents[i].SaveDir = unpackPath(f.Torrents[i].SaveDir)
+	}
 	return f, nil
 }
 
+// saveSession writes dir's session file. Only this user may read what is
+// in dir: magnet links and announce URLs can hold a tracker's passkey.
 func saveSession(dir string, f sessionFile) error {
+	f.Settings.SaveDir = packPath(f.Settings.SaveDir)
+	f.Torrents = slices.Clone(f.Torrents)
+	for i := range f.Torrents {
+		f.Torrents[i].SaveDir = packPath(f.Torrents[i].SaveDir)
+	}
 	raw, err := json.MarshalIndent(f, "", "\t")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return atomicfile.Write(sessionPath(dir), raw, 0o644)
+	return atomicfile.Write(sessionPath(dir), raw, 0o600)
 }
 
 func metainfoPath(dir string, ih torrent.InfoHash) string {
@@ -101,10 +136,10 @@ func saveMetainfo(dir string, tf *torrent.TorrentFile) error {
 		return err
 	}
 	path := metainfoPath(dir, tf.InfoHash)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return atomicfile.Write(path, raw, 0o644)
+	return atomicfile.Write(path, raw, 0o600)
 }
 
 func loadMetainfo(dir string, ih torrent.InfoHash) (*torrent.TorrentFile, error) {

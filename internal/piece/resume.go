@@ -42,27 +42,46 @@ type resumeFile struct {
 }
 
 // FileStamp is a payload file's size and modification time when its
-// pieces were saved; Path is relative to the save folder.
+// pieces were saved.
 type FileStamp struct {
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	MtimeNS int64  `json:"mtime_ns"`
+	Size    int64 `json:"size"`
+	MtimeNS int64 `json:"mtime_ns"`
 }
 
 // Stamps are tf's payload files under dir as they are now, in metainfo
-// order, or nil if one cannot be read.
+// order without pad files, which are never on disk; nil if one cannot be
+// read.
 func Stamps(dir string, tf *torrent.TorrentFile) []FileStamp {
 	var out []FileStamp
 	for _, f := range payloadFiles(dir, tf) {
+		if f.pad {
+			continue
+		}
 		fi, err := os.Stat(f.path)
 		if err != nil {
 			return nil
 		}
-		rel, err := filepath.Rel(dir, f.path)
-		if err != nil {
-			return nil
+		out = append(out, FileStamp{Size: fi.Size(), MtimeNS: fi.ModTime().UnixNano()})
+	}
+	return out
+}
+
+// restamp is old with the files that hold a fresh piece stamped as now, or
+// nil if either is.
+func restamp(tf *torrent.TorrentFile, old, now []FileStamp, fresh []bool) []FileStamp {
+	if old == nil || now == nil {
+		return nil
+	}
+	out := slices.Clone(old)
+	i, off := 0, int64(0)
+	for _, f := range payloadFiles("", tf) {
+		if !f.pad {
+			if f.length > 0 && slices.Contains(fresh[off/tf.PieceLength:(off+f.length-1)/tf.PieceLength+1], true) {
+				out[i] = now[i]
+			}
+			i++
 		}
-		out = append(out, FileStamp{Path: filepath.ToSlash(rel), Size: fi.Size(), MtimeNS: fi.ModTime().UnixNano()})
+		off += f.length
 	}
 	return out
 }

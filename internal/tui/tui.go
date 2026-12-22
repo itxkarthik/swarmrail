@@ -330,6 +330,8 @@ func (m Model) View() tea.View {
 	case s.State == client.StateDone:
 		content = m.wrap(lipgloss.NewStyle().Foreground(green).Bold(true).Render("Finished  "+s.Name) +
 			fmt.Sprintf("\n\nUploaded %s · ratio %.2f\n\nPress q to exit", formatBytes(s.Uploaded), ratio(s)))
+	case s.State == client.StateError && s.Err != nil:
+		content = m.wrap(ErrorStyle.Width(m.innerWidth()).Render("Error: "+torrent.Printable(s.Err.Error())) + "\n\nPress esc to go back; p there tries again")
 	default:
 		content = m.renderMain(s, pct)
 	}

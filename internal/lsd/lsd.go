@@ -20,6 +20,9 @@ import (
 	"time"
 )
 
+// minGap is the least time between our announces (BEP 14).
+var minGap = time.Minute
+
 const (
 	// interval between our announces: BEP 14 allows one a minute;
 	// neighbours that start later hear us within five.
@@ -60,7 +63,9 @@ type Config struct {
 	// Port is our listen port: LAN peers reach it without port mapping.
 	Port uint16
 	// Peers receives each neighbour that has torrent ih.
-	Peers  func(ih [20]byte, peers []netip.AddrPort)
+	Peers func(ih [20]byte, peers []netip.AddrPort)
+	// Wake asks for an announce soon, as when a torrent starts.
+	Wake   <-chan struct{}
 	Logger *slog.Logger // nil discards
 }
 
@@ -85,22 +90,39 @@ func Run(ctx context.Context, cfg Config) {
 	n := newNode(cfg)
 	n.refreshLocal()
 	var wg sync.WaitGroup
-	joined := 0
+	var wakes []chan struct{} // one per group joined
 	for _, g := range groups {
 		recv, send, to, err := open(g)
 		if err != nil {
 			n.cfg.Logger.Debug("LSD: cannot use group", "group", g.addr, "err", err)
 			continue
 		}
-		joined++
+		wake := make(chan struct{}, 1)
+		wakes = append(wakes, wake)
 		stop := context.AfterFunc(ctx, func() { recv.Close(); send.Close() })
 		defer stop()
 		wg.Go(func() { n.read(recv) })
-		wg.Go(func() { n.announce(ctx, send, to, g.addr) })
+		wg.Go(func() { n.announce(ctx, send, to, g.addr, wake) })
 	}
-	if joined == 0 {
+	if len(wakes) == 0 {
 		n.cfg.Logger.Warn("LSD off: cannot join a multicast group")
+		return
 	}
+	wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cfg.Wake:
+				for _, w := range wakes {
+					select {
+					case w <- struct{}{}:
+					default: // one is due already
+					}
+				}
+			}
+		}
+	})
 	wg.Wait()
 }
 
@@ -133,13 +155,14 @@ func (n *node) read(c *net.UDPConn) {
 	}
 }
 
-func (n *node) announce(ctx context.Context, c *net.UDPConn, to *net.UDPAddr, host string) {
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
+func (n *node) announce(ctx context.Context, c *net.UDPConn, to *net.UDPAddr, host string, wake <-chan struct{}) {
+	var last time.Time // when we last announced anything
 	for {
-		// shortcut: a torrent started between announces is announced at the
-		// next one, up to interval later; we still hear its neighbours at once.
-		for chunk := range slices.Chunk(n.cfg.InfoHashes(), perMessage) {
+		hashes := n.cfg.InfoHashes()
+		if len(hashes) > 0 {
+			last = time.Now()
+		}
+		for chunk := range slices.Chunk(hashes, perMessage) {
 			msg := encode(host, n.cfg.Port, chunk, n.cookie)
 			if _, err := c.WriteToUDP(msg, to); err != nil && ctx.Err() == nil {
 				n.cfg.Logger.Debug("LSD: announce failed", "group", host, "err", err)
@@ -148,9 +171,15 @@ func (n *node) announce(ctx context.Context, c *net.UDPConn, to *net.UDPAddr, ho
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
-			n.refreshLocal() // addresses change, e.g. on another Wi-Fi
+		case <-time.After(interval):
+		case <-wake:
+			select { // at once if the last was long enough ago
+			case <-ctx.Done():
+				return
+			case <-time.After(minGap - time.Since(last)):
+			}
 		}
+		n.refreshLocal() // addresses change, e.g. on another Wi-Fi
 	}
 }
 

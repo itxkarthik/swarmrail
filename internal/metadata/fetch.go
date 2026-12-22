@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
@@ -36,6 +37,9 @@ var maxPeerTotal = 3 * time.Minute
 // idleWait is how long a worker waits when the book has no due address.
 var idleWait = time.Second
 
+// ErrNoPeer ends a Fetch that ran out of time; later peers may do better.
+var ErrNoPeer = errors.New("no peer sent the metadata")
+
 // DialFunc opens a handshaken connection to ap and returns the remote's
 // reserved bytes.
 type DialFunc func(ctx context.Context, ap netip.AddrPort) (net.Conn, peer.Reserved, error)
@@ -45,9 +49,10 @@ type Config struct {
 	InfoHash torrent.InfoHash
 	Book     *session.AddrBook // where peers come from; others may keep adding to it
 	Dial     DialFunc
-	Timeout  time.Duration   // whole fetch; 0 = 10 minutes
-	PeerWait time.Duration   // longest silence from one peer (dial, then between pieces); 0 = 30 seconds
-	Progress func(tried int) // optional; called from the workers
+	Timeout  time.Duration      // whole fetch; 0 = 10 minutes
+	PeerWait time.Duration      // longest silence from one peer (dial, then between pieces); 0 = 30 seconds
+	Progress func(tried int)    // optional; called from the workers
+	Limit    *ratelimit.Limiter // charged once for the dictionary, which does not wait for it; nil is unlimited
 }
 
 // outcome is how one peer's attempt ended.
@@ -111,13 +116,16 @@ func Fetch(ctx context.Context, cfg Config) ([]byte, error) {
 	wg.Wait()
 	select {
 	case info := <-result:
+		// Charged afterwards, for the copy used: waiting for the limit could
+		// outlast the timeout, and each peer's copy would stall the rest.
+		cfg.Limit.Take(len(info))
 		return info, nil
 	default:
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return nil, fmt.Errorf("no peer sent the metadata within %v", cfg.Timeout)
+	return nil, fmt.Errorf("%w within %v", ErrNoPeer, cfg.Timeout)
 }
 
 // fetchFrom gets the whole info dictionary from one peer.

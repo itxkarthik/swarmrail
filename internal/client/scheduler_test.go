@@ -78,3 +78,27 @@ func TestScheduleIdleSeeds(t *testing.T) {
 func (o schedOut) String() string {
 	return fmt.Sprintf("{run %v slot %v idle %v}", o.Run, o.Slot, o.Idle)
 }
+
+// Quiet seeds take turns, and each one's turn comes: a seed waiting to run
+// goes before idle ones, which run already.
+func TestScheduleEverySeedRuns(t *testing.T) {
+	now := time.Now()
+	in := make([]schedIn, 3)
+	for i := range in {
+		in[i].Complete = true
+	}
+	ran := map[int]bool{}
+	for range 30 {
+		for i, o := range schedule(in, 0, 1, now) {
+			ran[i] = ran[i] || o.Run
+			if o.Slot && !in[i].Slot {
+				in[i].SlotSince = now
+			}
+			in[i].Slot, in[i].Running, in[i].Idle = o.Slot, o.Run, o.Idle
+		}
+		now = now.Add(time.Minute)
+	}
+	if len(ran) != 3 || !ran[0] || !ran[1] || !ran[2] {
+		t.Fatalf("in 30 minutes only these ran: %v", ran)
+	}
+}

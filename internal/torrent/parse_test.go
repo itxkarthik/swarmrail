@@ -279,6 +279,7 @@ func TestMarshalMetainfoRoundTrip(t *testing.T) {
 	tf.AnnounceTiers = [][]string{{"udp://a:1"}, {"http://b/ann?k=1"}}
 	tf.Announce = "udp://a:1"
 	tf.URLList = []string{"https://ws/f"}
+	tf.HTTPSeeds = []string{"http://hs/seed.php"}
 	raw, err := MarshalMetainfo(tf)
 	if err != nil {
 		t.Fatal(err)
@@ -290,8 +291,8 @@ func TestMarshalMetainfoRoundTrip(t *testing.T) {
 	if got.InfoHash != tf.InfoHash || !bytes.Equal(got.Info, []byte(info)) {
 		t.Fatal("info bytes changed in the round trip")
 	}
-	if !reflect.DeepEqual(got.AnnounceTiers, tf.AnnounceTiers) || !reflect.DeepEqual(got.URLList, tf.URLList) || got.Name != "a" {
-		t.Fatalf("round trip = tiers %v urls %v name %q", got.AnnounceTiers, got.URLList, got.Name)
+	if !reflect.DeepEqual(got.AnnounceTiers, tf.AnnounceTiers) || !reflect.DeepEqual(got.URLList, tf.URLList) || !reflect.DeepEqual(got.HTTPSeeds, tf.HTTPSeeds) || got.Name != "a" {
+		t.Fatalf("round trip = tiers %v urls %v http seeds %v name %q", got.AnnounceTiers, got.URLList, got.HTTPSeeds, got.Name)
 	}
 
 	bare, _ := ParseInfo([]byte(info))
@@ -315,5 +316,22 @@ func TestPrintable(t *testing.T) {
 	}
 	if got := Printable("Übung 1 – ok"); got != "Übung 1 – ok" {
 		t.Fatalf("Printable changed a normal name: %q", got)
+	}
+}
+
+// A single tracker in announce-list overrides announce (BEP 12): saved
+// metainfo must not fall back to the other one.
+func TestMarshalMetainfoKeepsTierOverAnnounce(t *testing.T) {
+	tf, err := ParseInfo([]byte("d6:lengthi3e4:name1:a12:piece lengthi4e6:pieces20:" + strings.Repeat("x", 20) + "e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf.Announce, tf.AnnounceTiers = "http://a", [][]string{{"http://b"}}
+	raw, err := MarshalMetainfo(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Parse(raw); err != nil || !reflect.DeepEqual(got.AnnounceTiers, tf.AnnounceTiers) {
+		t.Fatalf("tiers %v, %v; want %v", got.AnnounceTiers, err, tf.AnnounceTiers)
 	}
 }

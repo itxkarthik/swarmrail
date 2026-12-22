@@ -3,9 +3,16 @@ package piece
 import (
 	"errors"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// sparse reports whether a file has less space reserved than its size.
+func sparse(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Blocks*512 < fi.Size()
+}
 
 // preallocateFile reserves size bytes for f so a full disk fails now, not
 // mid-download. Filesystems without fallocate fall back to a sparse size.

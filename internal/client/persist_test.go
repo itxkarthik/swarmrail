@@ -65,6 +65,8 @@ func TestCorruptSessionRefused(t *testing.T) { refused(t, `{"version": 1, "torre
 
 func TestNewerSessionRefused(t *testing.T) { refused(t, `{"version": 2, "torrents": []}`) }
 
+func TestVersionlessSessionRefused(t *testing.T) { refused(t, `{}`) }
+
 func TestFailedSaveKeepsSession(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes to read-only directories")
@@ -115,5 +117,22 @@ func TestMetainfoRoundTrip(t *testing.T) {
 	other[0] = 1
 	if _, err := loadMetainfo(dir, other); err == nil {
 		t.Fatal("loaded metainfo that was never saved")
+	}
+}
+
+// Linux folder names are bytes, not always UTF-8, which JSON cannot hold.
+func TestSaveDirKeepsRawBytes(t *testing.T) {
+	for _, save := range []string{"/dl/caf\xe9", "/dl/café", `"/dl"`, ""} {
+		dir := t.TempDir()
+		want := sessionFile{Version: sessionVersion, Settings: Settings{SaveDir: save}, Torrents: []entry{{SaveDir: save}}}
+		if err := saveSession(dir, want); err != nil {
+			t.Fatal(err)
+		}
+		if want.Torrents[0].SaveDir != save {
+			t.Fatalf("saving changed the caller's entry to %q", want.Torrents[0].SaveDir)
+		}
+		if got, err := loadSession(dir); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%q: loaded %+v, %v", save, got, err)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -11,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -24,6 +24,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/piece"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 	"github.com/itxkarthik/swarmrail/internal/udpmux"
 )
@@ -148,10 +149,8 @@ func TestOpenMagnetIgnoresMismatchedCache(t *testing.T) {
 	if got.InfoHash != tf.InfoHash {
 		t.Fatalf("hash = %s", got.InfoHash)
 	}
-	data, _ := os.ReadFile(CachePath(dir, tf.InfoHash))
-	cached, err := torrent.Parse(data)
-	if err != nil || cached.InfoHash != tf.InfoHash {
-		t.Fatalf("cache not replaced: %v", err)
+	if data, _ := os.ReadFile(CachePath(dir, tf.InfoHash)); !bytes.Equal(data, raw) {
+		t.Fatal("the file that is not ours to change was changed")
 	}
 }
 
@@ -262,13 +261,8 @@ func TestMagnetEndToEnd(t *testing.T) {
 	if _, ok := tried.Load(1); !ok {
 		t.Fatal("progress never reported a peer")
 	}
-	if data, err := os.ReadFile(CachePath(dir, tf.InfoHash)); err != nil {
-		t.Fatal(err)
-	} else if cached, err := torrent.Parse(data); err != nil || cached.InfoHash != tf.InfoHash {
-		t.Fatalf("cache = %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, tf.InfoHash.String()+".torrent")); err != nil {
-		t.Fatalf("cache path: %v", err)
+	if left := dirNames(t, dir); len(left) != 0 { // the session keeps the metadata, in its own folder
+		t.Fatalf("the fetch left %v in the download folder", left)
 	}
 	store := piece.NewMemStorage(got.Length)
 	leech, err := New(t.Context(), got, Config{OutputDir: dir, Storage: store, NoSeed: true, Peers: link.Peers})
@@ -300,16 +294,18 @@ func TestOpenMagnetNeverAnnouncesPortZero(t *testing.T) {
 	}
 }
 
-// The first magnet into a folder that does not exist yet still caches its
-// metadata.
-func TestWriteCacheCreatesFolder(t *testing.T) {
-	tf, _ := infoTorrent(t, "new.bin")
-	path := CachePath(filepath.Join(t.TempDir(), "new", "dir"), tf.InfoHash)
-	if err := writeCache(path, tf); err != nil {
-		t.Fatalf("writeCache: %v", err)
-	}
-	if _, err := os.Stat(path); err != nil {
+// A metadata fetch counts against the session's download limit.
+func TestMagnetFetchChargesGlobalLimit(t *testing.T) {
+	tf, payload := infoTorrent(t, "limited.bin")
+	link := magnet.Link{InfoHash: tf.InfoHash, Peers: []netip.AddrPort{seedOnLoopback(t, tf, payload)}}
+	down := ratelimit.New(1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := OpenMagnet(ctx, link, TorrentConfig{OutputDir: t.TempDir()}, &Shared{Down: down}, nil); err != nil {
 		t.Fatal(err)
+	}
+	if d := down.Delay(1); d < time.Duration(len(tf.Info)/2)*time.Second {
+		t.Fatalf("the limit was charged only %v at 1 B/s for %d bytes", d, len(tf.Info))
 	}
 }
 

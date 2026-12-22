@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 	"github.com/itxkarthik/swarmrail/internal/lockfile"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
+	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
@@ -33,6 +36,7 @@ import (
 // the machine, closed when the test ends.
 func testSession(t *testing.T, cfg SessionConfig) *Session {
 	t.Helper()
+	t.TempDir() // cleanups run last first: the test's folders go after the session closes
 	s, err := NewSession(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +220,15 @@ func entryOf(t *testing.T, s *Session, id ID) Entry {
 	}
 	t.Fatalf("torrent %s not in the session", id)
 	return Entry{}
+}
+
+// checked waits until every running torrent has checked its files.
+func checked(t *testing.T, s *Session) *Session {
+	t.Helper()
+	waitUntil(t, "the files checked", func() bool {
+		return !slices.ContainsFunc(s.List(), func(e Entry) bool { return e.State == StateChecking })
+	})
+	return s
 }
 
 func dirFiles(t *testing.T, dir string) []string {
@@ -430,6 +443,7 @@ func TestBadEntryDoesNotStopSession(t *testing.T) {
 // clockSession is a session whose clock the test moves.
 func clockSession(t *testing.T, cfg SessionConfig, clock *atomic.Int64) *Session {
 	t.Helper()
+	t.TempDir() // as in testSession
 	clock.Store(time.Now().UnixNano())
 	s, err := newSession(t.Context(), cfg, hooks{now: func() time.Time { return time.Unix(0, clock.Load()) }})
 	if err != nil {
@@ -585,7 +599,7 @@ func TestSeedProgressAcrossRestart(t *testing.T) {
 	if f, _ := loadSession(state); f.Torrents[0].Uploaded < uint64(tf.Length) || f.Torrents[0].Finished {
 		t.Fatalf("saved after run 1: %+v", f.Torrents[0])
 	}
-	s = open()
+	s = checked(t, open())
 	if e := entryOf(t, s, id); e.State != StateSeeding || e.Stats.Uploaded < uint64(tf.Length) {
 		t.Fatalf("reopened: %v, uploaded %d", e.State, e.Stats.Uploaded)
 	}
@@ -619,7 +633,7 @@ func TestQueueAndForcePersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	s = testSession(t, SessionConfig{StateDir: state, MaxDownloads: 1})
+	s = checked(t, testSession(t, SessionConfig{StateDir: state, MaxDownloads: 1}))
 	var order []ID
 	for _, e := range s.List() {
 		order = append(order, e.ID)
@@ -680,7 +694,7 @@ func TestCancelledSessionNotFinished(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	waitUntil(t, "the run to end", func() bool { ended, _ := s.get(tf.InfoHash).ended(); return ended })
+	waitUntil(t, "the run to end", func() bool { ended, _, _ := s.get(tf.InfoHash).ended(); return ended })
 	s.reschedule()
 	s.Close()
 	if f, _ := loadSession(state); f.Torrents[0].Finished {
@@ -749,9 +763,7 @@ func TestAddRefusesSourceless(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeCache(CachePath(dir, tf.InfoHash), tf); err != nil {
-		t.Fatal(err)
-	}
+	seedCache(t, dir, tf)
 	if _, err := s.Add(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), TorrentConfig{OutputDir: dir}); !errors.Is(err, ErrNoSources) {
 		t.Fatalf("cached trackerless magnet: %v", err)
 	}
@@ -765,9 +777,7 @@ func TestAddMagnetKeepsLinkPeers(t *testing.T) {
 	save := t.TempDir()
 	s := testSession(t, SessionConfig{})
 	_, tf := diskTorrent(t, save, "a.bin", false)
-	if err := writeCache(CachePath(save, tf.InfoHash), tf); err != nil {
-		t.Fatal(err)
-	}
+	seedCache(t, save, tf)
 	id, err := s.Add(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String()+"&x.pe=127.0.0.1:1", TorrentConfig{OutputDir: save})
 	if err != nil {
 		t.Fatal(err)
@@ -889,7 +899,7 @@ func TestFastResumeSkipsHashing(t *testing.T) {
 	state, save := t.TempDir(), t.TempDir()
 	completeSession(t, state, save, "a.bin", "b.bin", "c.bin")
 	reads := countReads(t)
-	s := testSession(t, SessionConfig{StateDir: state})
+	s := checked(t, testSession(t, SessionConfig{StateDir: state}))
 	for _, n := range []string{"a.bin", "b.bin", "c.bin"} {
 		if got := reads(n); got != 0 {
 			t.Errorf("%s: %d payload reads while opening", n, got)
@@ -909,7 +919,7 @@ func TestFastResumeMismatchRechecksOnlyThat(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := countReads(t)
-	s := testSession(t, SessionConfig{StateDir: state})
+	s := checked(t, testSession(t, SessionConfig{StateDir: state}))
 	if reads("a.bin") != 0 || reads("c.bin") != 0 || reads("b.bin") == 0 {
 		t.Fatalf("reads: a %d, b %d, c %d; want only b's", reads("a.bin"), reads("b.bin"), reads("c.bin"))
 	}
@@ -931,7 +941,7 @@ func TestFastResumeV1Fallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := countReads(t)
-	s := testSession(t, SessionConfig{StateDir: state})
+	s := checked(t, testSession(t, SessionConfig{StateDir: state}))
 	if reads("a.bin") == 0 || !complete(t, s, "a.bin") {
 		t.Fatalf("v1 state: %d reads, complete %v", reads("a.bin"), complete(t, s, "a.bin"))
 	}
@@ -951,7 +961,7 @@ func TestRecheckResetsBadPiece(t *testing.T) {
 	if err := os.Chtimes(a, fi.ModTime(), fi.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	s := testSession(t, SessionConfig{StateDir: state})
+	s := checked(t, testSession(t, SessionConfig{StateDir: state}))
 	if !complete(t, s, "a.bin") {
 		t.Fatal("fast resume did not trust the unchanged stamps")
 	}
@@ -963,5 +973,972 @@ func TestRecheckResetsBadPiece(t *testing.T) {
 	}
 	if got, ok := piece.LoadFastResume(save, tf); !ok || got[0] {
 		t.Fatalf("saved after recheck: %v %v", got, ok)
+	}
+}
+
+// addMagnetOf adds tf as a magnet whose metadata fetch gives tf, and waits
+// for it to stop with an error.
+func addMagnetOf(t *testing.T, s *Session, tf *torrent.TorrentFile, save string) {
+	t.Helper()
+	s.hooks.fetch = func(context.Context, magnet.Link, TorrentConfig) (*torrent.TorrentFile, error) { return tf, nil }
+	if _, err := s.Add(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String()+"&tr="+deadTracker, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the magnet's error", func() bool { return entryOf(t, s, tf.InfoHash).State == StateError })
+}
+
+// Deleting the data of a torrent that never opened deletes nothing: the
+// files at its paths are another torrent's, or the user's.
+func TestRemoveSparesFilesOfOthers(t *testing.T) {
+	for _, owner := range []string{"torrent", "user"} {
+		save := t.TempDir()
+		s := stateSession(t, t.TempDir())
+		a, _ := diskTorrent(t, save, "movie.mkv", true)
+		if owner == "torrent" {
+			if _, err := s.Add(t.Context(), a, TorrentConfig{OutputDir: save}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, b := diskTorrent(t, save, "movie.mkv", false)
+		addMagnetOf(t, s, b, save)
+		if err := s.Remove(b.InfoHash, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(save, "movie.mkv")); err != nil {
+			t.Fatalf("the %s's file is gone: %v", owner, err)
+		}
+	}
+}
+
+// Neither Resume nor a restart runs two torrents into one file.
+func TestResumeAndRestoreRefuseOverlap(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	a, tfa := diskTorrent(t, save, "x.bin", false) // all zeros on disk: Open alone cannot tell
+	if _, err := s.Add(t.Context(), a, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	_, tfb := diskTorrent(t, save, "x.bin", false)
+	addMagnetOf(t, s, tfb, save)
+	check := func(when string) {
+		t.Helper()
+		if e := entryOf(t, s, tfb.InfoHash); e.State != StateError || e.Err == nil || !strings.Contains(e.Err.Error(), "already used") {
+			t.Fatalf("%s: second torrent %v, %v", when, e.State, e.Err)
+		}
+		if e := entryOf(t, s, tfa.InfoHash); e.Err != nil {
+			t.Fatalf("%s: first torrent: %v", when, e.Err)
+		}
+	}
+	if err := s.Resume(tfb.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	check("resumed")
+	if err := s.Move(tfb.InfoHash, 0); err != nil { // restored first
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = NewSession(t.Context(), SessionConfig{StateDir: state}); err != nil {
+		t.Fatal(err)
+	}
+	check("restarted")
+}
+
+// A file another program changes while it seeds is checked at the next
+// start, not vouched for by the save on quitting.
+func TestEditWhileSeedingIsChecked(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	src, tf := diskTorrent(t, save, "a.bin", true)
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "seeding", func() bool { return entryOf(t, s, tf.InfoHash).State == StateSeeding })
+	a := filepath.Join(save, "a.bin")
+	corrupt(t, a)
+	if err := os.Chtimes(a, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s := checked(t, stateSession(t, state)); complete(t, s, "a.bin") {
+		t.Fatal("the changed piece is still trusted")
+	}
+}
+
+// A recheck reads the file at the path now, not the one opened when the
+// torrent was added.
+func TestRecheckSeesReplacedFile(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	s := stateSession(t, state)
+	a := filepath.Join(save, "a.bin")
+	if err := os.WriteFile(a+".new", make([]byte, 1000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(a+".new", a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recheck(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if complete(t, s, "a.bin") {
+		t.Fatal("recheck passed the replaced file")
+	}
+}
+
+// Files moved, deleted or on a drive not mounted stop the torrent with an
+// error; only a resume downloads them again.
+func TestMissingFilesNotRecreated(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	a := filepath.Join(save, "a.bin")
+	missing := func(s *Session, when string) {
+		t.Helper()
+		if e := entryOf(t, s, tf.InfoHash); e.State != StateError || e.Err == nil || !strings.Contains(e.Err.Error(), "missing") {
+			t.Fatalf("%s: %v, %v; want an error naming the missing file", when, e.State, e.Err)
+		}
+		if _, err := os.Stat(a); !os.IsNotExist(err) {
+			t.Fatalf("%s: the file was created again (err %v)", when, err)
+		}
+	}
+	os.Remove(a)
+	s := checked(t, stateSession(t, state))
+	missing(s, "restart")
+	if err := s.Resume(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateDownloading {
+		t.Fatalf("resumed: %v, %v", e.State, e.Err)
+	}
+	if err := s.Pause(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(a)
+	if err := s.Recheck(tf.InfoHash); err == nil {
+		t.Fatal("recheck of a missing file succeeded")
+	}
+	missing(s, "recheck")
+}
+
+// Resuming a torrent that reached its seed limit seeds on without one.
+func TestResumeFinishedSeedsOn(t *testing.T) {
+	for name, cfg := range map[string]TorrentConfig{"no-seed": {NoSeed: true}, "seed-time": {SeedTime: 1}} {
+		t.Run(name, func(t *testing.T) {
+			save := t.TempDir()
+			src, tf := diskTorrent(t, save, "a.bin", true)
+			s := stateSession(t, t.TempDir())
+			cfg.OutputDir = save
+			if _, err := s.Add(t.Context(), src, cfg); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, "finished", func() bool { return entryOf(t, s, tf.InfoHash).State == StateFinished })
+			if err := s.Resume(tf.InfoHash); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(4 * statsEvery) // limits are checked each statsEvery
+			s.ctl.Lock()
+			s.pass()
+			s.ctl.Unlock()
+			if e := entryOf(t, s, tf.InfoHash); e.State != StateSeeding {
+				t.Fatalf("resumed: %v", e.State)
+			}
+		})
+	}
+}
+
+// Peers are served only once the queue is restored: until then nothing
+// else may read it.
+func TestRestoreBeforeServing(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	completeSession(t, state, save, "a.bin")
+	saved, err := loadSession(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.Torrents[0].Opened = false // so that restoring opens its files
+	if err := saveSession(state, saved); err != nil {
+		t.Fatal(err)
+	}
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, served := openStorage, false
+	var restore sync.Once // the first open; the run opens again
+	probe := func() {
+		c, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.Close()
+		c.Write(append([]byte("\x13BitTorrent protocol"), make([]byte, 48)...)) // no such torrent: refused at once
+		c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, err = c.Read(make([]byte, 1))
+		served = !errors.Is(err, os.ErrDeadlineExceeded)
+	}
+	openStorage = func(dir string, tf *torrent.TorrentFile, resume, prealloc bool) (piece.Storage, error) {
+		restore.Do(probe)
+		return old(dir, tf, resume, prealloc)
+	}
+	t.Cleanup(func() { openStorage = old })
+	testSession(t, SessionConfig{StateDir: state, Port: port})
+	if served {
+		t.Fatal("a peer was answered while the queue was being restored")
+	}
+}
+
+// A full check is saved: the next start does not hash again.
+func TestFullCheckSaved(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	if err := piece.SaveResume(piece.StateFilePath(save, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reads := countReads(t)
+	for range 2 {
+		s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, "seeding", func() bool { return entryOf(t, s, tf.InfoHash).State == StateSeeding })
+		s.Close()
+	}
+	if n := reads("a.bin"); n != 1 {
+		t.Fatalf("two starts: %d reads, want one check", n)
+	}
+}
+
+// With no session file, stored metainfo is all that is left of the queue:
+// it stays.
+func TestNoSessionFileKeepsMetainfo(t *testing.T) {
+	state := t.TempDir()
+	_, tf := diskTorrent(t, t.TempDir(), "a.bin", false)
+	if err := saveMetainfo(state, tf); err != nil {
+		t.Fatal(err)
+	}
+	stateSession(t, state)
+	if _, err := os.Stat(metainfoPath(state, tf.InfoHash)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A state file left by a torrent removed earlier does not make its files
+// that torrent's again: the one using them now keeps working.
+func TestLeftoverStateDoesNotBlockOwner(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, tfa := diskTorrent(t, save, "x.bin", false)
+	b, tfb := diskTorrent(t, save, "x.bin", false)
+	if _, err := s.Add(t.Context(), a, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove(tfa.InfoHash, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), b, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	addMagnetOf(t, s, tfa, save)
+	s.Close()
+	s = stateSession(t, state)
+	if e := entryOf(t, s, tfb.InfoHash); e.Err != nil {
+		t.Fatalf("the files' owner after a restart: %v", e.Err)
+	}
+	if e := entryOf(t, s, tfa.InfoHash); e.Err == nil {
+		t.Fatal("the other torrent opened the same files")
+	}
+}
+
+// Resuming to download a missing file again is not asking to seed on:
+// the seed limits stay.
+func TestMissingFileKeepsSeedLimits(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	src, tf := diskTorrent(t, save, "a.bin", true)
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save, NoSeed: true, SeedRatio: 2}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "finished", func() bool { return entryOf(t, s, tf.InfoHash).State == StateFinished })
+	s.Close()
+	os.Remove(filepath.Join(save, "a.bin"))
+	s = stateSession(t, state)
+	for range 2 { // the first only reports it
+		if err := s.Resume(tf.InfoHash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateDownloading {
+		t.Fatalf("resumed twice: %v, %v", e.State, e.Err)
+	}
+	s.Close()
+	f, err := loadSession(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := f.Torrents[0]; !e.NoSeed || e.SeedRatio != 2 {
+		t.Fatalf("limits lost: no-seed %v, ratio %v", e.NoSeed, e.SeedRatio)
+	}
+}
+
+// A magnet stopped between saving its metadata and creating its files has
+// no files to miss: it downloads.
+func TestNeverOpenedIsNotMissing(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	_, tf := diskTorrent(t, save, "a.bin", false)
+	if err := saveMetainfo(state, tf); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSession(state, sessionFile{Version: sessionVersion, Torrents: []entry{
+		{InfoHash: tf.InfoHash.String(), Source: "magnet:?xt=urn:btih:" + tf.InfoHash.String(), SaveDir: save}}}); err != nil {
+		t.Fatal(err)
+	}
+	s := stateSession(t, state)
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateDownloading {
+		t.Fatalf("restored: %v, %v", e.State, e.Err)
+	}
+}
+
+// Announce URLs can hold a private tracker's passkey: only this user may
+// read the files that keep them.
+func TestPasskeyFilesPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no permission bits")
+	}
+	state, save := filepath.Join(t.TempDir(), "state"), t.TempDir()
+	src, tf := diskTorrent(t, save, "a.bin", true)
+	s := stateSession(t, state)
+	if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{state, sessionPath(state), metainfoPath(state, tf.InfoHash)} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s is %v: other users can read it", p, fi.Mode())
+		}
+	}
+}
+
+// A complete no-seed torrent stopped before the scheduler saw its run end
+// is finished all the same.
+func TestNoSeedFinishedWhenStopped(t *testing.T) {
+	for _, how := range []string{"close", "pause"} {
+		state, save := t.TempDir(), t.TempDir()
+		src, tf := diskTorrent(t, save, "a.bin", true)
+		s, err := newSession(t.Context(), SessionConfig{StateDir: state}, hooks{manual: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save, NoSeed: true}); err != nil {
+			t.Fatal(err)
+		}
+		if how == "pause" {
+			if err := s.Pause(tf.InfoHash); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Close()
+		if f, _ := loadSession(state); !f.Torrents[0].Finished {
+			t.Errorf("%s: not saved as finished", how)
+		}
+	}
+}
+
+// Names that differ only in case are one file on Windows and macOS. A
+// link stands in for such a disk.
+func TestOverlapIgnoringCase(t *testing.T) {
+	save := t.TempDir()
+	a, _ := diskTorrent(t, save, "Movie.mkv", false)
+	b, _ := diskTorrent(t, save, "movie.mkv", false)
+	c, _ := diskTorrent(t, save, "MOVIE.mkv", false)
+	s := stateSession(t, t.TempDir())
+	if _, err := s.Add(t.Context(), a, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(save, "Movie.mkv"), filepath.Join(save, "movie.mkv")); err != nil {
+		t.Skip(err)
+	}
+	if _, err := s.Add(t.Context(), b, TorrentConfig{OutputDir: save}); err == nil {
+		t.Fatal("added a torrent writing to the same file")
+	}
+	if _, err := os.Stat(filepath.Join(save, "MOVIE.mkv")); err == nil {
+		t.Skip("this disk ignores case")
+	}
+	if _, err := s.Add(t.Context(), c, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatalf("a different file on this disk was refused: %v", err)
+	}
+}
+
+// Two paths to one folder are one folder: removing one torrent must not
+// delete what another serves through a link.
+func TestOverlapThroughSymlink(t *testing.T) {
+	root := t.TempDir()
+	real, link := filepath.Join(root, "real"), filepath.Join(root, "link")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip(err)
+	}
+	for _, dirs := range [][2]string{{real, link}, {link, real}, {filepath.Join(real, "new"), filepath.Join(link, "new")}} {
+		s := stateSession(t, t.TempDir())
+		a, _ := diskTorrent(t, real, "x.bin", false)
+		b, _ := diskTorrent(t, real, "x.bin", false)
+		if _, err := s.Add(t.Context(), a, TorrentConfig{OutputDir: dirs[0]}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Add(t.Context(), b, TorrentConfig{OutputDir: dirs[1]}); err == nil {
+			t.Fatalf("%v: two torrents share x.bin", dirs)
+		}
+		for _, e := range s.List() {
+			if err := s.Remove(e.ID, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// Once closed, a session's files may be another process's: whatever was
+// still waiting its turn changes nothing.
+func TestClosedSessionRefusesControls(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, tf := diskTorrent(t, save, "x.bin", true)
+	if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(sessionPath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{"Remove": s.Remove(tf.InfoHash, true), "Pause": s.Pause(tf.InfoHash), "Resume": s.Resume(tf.InfoHash)} {
+		if err == nil {
+			t.Errorf("%s worked on a closed session", name)
+		}
+	}
+	s.SetGlobalLimits(1000, 1000)
+	if after, _ := os.ReadFile(sessionPath(state)); string(after) != string(before) {
+		t.Errorf("session.json changed after Close:\n%s", after)
+	}
+	if _, err := os.Stat(filepath.Join(save, "x.bin")); err != nil {
+		t.Error(err)
+	}
+}
+
+// Metadata arriving just as its magnet is removed opens nothing.
+func TestRemoveFetchedMagnetLeavesNoFiles(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	fetched := make(chan struct{})
+	_, tf := diskTorrent(t, save, "x.bin", false)
+	s, err := newSession(t.Context(), SessionConfig{StateDir: state}, hooks{manual: true,
+		fetch: func(context.Context, magnet.Link, TorrentConfig) (*torrent.TorrentFile, error) {
+			defer close(fetched)
+			return tf, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if _, err := s.Add(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String()+"&tr="+deadTracker, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	<-fetched
+	if err := s.Remove(tf.InfoHash, false); err != nil {
+		t.Fatal(err)
+	}
+	if left := dirFiles(t, save); len(left) != 0 {
+		t.Fatalf("removing the magnet created %v", left)
+	}
+	if _, err := os.Stat(metainfoPath(state, tf.InfoHash)); err == nil {
+		t.Fatal("metainfo left behind")
+	}
+}
+
+// A magnet that turns out private, with no tracker, can find no peer: it
+// says so and holds no slot, after a restart too.
+func TestPrivateMagnetWithoutSources(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	_, tf := diskTorrent(t, save, "x.bin", false)
+	info := append(tf.Info[:len(tf.Info)-1:len(tf.Info)-1], "7:privatei1ee"...)
+	tf, err := torrent.ParseInfo(info)
+	if err != nil || !tf.Private {
+		t.Fatalf("private %v, %v", tf, err)
+	}
+	cfg := SessionConfig{StateDir: state, LSD: true}
+	h := hooks{manual: true, fetch: func(context.Context, magnet.Link, TorrentConfig) (*torrent.TorrentFile, error) { return tf, nil }}
+	s, err := newSession(t.Context(), cfg, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "magnet:?xt=urn:btih:" + tf.InfoHash.String()
+	it := &item{e: newEntry(tf.InfoHash, link, TorrentConfig{OutputDir: save}), id: tf.InfoHash, link: &magnet.Link{InfoHash: tf.InfoHash}}
+	if err := s.insert(it); err != nil {
+		t.Fatal(err)
+	}
+	s.reschedule()
+	<-it.fetch.done
+	s.reschedule()
+	if e := entryOf(t, s, tf.InfoHash); !errors.Is(e.Err, ErrNoSources) {
+		t.Fatalf("state %v, err %v; want ErrNoSources", e.State, e.Err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = newSession(t.Context(), cfg, h); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if e := entryOf(t, s, tf.InfoHash); !errors.Is(e.Err, ErrNoSources) {
+		t.Fatalf("after a restart: state %v, err %v; want ErrNoSources", e.State, e.Err)
+	}
+}
+
+// closeCounter counts a payload's closing.
+type closeCounter struct {
+	piece.Storage
+	open *atomic.Int64
+}
+
+func (c closeCounter) Close() error {
+	c.open.Add(-1)
+	return c.Storage.Close()
+}
+
+// countOpen counts the payloads held open from now on.
+func countOpen(t *testing.T) *atomic.Int64 {
+	open, old := new(atomic.Int64), openStorage
+	openStorage = func(dir string, tf *torrent.TorrentFile, resume, prealloc bool) (piece.Storage, error) {
+		s, err := old(dir, tf, resume, prealloc)
+		if err != nil {
+			return nil, err
+		}
+		open.Add(1)
+		return closeCounter{s, open}, nil
+	}
+	t.Cleanup(func() { openStorage = old })
+	return open
+}
+
+// Only running torrents hold their files open: the others' can be moved,
+// and a long queue does not use up file handles.
+func TestOnlyRunningHoldsFilesOpen(t *testing.T) {
+	open := countOpen(t)
+	save := t.TempDir()
+	s := testSession(t, SessionConfig{StateDir: t.TempDir(), MaxDownloads: 1})
+	a, tfa := diskTorrent(t, save, "a.bin", false)
+	b, tfb := diskTorrent(t, save, "b.bin", false)
+	c, tfc := diskTorrent(t, save, "c.bin", true)
+	for _, src := range []string{a, b} {
+		if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, "a alone open", func() bool { return open.Load() == 1 })
+	if e := entryOf(t, s, tfb.InfoHash); e.State != StateQueued {
+		t.Fatalf("b is %v", e.State)
+	}
+	for _, tf := range []*torrent.TorrentFile{tfb, tfa} {
+		if err := s.Pause(tf.InfoHash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := open.Load(); n != 0 {
+		t.Fatalf("%d payloads open with everything paused", n)
+	}
+	if _, err := s.Add(t.Context(), c, TorrentConfig{OutputDir: save, NoSeed: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "c finished", func() bool { return entryOf(t, s, tfc.InfoHash).State == StateFinished })
+	if n := open.Load(); n != 0 {
+		t.Fatalf("%d payloads open after finishing", n)
+	}
+}
+
+// Files deleted while paused are reported, not downloaded into thin air;
+// resuming once more downloads them again.
+func TestResumeAfterFilesDeleted(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	a := filepath.Join(save, "a.bin")
+	s := stateSession(t, state)
+	if err := s.Pause(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Resume(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "an error", func() bool { return entryOf(t, s, tf.InfoHash).State == StateError })
+	if e := entryOf(t, s, tf.InfoHash); !strings.Contains(e.Err.Error(), "missing") {
+		t.Fatalf("err %v", e.Err)
+	}
+	if _, err := os.Stat(a); !os.IsNotExist(err) {
+		t.Fatalf("the file was created again (err %v)", err)
+	}
+	if err := s.Resume(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateDownloading || e.Stats.PiecesDone != 0 {
+		t.Fatalf("resumed: %v, %v, %d pieces", e.State, e.Err, e.Stats.PiecesDone)
+	}
+	if _, err := os.Stat(a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Data changed while a torrent was stopped is hashed before it is served.
+func TestChangeWhilePausedIsChecked(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	reads := countReads(t)
+	s := stateSession(t, state)
+	again := func() {
+		t.Helper()
+		if err := s.Pause(tf.InfoHash); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Resume(tf.InfoHash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	again()
+	time.Sleep(200 * time.Millisecond)
+	if n := reads("a.bin"); n != 0 || !complete(t, s, "a.bin") {
+		t.Fatalf("an untouched file was read %d times", n)
+	}
+	if err := s.Pause(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	corrupt(t, filepath.Join(save, "a.bin"))
+	if err := s.Resume(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the bad piece found", func() bool { return !complete(t, s, "a.bin") })
+}
+
+// Pad files (BEP 47) are never on disk: a file at such a path is someone
+// else's, and two torrents may name the same one.
+func TestPadFilesAreNotOurs(t *testing.T) {
+	save, s := t.TempDir(), stateSession(t, t.TempDir())
+	padded := func(name string) *torrent.TorrentFile {
+		tf, err := torrent.ParseInfo([]byte("d5:filesld6:lengthi1000e4:pathl1:" + name + "eed4:attr1:p6:lengthi24e4:pathl8:index.dbeee" +
+			"4:name4:Show12:piece lengthi1024e6:pieces20:" + strings.Repeat("x", 20) + "e"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tf
+	}
+	users := filepath.Join(save, "Show", "index.db")
+	if err := os.MkdirAll(filepath.Dir(users), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(users, []byte("user data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if _, err := s.AddTorrent(t.Context(), padded(name), TorrentConfig{OutputDir: save}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := s.Remove(padded(name).InfoHash, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left := dirNames(t, filepath.Join(save, "Show")); !slices.Equal(left, []string{"index.db"}) {
+		t.Fatalf("left %v, want only the user's file", left)
+	}
+}
+
+// A magnet nobody could serve gives its slot up and is tried again later.
+func TestMagnetFetchRetried(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	save, tries := t.TempDir(), 0
+	_, tf := diskTorrent(t, save, "x.bin", false)
+	s, err := newSession(t.Context(), SessionConfig{MaxDownloads: 1}, hooks{manual: true, now: func() time.Time { return time.Unix(0, clock.Load()) },
+		fetch: func(context.Context, magnet.Link, TorrentConfig) (*torrent.TorrentFile, error) {
+			if tries++; tries == 1 {
+				return nil, fmt.Errorf("%w within 10m", metadata.ErrNoPeer)
+			}
+			return tf, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if _, err := s.Add(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String()+"&tr="+deadTracker, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	fetched := func() {
+		t.Helper()
+		waitUntil(t, "a fetch taken in", func() bool { s.reschedule(); return entryOf(t, s, tf.InfoHash).State != StateFetching })
+	}
+	fetched()
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateError || !e.Retrying || !strings.Contains(e.Err.Error(), "again") {
+		t.Fatalf("%v, retrying %v, %v; want an error that says it is tried again", e.State, e.Retrying, e.Err)
+	}
+	clock.Add(int64(fetchRetry - time.Second))
+	s.reschedule()
+	if tries != 1 {
+		t.Fatal("tried again too soon")
+	}
+	clock.Add(int64(2 * time.Second))
+	s.reschedule()
+	fetched()
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateDownloading || e.Retrying || tries != 2 {
+		t.Fatalf("%v, %v after %d tries", e.State, e.Err, tries)
+	}
+}
+
+// Only a torrent about to run needs its files: a finished one that was
+// moved away stays finished at every start, and one paused is not hashed.
+func TestStartupLeavesIdleTorrentsAlone(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcA, a := diskTorrent(t, save, "a.bin", true)
+	srcB, b := diskTorrent(t, save, "b.bin", true)
+	if _, err := s.Add(t.Context(), srcA, TorrentConfig{OutputDir: save, NoSeed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), srcB, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "a finished", func() bool { return entryOf(t, s, a.InfoHash).State == StateFinished })
+	if err := s.Pause(b.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	fileA, fileB := filepath.Join(save, "a.bin"), filepath.Join(save, "b.bin")
+	os.Remove(fileA)
+	corrupt(t, fileB)
+	if err := os.Chtimes(fileB, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	reads := countReads(t)
+	s = stateSession(t, state)
+	if e := entryOf(t, s, a.InfoHash); e.State != StateFinished || e.Err != nil || e.Stats.PiecesDone != 1 {
+		t.Fatalf("finished and moved: %v, %v", e.State, e.Err)
+	}
+	if e := entryOf(t, s, b.InfoHash); e.State != StatePaused || reads("b.bin") != 0 {
+		t.Fatalf("paused: %v after %d reads", e.State, reads("b.bin"))
+	}
+	if err := s.Resume(a.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, s, a.InfoHash); !errors.Is(e.Err, errMissing) {
+		t.Fatalf("first resume: %v, %v; want the missing file named", e.State, e.Err)
+	}
+	if _, err := os.Stat(fileA); !os.IsNotExist(err) {
+		t.Fatal("the first resume created the file again")
+	}
+	if err := s.Resume(b.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "b's change found", func() bool {
+		e := entryOf(t, s, b.InfoHash)
+		return e.State == StateDownloading && !complete(t, s, "b.bin")
+	})
+}
+
+// With its state file gone too, what is at a torrent's path may be the
+// user's: a run writes over nothing that does not match.
+func TestLostStateSparesForeignFile(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	tf := completeSession(t, state, save, "a.bin")["a.bin"]
+	a := filepath.Join(save, "a.bin")
+	os.Remove(piece.StateFilePath(save, tf.Name, tf.InfoHash))
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "its own data accepted", func() bool { return entryOf(t, s, tf.InfoHash).State == StateSeeding })
+	s.Close()
+	os.Remove(piece.StateFilePath(save, tf.Name, tf.InfoHash))
+	corrupt(t, a)
+	want, _ := os.ReadFile(a)
+	s = stateSession(t, state)
+	waitUntil(t, "an error", func() bool { return entryOf(t, s, tf.InfoHash).State == StateError })
+	if got, _ := os.ReadFile(a); !bytes.Equal(got, want) {
+		t.Fatal("the file was changed")
+	}
+}
+
+// The peers a magnet names stay known when its cached metadata made
+// fetching needless.
+func TestCachedMagnetKeepsPeers(t *testing.T) {
+	save := t.TempDir()
+	src, tf := diskTorrent(t, save, "a.bin", false)
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(save, tf.InfoHash.String()+".torrent"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := stateSession(t, t.TempDir())
+	if _, err := s.Add(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String()+"&x.pe=127.0.0.1:1", TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recheck(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.get(tf.InfoHash).cfg.Peers; len(got) != 1 {
+		t.Fatalf("peers after a recheck: %v", got)
+	}
+}
+
+// Metadata that could not be saved when it arrived is saved by the resume
+// that runs the torrent.
+func TestResumeSavesMetainfo(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	_, tf := diskTorrent(t, save, "a.bin", false)
+	s := stateSession(t, state)
+	blocker := metainfoPath(state, tf.InfoHash) // a folder there fails the write
+	if err := os.MkdirAll(filepath.Join(blocker, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addMagnetOf(t, s, tf, save)
+	if err := s.Resume(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, s, tf.InfoHash); e.State != StateError {
+		t.Fatalf("resumed while it still cannot be saved: %v", e.State)
+	}
+	os.RemoveAll(blocker)
+	if err := s.Resume(tf.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadMetainfo(state, tf.InfoHash); err != nil {
+		t.Fatalf("metadata not saved: %v", err)
+	}
+}
+
+// RunNow needs no slot, and is not kept: the torrent queues again after a
+// restart.
+func TestRunNow(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state, MaxDownloads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []ID
+	for _, n := range []string{"a.bin", "b.bin"} {
+		src, tf := diskTorrent(t, save, n, false)
+		if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save}); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tf.InfoHash)
+	}
+	if st := entryOf(t, s, ids[1]).State; st != StateQueued {
+		t.Fatalf("second torrent: %v", st)
+	}
+	if err := s.RunNow(ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := entryOf(t, s, ids[0]).State, entryOf(t, s, ids[1]).State; a != StateDownloading || b != StateDownloading {
+		t.Fatalf("after RunNow: %v, %v", a, b)
+	}
+	s.Close()
+	s = testSession(t, SessionConfig{StateDir: state, MaxDownloads: 1})
+	if st := entryOf(t, s, ids[1]).State; st != StateQueued {
+		t.Fatalf("after a restart: %v", st)
+	}
+}
+
+// New seed limits apply to a torrent already there, finished or seeding.
+func TestSetSeedLimits(t *testing.T) {
+	save := t.TempDir()
+	src, tf := diskTorrent(t, save, "a.bin", true)
+	s := stateSession(t, t.TempDir())
+	if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save, NoSeed: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "finished", func() bool { return entryOf(t, s, tf.InfoHash).State == StateFinished })
+	if err := s.SetSeedLimits(tf.InfoHash, 2, time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "seeding on", func() bool { return entryOf(t, s, tf.InfoHash).State == StateSeeding })
+	if e := s.items[0].e; e.SeedRatio != 2 || e.SeedTime != time.Hour || e.NoSeed {
+		t.Fatalf("limits not kept: %+v", e)
+	}
+	if err := s.SetSeedLimits(tf.InfoHash, 0, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if st := entryOf(t, s, tf.InfoHash).State; st != StateFinished {
+		t.Fatalf("no-seed on a seeding torrent: %v", st)
+	}
+}
+
+type slowStorage struct{ piece.Storage }
+
+func (s slowStorage) ReadAt(p []byte, off int64) (int, error) {
+	time.Sleep(100 * time.Millisecond)
+	return s.Storage.ReadAt(p, off)
+}
+
+// Stopping a check does not finish a no-seed torrent: until it is done,
+// having every piece is only what the state file says.
+func TestNoSeedDuringCheckIsNotFinished(t *testing.T) {
+	state, save := t.TempDir(), t.TempDir()
+	var names []string
+	for i := range 60 { // several pieces: one alone is checked before the stop is seen
+		names = append(names, fmt.Sprintf("f%02d", i))
+	}
+	src, tf := diskTorrent(t, save, "show", true, names...)
+	s, err := NewSession(t.Context(), SessionConfig{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), src, TorrentConfig{OutputDir: save}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	f := filepath.Join(save, "show", "f00")
+	corrupt(t, f)
+	if err := os.Chtimes(f, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	old := openStorage
+	openStorage = func(dir string, tf *torrent.TorrentFile, resume, prealloc bool) (piece.Storage, error) {
+		st, err := old(dir, tf, resume, prealloc)
+		return slowStorage{st}, err
+	}
+	t.Cleanup(func() { openStorage = old })
+	s = stateSession(t, state)
+	if st := entryOf(t, s, tf.InfoHash).State; st != StateChecking {
+		t.Fatalf("restored: %v", st)
+	}
+	if err := s.SetSeedLimits(tf.InfoHash, 0, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if e := entryOf(t, checked(t, s), tf.InfoHash); e.State != StateDownloading || e.Stats.PiecesDone != e.Stats.PiecesTotal-1 {
+		t.Fatalf("with a damaged piece: %v, %d of %d pieces", e.State, e.Stats.PiecesDone, e.Stats.PiecesTotal)
 	}
 }

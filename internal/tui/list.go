@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/itxkarthik/swarmrail/internal/client"
+	"github.com/itxkarthik/swarmrail/internal/piece"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
 
@@ -50,7 +52,14 @@ const (
 // goroutine: an Add checks data on disk, and the others wait behind it.
 type doneMsg struct{ err error }
 
+// limitsMsg is a doneMsg for a detail view's speed limits.
+type limitsMsg struct {
+	src *torrentSource
+	err error
+}
+
 type addedMsg struct {
+	src string
 	id  client.ID
 	err error
 }
@@ -97,8 +106,9 @@ type App struct {
 	entries       []client.Entry
 	rates         map[client.ID]*rates
 	table         table.Model
-	cols          []int  // which of allColumns show, for the width
-	input         string // the add box
+	cols          []int    // which of allColumns show, for the width
+	input         string   // the add box
+	adding        []string // sources whose Add is under way
 	help          help.Model
 	confirm       client.ID
 	detail        Model
@@ -189,7 +199,16 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.refresh(a.selected())
 		return a, nil
+	case limitsMsg:
+		msg.src.sending = false
+		if msg.err != nil {
+			a.say("Error: " + msg.err.Error())
+		}
+		return a, msg.src.send()
 	case addedMsg:
+		if i := slices.Index(a.adding, msg.src); i >= 0 {
+			a.adding = slices.Delete(slices.Clone(a.adding), i, i+1)
+		}
 		switch {
 		case errors.Is(msg.err, client.ErrExists):
 			a.say("Already in the session")
@@ -233,9 +252,10 @@ func (a App) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if src == "" {
 				return a, nil
 			}
-			a.say("Adding " + src + ": checking any data already on disk...")
+			a.adding = append(slices.Clone(a.adding), src)
+			a.status = "" // shows it at once
 			s, ctx, cfg := a.s, a.ctx, a.defaults
-			return a, func() tea.Msg { id, err := s.Add(ctx, src, cfg); return addedMsg{id, err} }
+			return a, func() tea.Msg { id, err := s.Add(ctx, src, cfg); return addedMsg{src, id, err} }
 		}
 		if msg.String() == "backspace" {
 			if r := []rune(a.input); len(r) > 0 {
@@ -262,7 +282,7 @@ func (a App) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		d, cmd := a.detail.Update(msg)
 		a.detail = d.(Model)
-		return a, cmd
+		return a, tea.Batch(cmd, a.src.send())
 	}
 
 	e, ok := a.current()
@@ -287,7 +307,7 @@ func (a App) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case !ok:
 	case key.Matches(msg, listKeys.Pause):
-		if e.State == client.StatePaused || e.State == client.StateError {
+		if e.State == client.StatePaused || e.State == client.StateError || e.State == client.StateFinished {
 			return a, a.call(func() error { return a.s.Resume(e.ID) })
 		}
 		return a, a.call(func() error { return a.s.Pause(e.ID) })
@@ -307,6 +327,9 @@ func (a App) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mode, a.confirm = modeConfirm, e.ID
 		return a, nil
 	case key.Matches(msg, listKeys.Open):
+		if e.Stats == nil && e.Err != nil { // never opened: the details are why
+			e.Stats = &client.Stats{Name: e.Name, State: e.State, Err: e.Err}
+		}
 		if e.Stats == nil {
 			a.say("No details yet: " + e.State.String())
 			return a, nil
@@ -332,6 +355,9 @@ func (a *App) refresh(focus client.ID) {
 	for i, e := range a.entries {
 		seen[e.ID] = true
 		if a.src != nil && e.ID == a.src.id {
+			if a.src.changed || a.src.sending { // the session does not have them yet
+				e.MaxDown, e.MaxUp = a.src.Limits()
+			}
 			a.src.e = e
 		}
 		if e.ID == focus {
@@ -342,19 +368,26 @@ func (a *App) refresh(focus client.ID) {
 			r = &rates{}
 			a.rates[e.ID] = r
 		}
-		done := "—"
+		done, peers := "—", "—"
 		if e.Stats != nil {
 			r.down = append(r.down, transferSample{now, e.Stats.Transferred})
 			r.up = append(r.up, transferSample{now, e.Stats.Uploaded})
 			r.down, r.downRate = rollingRate(r.down, now, 3*time.Second)
 			r.up, r.upRate = rollingRate(r.up, now, 3*time.Second)
 			done = fmt.Sprintf("%.0f%%", percent(e.Stats)*100)
+			n := 0
+			for _, s := range e.Stats.Sources {
+				if s.Kind == piece.SourcePeer {
+					n++
+				}
+			}
+			peers = fmt.Sprint(n)
 		}
 		state := e.State.String()
 		if e.Force {
 			state += " (forced)"
 		}
-		cells := []string{fmt.Sprint(e.Position + 1), torrent.Printable(e.Name), state, done, formatSpeed(r.downRate), formatSpeed(r.upRate)}
+		cells := []string{fmt.Sprint(e.Position + 1), torrent.Printable(e.Name), state, done, peers, formatSpeed(r.downRate), formatSpeed(r.upRate)}
 		row := make(table.Row, len(a.cols))
 		for i, c := range a.cols {
 			row[i] = cells[c]
@@ -371,11 +404,11 @@ func (a *App) refresh(focus client.ID) {
 }
 
 var allColumns = []table.Column{{Title: "#", Width: 3}, {Title: "Name"}, {Title: "State", Width: 20}, {Title: "Done", Width: 5},
-	{Title: "↓", Width: 10}, {Title: "↑", Width: 10}}
+	{Title: "Peers", Width: 5}, {Title: "↓", Width: 10}, {Title: "↑", Width: 10}}
 
 // resize fits the columns to the width: the name takes what the others
-// leave, and narrow terminals drop the speeds, then the number and
-// progress. refresh fills the rows again.
+// leave, and narrow terminals drop the peers, then the speeds, then the
+// number and progress. refresh fills the rows again.
 func (a *App) resize() {
 	inner := max(20, a.width-2)
 	if !a.bare() {
@@ -386,8 +419,10 @@ func (a *App) resize() {
 		a.cols = []int{1, 2}
 	case inner < 80:
 		a.cols = []int{0, 1, 2, 3}
+	case inner < 90:
+		a.cols = []int{0, 1, 2, 3, 5, 6}
 	default:
-		a.cols = []int{0, 1, 2, 3, 4, 5}
+		a.cols = []int{0, 1, 2, 3, 4, 5, 6}
 	}
 	cols := make([]table.Column, len(a.cols))
 	used := 2 * len(cols) // cell padding
@@ -434,9 +469,17 @@ func (a App) View() tea.View {
 		case modeAdd:
 			b.WriteString("Add (magnet link or .torrent path, enter adds, esc cancels): " + torrent.Printable(a.input) + "█")
 		case modeConfirm:
-			b.WriteString(ErrorStyle.Render("Remove it? k keep the data · d delete the data · esc cancel"))
+			b.WriteString(ErrorStyle.Render(a.removePrompt()))
 		default:
-			b.WriteString(a.status)
+			e, _ := a.current()
+			switch {
+			case a.status != "":
+				b.WriteString(a.status)
+			case len(a.adding) > 0:
+				b.WriteString(a.fit("Adding ", client.SourceName(a.adding[0]), ": checking any data already on disk..."))
+			case e.Err != nil:
+				b.WriteString(ErrorStyle.Render(a.fit("Error: ", torrent.Printable(e.Err.Error()), "")))
+			}
 		}
 		b.WriteString("\n" + a.help.View(listKeys))
 		content = frame(a.width, a.bare(), b.String())
@@ -445,6 +488,24 @@ func (a App) View() tea.View {
 	v.AltScreen = true
 	v.WindowTitle = fmt.Sprintf("SwarmRail · %d torrents", len(a.entries))
 	return v
+}
+
+// removePrompt names the torrent, cut to leave room for the choices.
+func (a App) removePrompt() string {
+	const choices = "? k keep the data · d delete the data · esc cancel"
+	name := "it"
+	for _, e := range a.entries {
+		if e.ID == a.confirm {
+			name = torrent.Printable(e.Name)
+		}
+	}
+	return a.fit("Remove ", name, choices)
+}
+
+// fit is a line with name cut so that the rest of it fits.
+func (a App) fit(before, name, after string) string {
+	room := a.table.Width() - lipgloss.Width(before+after)
+	return before + lipgloss.NewStyle().Inline(true).MaxWidth(max(8, room)).Render(name) + after
 }
 
 // totals is the top line: torrent counts, slot use, speeds and limits.
@@ -485,6 +546,9 @@ type torrentSource struct {
 	id   client.ID
 	e    client.Entry  // as the list last read it
 	last *client.Stats // shown once the torrent is gone or not open
+
+	changed bool // e has speed limits still to send
+	sending bool // a send is under way
 }
 
 // Stats are the torrent's, with the state the session gives it: a paused
@@ -497,6 +561,10 @@ func (t *torrentSource) Stats() *client.Stats {
 			cp.Err = t.e.Err
 		}
 		t.last = &cp
+	} else if t.last != nil { // never opened, or gone
+		cp := *t.last
+		cp.State, cp.Err = t.e.State, t.e.Err
+		t.last = &cp
 	}
 	return t.last
 }
@@ -505,17 +573,30 @@ func (t *torrentSource) Reannounce() (time.Duration, bool) { return t.s.Reannoun
 
 func (t *torrentSource) Limits() (down, up int64) { return t.e.MaxDown, t.e.MaxUp }
 
-// shortcut: waits while an Add checks data on disk, as every session
-// control does; move it off the UI goroutine if that shows.
+// SetLimits leaves them for App to send.
 func (t *torrentSource) SetLimits(down, up int64) {
-	t.e.MaxDown, t.e.MaxUp = down, up // until the next refresh reads them back
-	_ = t.s.SetLimits(t.id, down, up)
+	t.e.MaxDown, t.e.MaxUp, t.changed = down, up, true
 }
 
-// Run shows the torrent list until the user quits; cancel is called on
-// quit.
-func Run(s Session, defaults client.TorrentConfig, cancel context.CancelFunc) error {
-	_, err := tea.NewProgram(NewApp(s, defaults, cancel)).Run()
+// send gives the session changed limits, off the UI goroutine: the call
+// waits for a check of data on disk, as every session control does. One at
+// a time, so the last change wins.
+func (t *torrentSource) send() tea.Cmd {
+	if !t.changed || t.sending {
+		return nil
+	}
+	t.changed, t.sending = false, true
+	down, up := t.Limits()
+	return func() tea.Msg { return limitsMsg{t, t.s.SetLimits(t.id, down, up)} }
+}
+
+// Run shows the torrent list until the user quits or a signal ends it;
+// cancel is called either way, and any Add under way is stopped.
+func Run(s Session, defaults client.TorrentConfig, cancel context.CancelFunc, opts ...tea.ProgramOption) error {
+	a := NewApp(s, defaults, cancel)
+	defer cancel()
+	defer a.stop()
+	_, err := tea.NewProgram(a, opts...).Run()
 	return err
 }
 

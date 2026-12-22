@@ -41,12 +41,14 @@ func payloadFiles(outputPath string, tf *torrent.TorrentFile) []payloadFile {
 	return files
 }
 
-// PayloadPaths are the paths of tf's payload files under outputPath, pad
-// files included.
+// PayloadPaths are the paths of tf's payload files under outputPath,
+// without pad files: those are never on disk, so a file there is not ours.
 func PayloadPaths(outputPath string, tf *torrent.TorrentFile) []string {
 	var out []string
 	for _, f := range payloadFiles(outputPath, tf) {
-		out = append(out, f.path)
+		if !f.pad {
+			out = append(out, f.path)
+		}
 	}
 	return out
 }
@@ -62,9 +64,9 @@ func RemovePayload(outputPath string, tf *torrent.TorrentFile) error {
 		}
 	}
 	base, dirs := filepath.Join(outputPath, tf.Name), map[string]bool{}
-	for _, f := range payloadFiles(outputPath, tf) {
-		rm(f.path)
-		for d := filepath.Dir(f.path); len(tf.Files) > 0 && strings.HasPrefix(d, base); d = filepath.Dir(d) {
+	for _, p := range PayloadPaths(outputPath, tf) {
+		rm(p)
+		for d := filepath.Dir(p); len(tf.Files) > 0 && strings.HasPrefix(d, base); d = filepath.Dir(d) {
 			dirs[d] = true // the payload's own folders: base and below
 		}
 	}
@@ -194,11 +196,12 @@ func OpenFileStorage(outputPath string, tf *torrent.TorrentFile, resume, preallo
 		var sizeErr error
 		// A file already its full size is left alone: sizing it again would
 		// change its mtime, which fast resume reads as the data changing.
-		sized := false
+		sized, reserve := false, preallocate
 		if fi, err := f.Stat(); err == nil && resume {
 			sized = fi.Size() == t.length
+			reserve = preallocate && (!sized || sparse(fi))
 		}
-		if preallocate && !sized {
+		if reserve {
 			sizeErr = preallocateFile(f, t.length)
 		}
 		if sizeErr == nil && resume && !sized {
@@ -262,7 +265,6 @@ func (pw *FileStorage) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-// Close closes all open files and returns the first error.
 // Sync flushes every payload file to disk.
 func (pw *FileStorage) Sync() error {
 	var errs []error
@@ -274,6 +276,7 @@ func (pw *FileStorage) Sync() error {
 	return errors.Join(errs...)
 }
 
+// Close closes all open files and returns the first error.
 func (pw *FileStorage) Close() error {
 	var firstErr error
 	for _, f := range pw.files {

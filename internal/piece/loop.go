@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
@@ -122,6 +123,8 @@ type loop struct {
 	wsResults chan wsResult
 	stop      chan struct{} // closed when run returns
 	storing   sync.WaitGroup
+	saving    atomic.Bool // a save is under way
+	saves     sync.WaitGroup
 	hashSlots chan struct{} // one per CPU: bounds concurrent hash+write (#33)
 
 	peers     map[*peer.PeerConnection]*loopPeer
@@ -197,6 +200,7 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 		close(l.stop) // releases readers and storage goroutines
 		workers.Wait()
 		l.storing.Wait()
+		l.saves.Wait()
 	}()
 
 	l.verified = CountCompleted(l.m.Completed())
@@ -214,13 +218,10 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 	complete := func() bool { // true: return now
 		l.completed = true
 		stopWebseeds() // nothing left to fetch
-		if l.verified != l.lastSave {
-			l.m.saveResume(l.disk)
-			l.lastSave = l.verified
-		}
 		if onComplete == nil {
-			return true
+			return true // and Run saves
 		}
+		l.save()
 		for _, lp := range l.peers {
 			l.dropIfSeed(lp)
 		}
@@ -262,10 +263,7 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 		case now := <-chokeTick.C:
 			l.chokeRound(now)
 		case <-saveTick.C:
-			if l.verified != l.lastSave {
-				l.m.saveResume(l.disk)
-				l.lastSave = l.verified
-			}
+			l.save()
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -499,6 +497,19 @@ func (l *loop) refill() {
 	}
 }
 
+// save saves progress since the last save, off the loop: flushing can take
+// seconds on a slow disk. While one save runs, the next waits for the timer.
+func (l *loop) save() {
+	if l.verified == l.lastSave || !l.saving.CompareAndSwap(false, true) {
+		return
+	}
+	l.lastSave = l.verified
+	l.saves.Go(func() {
+		defer l.saving.Store(false)
+		l.m.saveResume(l.disk)
+	})
+}
+
 // store hashes and writes a finished piece off the loop, on at most
 // GOMAXPROCS goroutines at once; maxStoring bounds how many wait. Block
 // hashes are added when the piece fails, or verifies with suspects to judge.
@@ -528,6 +539,9 @@ func (l *loop) store(i int, buf []byte) {
 		select {
 		case l.stored <- d:
 		case <-l.stop:
+			if d.ok && d.err == nil { // it is on disk: the last save must say so
+				l.m.markCompleted(uint32(i))
+			}
 		}
 	})
 }
