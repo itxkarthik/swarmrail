@@ -474,3 +474,150 @@ func TestPieceDuringSyncNotSaved(t *testing.T) {
 		t.Fatalf("saved %v, %v; want [true false]", st, err)
 	}
 }
+
+// Pad files are never on disk: they do not stop a fast resume.
+func TestStampsSkipPadFiles(t *testing.T) {
+	dir := t.TempDir()
+	tf := &torrent.TorrentFile{Name: "d", Length: 8, PieceLength: 4, PieceHashes: make([][20]byte, 2), Files: []torrent.FileEntry{
+		{Path: []string{"a"}, Length: 3}, {Path: []string{".pad", "1"}, Length: 1, Pad: true}, {Path: []string{"b"}, Length: 4}}}
+	store, err := OpenFileStorage(dir, tf, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if got := Stamps(dir, tf); len(got) != 2 || got[0].Size != 3 || got[1].Size != 4 {
+		t.Fatalf("stamps %+v, want a's and b's", got)
+	}
+}
+
+// A save stamps anew only the files its new pieces were written to: a file
+// changed by another program keeps its old stamp, and so is checked.
+func TestSaveStampsOnlyWrittenFiles(t *testing.T) {
+	dir := t.TempDir()
+	tf := &torrent.TorrentFile{Name: "d", Length: 8, PieceLength: 4, PieceHashes: make([][20]byte, 2), Files: []torrent.FileEntry{
+		{Path: []string{"a"}, Length: 4}, {Path: []string{"b"}, Length: 4}}}
+	store, err := OpenFileStorage(dir, tf, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	m := NewManager(tf, nil)
+	m.SetCompleted([]bool{true, false})
+	m.SetResumePath(StateFilePath(dir, tf.Name, tf.InfoHash))
+	m.SetStamps(Stamps(dir, tf))
+	touch := func(name string) {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(dir, "d", name), time.Now(), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch("b") // our write of piece 1
+	m.SetCompleted([]bool{true, true})
+	m.saveResume(store)
+	if got, ok := LoadFastResume(dir, tf); !ok || !got[1] {
+		t.Fatalf("after our own write: %v %v", got, ok)
+	}
+	touch("a") // another program
+	m.saveResume(store)
+	if _, ok := LoadFastResume(dir, tf); ok {
+		t.Fatal("trusted a file another program changed")
+	}
+}
+
+// slowSync is a storage whose flush lasts until release closes.
+type slowSync struct {
+	*MemStorage
+	syncing chan struct{}
+	release chan struct{}
+}
+
+func (s *slowSync) Sync() error {
+	select {
+	case s.syncing <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return nil
+}
+
+// A slow disk's flush does not hold up the download.
+func TestDownloadGoesOnDuringSave(t *testing.T) {
+	tf, payload := oneBlockPieces(8)
+	m := NewManager(tf, nil)
+	m.SetResumePath(filepath.Join(t.TempDir(), "s.gtstate"))
+	m.saveEvery = 10 * time.Millisecond
+	store := &slowSync{NewMemStorage(tf.Length), make(chan struct{}, 1), make(chan struct{})}
+	pc, sp := newScriptedPeer(t, tf)
+	sp.send(&peer.Message{ID: peer.MsgBitfield, Payload: peer.BuildBitfieldBytes(slices.Repeat([]bool{true}, 8))})
+	sp.send(&peer.Message{ID: peer.MsgUnchoke})
+	m.AddPeers([]*peer.PeerConnection{pc})
+	done := make(chan error, 1)
+	go func() { done <- m.Run(t.Context(), store, nil) }()
+	answer := func(n int) {
+		for range n {
+			w, ok := sp.nextRequest(2 * time.Second)
+			if !ok {
+				return
+			}
+			off := w.Index * blockSize
+			sp.send(peer.BuildPiece(uint32(w.Index), uint32(w.Begin), payload[off:off+w.Length]))
+		}
+	}
+	answer(1)
+	<-store.syncing // the timer's save is flushing
+	answer(6)
+	ok := false
+	for deadline := time.Now().Add(2 * time.Second); !ok && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		ok = CountCompleted(m.Completed()) == 7
+	}
+	close(store.release)
+	answer(1)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("no piece completed while the disk was flushing")
+	}
+}
+
+// A name that is not UTF-8 resumes as fast as any other.
+func TestFastResumeRawName(t *testing.T) {
+	dir := t.TempDir()
+	tf := resumeTestTorrent("caf\xe9", []byte("abcd"))
+	if err := os.WriteFile(filepath.Join(dir, tf.Name), []byte("abcd"), 0o644); err != nil {
+		t.Skip(err) // a disk with UTF-8 names only
+	}
+	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true}, Stamps(dir, tf)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadFastResume(dir, tf); !ok {
+		t.Fatal("the file would be hashed again at every start")
+	}
+}
+
+// stopOnWrite ends the loop right after a piece reaches the disk.
+type stopOnWrite struct {
+	*MemStorage
+	stop chan struct{}
+}
+
+func (s stopOnWrite) WriteAt(p []byte, off int64) (int, error) {
+	defer close(s.stop)
+	return s.MemStorage.WriteAt(p, off)
+}
+
+// A piece written as the loop stops still counts: unrecorded, its file
+// would no longer match its stamp and cost a full check at the next start.
+func TestPieceWrittenAtStopCounts(t *testing.T) {
+	tf := resumeTestTorrent("payload.bin", []byte("abcd"), []byte("efgh"))
+	m := NewManager(tf, nil)
+	store := stopOnWrite{MemStorage: NewMemStorage(tf.Length)}
+	l := newLoop(m, nil)
+	store.stop = l.stop
+	l.disk = store
+	l.store(1, []byte("efgh"))
+	l.storing.Wait()
+	if got := m.Completed(); got[0] || !got[1] {
+		t.Fatalf("completed %v, want only piece 1", got)
+	}
+}

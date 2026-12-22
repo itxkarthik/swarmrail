@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/itxkarthik/swarmrail/internal/atomicfile"
 	"github.com/itxkarthik/swarmrail/internal/dht"
 	"github.com/itxkarthik/swarmrail/internal/magnet"
 	"github.com/itxkarthik/swarmrail/internal/metadata"
@@ -32,16 +31,18 @@ var magnetFetchTimeout time.Duration
 
 var errNoSources = errors.New("cannot fetch magnet metadata: no trackers or peers in the link, and the DHT is off")
 
-// CachePath is where OpenMagnet keeps a magnet's metadata as a .torrent.
+// CachePath is where earlier versions kept a magnet's metadata as a
+// .torrent; OpenMagnet still reads it. Sessions keep their own copy.
 func CachePath(dir string, ih torrent.InfoHash) string {
 	return filepath.Join(dir, ih.String()+".torrent")
 }
 
 // OpenMagnet returns the link's torrent: from the cached .torrent in
 // cfg.OutputDir if it is valid, else fetched from the link's peers,
-// trackers and sh's DHT, with sh's peer ID, and then cached. The link's
-// trackers and webseeds, where it has any, replace the cached ones. progress, if not nil, hears how many peers
-// have been tried; it may be called concurrently.
+// trackers and sh's DHT, with sh's peer ID, within sh's download limit.
+// The link's trackers and webseeds, where it has any, replace the cached
+// ones. progress, if not nil, hears how many peers have been tried; it may
+// be called concurrently.
 func OpenMagnet(ctx context.Context, link magnet.Link, cfg TorrentConfig, sh *Shared, progress func(tried int)) (*torrent.TorrentFile, error) {
 	dir := cfg.OutputDir
 	if dir == "" {
@@ -51,7 +52,6 @@ func OpenMagnet(ctx context.Context, link magnet.Link, cfg TorrentConfig, sh *Sh
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	path := CachePath(dir, link.InfoHash)
 	if tf := cachedMagnet(dir, link, log); tf != nil {
 		return tf, nil
 	}
@@ -67,9 +67,6 @@ func OpenMagnet(ctx context.Context, link magnet.Link, cfg TorrentConfig, sh *Sh
 		return nil, err // hashes right but invalid: nothing to download
 	}
 	applyLink(tf, link)
-	if err := writeCache(path, tf); err != nil {
-		log.Warn("could not cache the magnet's metadata", "path", path, "err", err)
-	}
 	return tf, nil
 }
 
@@ -138,6 +135,7 @@ func fetchMetadata(ctx context.Context, link magnet.Link, sh *Shared, progress f
 		},
 		Timeout:  magnetFetchTimeout,
 		Progress: progress,
+		Limit:    sh.Down,
 	})
 	stopAnn()
 	wg.Wait()
@@ -176,17 +174,4 @@ func applyLink(tf *torrent.TorrentFile, link magnet.Link) {
 	if len(link.WebSeeds) > 0 {
 		tf.URLList = link.WebSeeds
 	}
-}
-
-// writeCache writes tf to path atomically: a reader sees the old file or
-// the whole new one, and a failure leaves no temporary file behind.
-func writeCache(path string, tf *torrent.TorrentFile) error {
-	raw, err := torrent.MarshalMetainfo(tf)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return atomicfile.Write(path, raw, 0o644)
 }

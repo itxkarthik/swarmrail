@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -162,4 +163,51 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("accepted %+v", a)
 		}
 	})
+}
+
+// A torrent started after Run is announced when Wake says so, not at the
+// next interval, but never sooner than minGap after the last announce.
+func TestWakeAnnounces(t *testing.T) {
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	listenGroup = func(network string, _ *net.UDPAddr) (*net.UDPConn, error) {
+		return net.ListenUDP(network, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	}
+	groups = []group{{"udp4", probe.LocalAddr().String()}}
+	oldGap := minGap
+	minGap = 300 * time.Millisecond
+	t.Cleanup(func() { listenGroup, groups, minGap = listenMulticast, defaultGroups, oldGap })
+
+	var running atomic.Bool
+	wake, done := make(chan struct{}, 1), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		defer close(done)
+		Run(ctx, Config{Port: 1, Wake: wake, Peers: func([20]byte, []netip.AddrPort) {}, InfoHashes: func() [][20]byte {
+			if running.Load() {
+				return hs(ih)
+			}
+			return nil
+		}})
+	}()
+	defer func() { cancel(); <-done }()
+	read := func() time.Time {
+		t.Helper()
+		probe.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, _, err := probe.ReadFromUDP(make([]byte, 1500)); err != nil {
+			t.Fatalf("no announce after a wake: %v", err)
+		}
+		return time.Now()
+	}
+	time.Sleep(50 * time.Millisecond) // past the first, empty, round
+	running.Store(true)
+	wake <- struct{}{}
+	first := read()
+	wake <- struct{}{}
+	if gap := read().Sub(first); gap < minGap*9/10 {
+		t.Fatalf("announced again after %v, want at least %v", gap, minGap)
+	}
 }

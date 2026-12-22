@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +28,7 @@ type options struct {
 	tui                    bool
 	dht                    bool
 	utp                    bool
+	giveUpAfter            time.Duration
 	maxDownloads, maxSeeds int
 	cfg                    config
 	set                    map[string]bool // the flags given on the command line
@@ -82,7 +84,8 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	fs.BoolVar(&o.cfg.Preallocate, "preallocate", false, "reserve the full download size on disk before starting")
 	fs.Float64Var(&o.cfg.SeedRatio, "seed-ratio", 0, "stop seeding once uploaded reaches this multiple of the torrent size (0 = no limit)")
 	fs.DurationVar(&o.cfg.SeedTime, "seed-time", 0, "stop seeding after this long, e.g. 2h (0 = no limit)")
-	fs.BoolVar(&o.cfg.NoSeed, "no-seed", false, "do not seed this command's torrents, and exit once they are downloaded")
+	fs.BoolVar(&o.cfg.NoSeed, "no-seed", false, "do not seed this command's torrents, and exit once they are downloaded; without a torrent, exit once the session's are")
+	fs.DurationVar(&o.giveUpAfter, "give-up-after", 0, "with -no-seed, exit with an error if the downloads take longer than this, e.g. 2h, not counting the check of data already on disk (0 = no limit)")
 	fs.IntVar(&o.maxDownloads, "max-downloads", 3, "torrents downloading at once (0 = no limit)")
 	fs.IntVar(&o.maxSeeds, "max-seeds", 5, "torrents seeding at once (0 = no limit)")
 	noPortMap := fs.Bool("no-portmap", false, "do not open the listen port on the router (PCP, NAT-PMP, UPnP)")
@@ -121,6 +124,10 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 		return o, fmt.Errorf("-seed-ratio must not be negative, got %v", o.cfg.SeedRatio)
 	case o.cfg.SeedTime < 0:
 		return o, fmt.Errorf("-seed-time must not be negative, got %v", o.cfg.SeedTime)
+	case o.giveUpAfter < 0:
+		return o, fmt.Errorf("-give-up-after must not be negative, got %v", o.giveUpAfter)
+	case o.giveUpAfter > 0 && (!o.cfg.NoSeed || o.tui):
+		return o, errors.New("-give-up-after needs -no-seed, without -tui")
 	case o.maxDownloads < 0 || o.maxSeeds < 0:
 		return o, errors.New("-max-downloads and -max-seeds must not be negative")
 	}
@@ -137,6 +144,11 @@ func parseFlags(args []string, out io.Writer) (options, error) {
 	}
 	fs.Visit(func(f *flag.Flag) { o.set[f.Name] = true })
 	o.sources = fs.Args()
+	for _, src := range o.sources {
+		if strings.HasPrefix(src, "-") { // parsing stopped at the first torrent
+			return o, fmt.Errorf("%s comes after a torrent: put flags first (a file of that name is ./%s)", src, src)
+		}
+	}
 	return o, nil
 }
 
@@ -203,6 +215,16 @@ func defaultSaveDir(home string) string {
 // replace it.
 var userConfigDir = os.UserConfigDir
 
+// stateDir is the session's state directory, created if missing.
+func stateDir() (string, error) {
+	dir, err := userConfigDir()
+	if err != nil {
+		return "", err
+	}
+	dir = filepath.Join(dir, "swarmrail")
+	return dir, os.MkdirAll(dir, 0o700)
+}
+
 func run() (err error) {
 	o, err := parseFlags(os.Args[1:], os.Stderr)
 	if err != nil {
@@ -219,13 +241,14 @@ func run() (err error) {
 		}
 		o.cfg.Logger = slog.New(slog.NewTextHandler(w, nil))
 	}
-	dir, err := userConfigDir()
+	dir, err := stateDir()
 	if err != nil {
-		return fmt.Errorf("finding the state directory: %w", err)
+		fmt.Fprintf(os.Stderr, "Warning: this session will not be kept: %s\n", torrent.Printable(err.Error()))
+		dir = ""
 	}
 	ctx, cancel := context.WithCancel(ctx) // the TUI's quit
 	defer cancel()
-	s, err := client.NewSession(ctx, client.SessionConfig{StateDir: filepath.Join(dir, "swarmrail"), Merge: o.merge,
+	s, err := client.NewSession(ctx, client.SessionConfig{StateDir: dir, Merge: o.merge,
 		PortMapKey: o.cfg.PortMapKey, Logger: o.cfg.Logger})
 	if err != nil {
 		return err
@@ -234,40 +257,89 @@ func run() (err error) {
 	defaults := client.TorrentConfig{OutputDir: s.Settings().SaveDir, Preallocate: o.cfg.Preallocate,
 		SeedRatio: o.cfg.SeedRatio, SeedTime: o.cfg.SeedTime, NoSeed: o.cfg.NoSeed}
 	var own []client.ID
+	var failed []error
 	for _, src := range o.sources {
-		fmt.Fprintf(os.Stderr, "Adding %s: checking any data already on disk (Ctrl-C stops)...\n", torrent.Printable(src))
+		fmt.Fprintf(os.Stderr, "Adding %s: checking any data already on disk (Ctrl-C stops)...\n", client.SourceName(src))
 		id, err := s.Add(ctx, src, defaults)
 		switch {
 		case errors.Is(err, client.ErrExists):
-			fmt.Fprintf(os.Stderr, "%s is already in the session\n", torrent.Printable(src))
+			fmt.Fprintf(os.Stderr, "%s is already in the session\n", client.SourceName(src))
+			if err := o.applyToExisting(s, id); err != nil {
+				return err
+			}
 		case err != nil && ctx.Err() != nil: // Ctrl-C during the check: a clean stop
-			return nil
+			return errors.Join(failed...)
 		case err != nil:
-			return fmt.Errorf("%s: %w", src, err)
+			failed = append(failed, fmt.Errorf("%s: %w", client.SourceName(src), err))
+			continue
 		}
 		own = append(own, id)
+		if o.cfg.NoSeed { // the command ends with these: they do not wait behind older ones
+			if err := s.RunNow(id); err != nil {
+				return err
+			}
+		}
+	}
+	if len(failed) > 0 {
+		if !o.tui && len(s.List()) == 0 {
+			return errors.Join(failed...) // nothing to run
+		}
+		for _, err := range failed {
+			printError(os.Stderr, err)
+		}
+		defer func() { err = errors.Join(append(failed, err)...) }()
 	}
 	if o.tui {
 		return tui.Run(s, defaults, cancel)
 	}
+	if len(o.sources) == 0 {
+		own = unfinished(s.List())
+	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	if o.giveUpAfter > 0 {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeoutCause(ctx, o.giveUpAfter, fmt.Errorf("%w after %v; run it again to go on", errGaveUp, o.giveUpAfter))
+		defer stop()
+	}
 	return watch(ctx, s, own, o.cfg.NoSeed, os.Stderr, tty, tick.C)
+}
+
+var errGaveUp = errors.New("downloads unfinished: gave up")
+
+// applyToExisting gives torrent id, added earlier, this command's seed
+// flags, if any were typed, and says which flags cannot apply.
+func (o options) applyToExisting(s *client.Session, id client.ID) error {
+	if o.set["output"] || o.set["preallocate"] {
+		fmt.Fprintln(os.Stderr, "It keeps its folder: --output and --preallocate only apply to torrents being added")
+	}
+	if !o.set["seed-ratio"] && !o.set["seed-time"] && !o.set["no-seed"] {
+		return nil
+	}
+	return s.SetSeedLimits(id, o.cfg.SeedRatio, o.cfg.SeedTime, o.cfg.NoSeed)
 }
 
 // lister is what watch needs of a session.
 type lister interface{ List() []client.Entry }
 
-// watch reports the session until ctx ends, or with noSeed until every
-// torrent in own is past downloading; restored torrents do not hold it.
-// On a terminal it redraws one summary line; elsewhere (a log file, a
-// service) it writes a line per torrent state change.
+// watch reports the session until ctx ends (an error only if -give-up-after
+// ended it), or with noSeed until every torrent in own is past downloading;
+// others do not hold it. On a terminal it redraws one summary line, with a
+// line for each torrent an error stops or whose data is being checked;
+// elsewhere (a log file, a service) it writes a line per torrent state
+// change.
 func watch(ctx context.Context, s lister, own []client.ID, noSeed bool, out io.Writer, tty bool, tick <-chan time.Time) error {
 	states := map[client.ID]client.State{}
 	var prev []client.Entry
 	for {
 		list := s.List()
 		if tty {
+			telling := slices.DeleteFunc(slices.Clone(list), func(e client.Entry) bool {
+				return e.State != client.StateError && e.State != client.StateChecking
+			})
+			for _, line := range stateLines(telling, states) {
+				fmt.Fprint(out, "\r\x1b[K"+line+"\n")
+			}
 			fmt.Fprint(out, "\r"+summaryLine(list, prev, time.Second)+"\x1b[K")
 		} else {
 			for _, line := range stateLines(list, states) {
@@ -286,14 +358,38 @@ func watch(ctx context.Context, s lister, own []client.ID, noSeed bool, out io.W
 			if tty {
 				fmt.Fprintln(out)
 			}
+			if err := context.Cause(ctx); errors.Is(err, errGaveUp) {
+				if done, ownErr := pastDownloading(s.List(), own); done { // since the last tick
+					return ownErr
+				}
+				return err
+			}
 			return nil
 		case <-tick:
 		}
 	}
 }
 
+// hasData reports whether e has every piece, and not just by a saved state
+// still being checked.
+func hasData(e client.Entry) bool {
+	return e.State != client.StateChecking && e.Stats != nil && e.Stats.PiecesTotal > 0 && e.Stats.PiecesDone == e.Stats.PiecesTotal
+}
+
+// unfinished are the torrents of list still to download, in turn.
+func unfinished(list []client.Entry) []client.ID {
+	var out []client.ID
+	for _, e := range list {
+		if e.State != client.StatePaused && e.State != client.StateFinished && !hasData(e) {
+			out = append(out, e.ID)
+		}
+	}
+	return out
+}
+
 // pastDownloading reports whether every torrent in own has its data, has
-// finished or stopped with an error, and the first such error.
+// finished, is paused or stopped with an error for good, and the first such
+// error.
 func pastDownloading(list []client.Entry, own []client.ID) (bool, error) {
 	byID := map[client.ID]client.Entry{}
 	for _, e := range list {
@@ -304,11 +400,16 @@ func pastDownloading(list []client.Entry, own []client.ID) (bool, error) {
 		e, ok := byID[id]
 		switch {
 		case !ok, e.State == client.StateFinished:
-		case e.State == client.StateError:
+		case e.State == client.StateError && !e.Retrying:
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%s: %w", e.Name, e.Err)
 			}
-		case e.Stats == nil || e.Stats.PiecesTotal == 0 || e.Stats.PiecesDone < e.Stats.PiecesTotal:
+		case hasData(e):
+		case e.State == client.StatePaused: // it would wait for ever
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s is paused; resume it with p in the TUI (--tui)", e.Name)
+			}
+		default:
 			return false, nil
 		}
 	}
@@ -424,8 +525,10 @@ func report(w io.Writer, err error) int {
 	return 1
 }
 
-// printError writes err for the user. Errors can quote a torrent's name,
+// printError writes err for the user, joined errors one to a line. Errors can quote a torrent's name,
 // which is untrusted, so control characters are replaced.
 func printError(w io.Writer, err error) {
-	fmt.Fprintf(w, "Error: %s\n", torrent.Printable(err.Error()))
+	for line := range strings.Lines(err.Error()) {
+		fmt.Fprintf(w, "Error: %s\n", torrent.Printable(strings.TrimSuffix(line, "\n")))
+	}
 }

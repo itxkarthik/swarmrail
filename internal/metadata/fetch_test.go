@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/itxkarthik/swarmrail/internal/peer"
+	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"github.com/itxkarthik/swarmrail/internal/session"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
@@ -335,5 +336,26 @@ func TestClaimedSizeNotAllocatedUpFront(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
 		t.Fatalf("a 16 MiB claim allocated %d bytes before any piece arrived", grew)
+	}
+}
+
+// The dictionary is charged to the limit once, and never waits for it: with
+// several peers sending a copy each, waiting could outlast the whole fetch,
+// and charging every copy would stall other downloads as many times longer.
+func TestFetchChargesLimitWithoutWaiting(t *testing.T) {
+	ih := torrent.InfoHash(sha1.Sum(testInfo))
+	var fakes []*fakePeer
+	for range fetchWorkers {
+		fakes = append(fakes, startFake(t, ih, good))
+	}
+	cfg, _ := fetchConfig(ih, fakes...)
+	cfg.Limit = ratelimit.New(int64(len(testInfo) / 10)) // ten seconds a copy
+	cfg.Timeout = 3 * time.Second
+	info, err := Fetch(t.Context(), cfg)
+	if err != nil || !bytes.Equal(info, testInfo) {
+		t.Fatalf("Fetch = %d bytes, %v", len(info), err)
+	}
+	if d := cfg.Limit.Delay(1); d < 8*time.Second || d > 11*time.Second {
+		t.Fatalf("other downloads wait %v for the bytes fetched, want about 10s", d)
 	}
 }

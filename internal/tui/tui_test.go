@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -474,7 +477,11 @@ func TestListDetailAndBack(t *testing.T) {
 	if v := m.View().Content; !strings.Contains(v, "Sources") || !strings.Contains(v, "alpha") {
 		t.Fatalf("enter did not open the detail view:\n%s", v)
 	}
-	m, _ = press(m, "u") // in the detail view: this torrent's limit
+	m, cmd := press(m, "u") // in the detail view: this torrent's limit
+	if len(f.limits) != 0 {
+		t.Fatal("the limit was set on the UI goroutine, which a running recheck would block")
+	}
+	m = run(t, m, cmd)
 	if l, ok := f.limits[idA]; !ok || l[1] == 0 {
 		t.Fatalf("detail u: per-torrent %v", f.limits)
 	}
@@ -529,5 +536,195 @@ func TestListRecheck(t *testing.T) {
 	run(t, m, cmd)
 	if !slices.Equal(f.rechecked, []client.ID{idA}) {
 		t.Fatalf("rechecked %v", f.rechecked)
+	}
+}
+
+func TestListPauseKeyResumesFinished(t *testing.T) {
+	f := twoEntries()
+	f.entries[0].State = client.StateFinished
+	m, cmd := press(sized(NewApp(f, client.TorrentConfig{}, nil)), "p")
+	run(t, m, cmd)
+	if !slices.Equal(f.resumed, []client.ID{idA}) || len(f.paused) != 0 {
+		t.Fatalf("resumed %v paused %v", f.resumed, f.paused)
+	}
+}
+
+// Limit keys pressed while an earlier change waits behind a recheck step
+// on from what was asked, and the last one wins.
+func TestDetailLimitKeysWhileWaiting(t *testing.T) {
+	f := twoEntries()
+	m, _ := press(sized(NewApp(f, client.TorrentConfig{}, nil)), "enter")
+	m, first := press(m, "d")
+	m, _ = m.Update(TickMsg{}) // reads the old limit back from the session
+	m, second := press(m, "d")
+	if second != nil {
+		t.Fatal("two changes in flight: they could land in either order")
+	}
+	m, next := m.Update(first())
+	one := f.limits[idA][0]
+	if next == nil {
+		t.Fatal("the second change was dropped")
+	}
+	m.Update(next())
+	if two := f.limits[idA][0]; one == 0 || two >= one {
+		t.Fatalf("limits %d then %d, want the second a step lower", one, two)
+	}
+}
+
+// The question before an irreversible delete names what goes.
+func TestRemovePromptNamesTorrent(t *testing.T) {
+	f := twoEntries()
+	f.entries[1].Name = "beta\x1b[2J" + strings.Repeat("x", 300)
+	m, _ := press(sized(NewApp(f, client.TorrentConfig{}, nil)), "j", "x")
+	v := m.View().Content
+	i := strings.Index(v, "Remove beta")
+	if i < 0 || strings.Contains(v, "\x1b[2J") {
+		t.Fatalf("prompt does not name the torrent:\n%s", v)
+	}
+	if line, _, _ := strings.Cut(v[i:], "\n"); !strings.Contains(line, "esc cancel") {
+		t.Fatalf("a long name pushed the choices off the line: %q", line)
+	}
+}
+
+func TestListShowsPeers(t *testing.T) {
+	f := twoEntries()
+	f.entries[0].Stats.Sources = []piece.SourceSnapshot{{Kind: piece.SourcePeer}, {Kind: piece.SourcePeer}, {Kind: piece.SourceWebSeed}}
+	v := regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(sized(NewApp(f, client.TorrentConfig{}, nil)).View().Content, "")
+	if !strings.Contains(v, "Peers") {
+		t.Fatalf("no peers column:\n%s", v)
+	}
+	for line := range strings.Lines(v) {
+		if strings.Contains(line, "alpha") && !slices.Contains(strings.Fields(line), "2") {
+			t.Fatalf("alpha has 2 peers and a webseed: %q", line)
+		}
+	}
+}
+
+// An add can check data on disk for minutes: the list says so until it is
+// done, past other messages.
+func TestAddingShownUntilDone(t *testing.T) {
+	m := sized(NewApp(newFakeSession(), client.TorrentConfig{}, nil))
+	m, _ = press(m, "a")
+	m, cmd := press(typeText(m, "/x/big.torrent"), "enter")
+	a := m.(App)
+	a.statusUntil = time.Now().Add(-time.Second) // any message has had its time
+	m, _ = a.Update(TickMsg{})
+	if v := m.View().Content; !strings.Contains(v, "Adding /x/big.torrent") {
+		t.Fatalf("nothing shows the add under way:\n%s", v)
+	}
+	m = run(t, m, cmd)
+	a = m.(App)
+	a.statusUntil = time.Now().Add(-time.Second)
+	m, _ = a.Update(TickMsg{})
+	if v := m.View().Content; strings.Contains(v, "Adding") {
+		t.Fatalf("still adding after the add ended:\n%s", v)
+	}
+}
+
+// slowAdd is a session whose Add checks data until its context ends.
+type slowAdd struct {
+	*fakeSession
+	started, ended chan struct{}
+}
+
+func (s slowAdd) Add(ctx context.Context, _ string, _ client.TorrentConfig) (client.ID, error) {
+	close(s.started)
+	<-ctx.Done()
+	close(s.ended)
+	return client.ID{}, ctx.Err()
+}
+
+// The program can end without q, on a signal: that stops an add's data
+// check too, which closing the session would otherwise wait for.
+func TestRunEndStopsAdd(t *testing.T) {
+	s := slowAdd{newFakeSession(), make(chan struct{}), make(chan struct{})}
+	ctx, kill := context.WithCancel(t.Context())
+	defer kill()
+	in, keys := io.Pipe()
+	defer keys.Close()
+	cancelled, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		Run(s, client.TorrentConfig{}, sync.OnceFunc(func() { close(cancelled) }), tea.WithContext(ctx), tea.WithInput(in),
+			tea.WithOutput(io.Discard), tea.WithWindowSize(100, 30))
+	}()
+	io.WriteString(keys, "a")
+	io.WriteString(keys, "/x.torrent")
+	io.WriteString(keys, "\r")
+	wait := func(c chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatal(what)
+		}
+	}
+	wait(s.started, "the add never started")
+	kill()
+	wait(done, "the program did not end")
+	wait(s.ended, "the add goes on after the program ended")
+	wait(cancelled, "the session was not told to stop")
+}
+
+// A magnet link is long and can hold a tracker's passkey: the line about
+// adding it names it instead, and stays one line.
+func TestAddingLineShortAndPrivate(t *testing.T) {
+	for _, src := range []string{
+		"magnet:?xt=urn:btih:" + strings.Repeat("a", 40) + "&dn=Big+Buck" + strings.Repeat("&tr=http%3A%2F%2Ft%2FSECRET%2Fannounce", 12),
+		"/x/" + strings.Repeat("long", 100) + ".torrent",
+	} {
+		m := sized(NewApp(newFakeSession(), client.TorrentConfig{}, nil))
+		before := lipgloss.Height(m.View().Content)
+		m, _ = press(m, "a")
+		m, _ = press(typeText(m, src), "enter")
+		v := m.View().Content
+		if strings.Contains(v, "SECRET") || !strings.Contains(v, "Adding ") || !strings.Contains(v, "on disk") {
+			t.Fatalf("adding line:\n%s", v)
+		}
+		if strings.HasPrefix(src, "magnet:") && !strings.Contains(v, "Adding Big Buck") {
+			t.Fatalf("does not name the magnet:\n%s", v)
+		}
+		if h := lipgloss.Height(v); h != before {
+			t.Fatalf("the screen grew from %d to %d lines", before, h)
+		}
+	}
+}
+
+// Why a torrent stopped shows for the selected one, on one line, and in
+// full on enter, even if it never opened.
+func TestErrorReasonShown(t *testing.T) {
+	f := twoEntries()
+	f.entries[0].State, f.entries[0].Stats = client.StateError, nil
+	f.entries[0].Err = errors.New("/mnt/usb/" + strings.Repeat("deep/", 40) + "alpha is missing; unless it is put back first, resuming downloads it again")
+	m := sized(NewApp(f, client.TorrentConfig{}, nil))
+	v := m.View().Content
+	if !strings.Contains(v, "Error: /mnt/usb/deep") {
+		t.Fatalf("no reason in the list:\n%s", v)
+	}
+	f.entries[0].Err = nil
+	if want := lipgloss.Height(sized(NewApp(f, client.TorrentConfig{}, nil)).View().Content); lipgloss.Height(v) != want {
+		t.Fatalf("the reason grew the screen to %d lines, from %d", lipgloss.Height(v), want)
+	}
+	f.entries[0].Err = m.(App).entries[0].Err
+	m, _ = press(m, "enter")
+	v = regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(m.View().Content, "")
+	if !strings.Contains(strings.Join(strings.Fields(strings.ReplaceAll(v, "│", "")), " "), "resuming downloads it again") {
+		t.Fatalf("the full reason is not in the details:\n%s", v)
+	}
+	if m, _ = press(m, "esc"); m.(App).mode != modeList {
+		t.Fatal("esc does not lead back to the list")
+	}
+}
+
+// The details of a torrent that never opened follow the session: a magnet
+// tried again no longer shows its old error.
+func TestDetailsFollowRetry(t *testing.T) {
+	f := twoEntries()
+	f.entries[0].State, f.entries[0].Stats, f.entries[0].Err = client.StateError, nil, errors.New("no peer; trying again")
+	m, _ := press(sized(NewApp(f, client.TorrentConfig{}, nil)), "enter")
+	f.entries[0].State, f.entries[0].Err = client.StateFetching, nil
+	m, _ = m.Update(TickMsg{})
+	if v := m.View().Content; strings.Contains(v, "Error") || !strings.Contains(v, client.StateFetching.String()) {
+		t.Fatalf("details after the retry began:\n%s", v)
 	}
 }

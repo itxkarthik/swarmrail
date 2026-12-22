@@ -4,6 +4,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -87,7 +88,8 @@ type Torrent struct {
 	sh       *Shared
 	log      *slog.Logger
 	m        *piece.Manager
-	store    piece.Storage
+	store    piece.Storage     // cfg.Storage, or the files, open only during a run
+	checking atomic.Bool       // the next run has yet to check the files, or is at it
 	book     *session.AddrBook // kept across runs: bans and failures stay known
 	down, up *ratelimit.Limiter
 
@@ -124,19 +126,59 @@ type netRun struct {
 	// up0 and down0 are the byte counts at Start: trackers hear of each
 	// run's transfers only, from its started event on.
 	up0, down0 uint64
+	finished   bool // it ended by NoSeed or a seed limit; read once done closes
 }
 
-// Open opens the payload and verifies any resume state against it.
-// Verifying can take minutes on a large payload; it stops when ctx ends.
+// Open creates the payload's files where missing and verifies any resume
+// state against them; they stay open only while the Torrent runs. Verifying
+// can take minutes on a large payload; it stops when ctx ends.
 // Call Start to begin, and Close when done.
-func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *Shared) (_ *Torrent, retErr error) {
-	if cfg.OutputDir == "" {
-		cfg.OutputDir = "."
-	}
+func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *Shared) (*Torrent, error) {
+	return open(ctx, tf, cfg, sh, openOptions{})
+}
+
+type openOptions struct {
+	saved     bool // from an earlier session: trust the state file until a run checks the payload
+	mustExist bool // reopening: fail if a payload file is missing, instead of creating it
+	verify    bool // hash every piece, whatever the state file says
+}
+
+// newTorrent is a Torrent with none of its pieces known.
+func newTorrent(tf *torrent.TorrentFile, cfg TorrentConfig, sh *Shared) *Torrent {
 	t := &Torrent{tf: tf, cfg: cfg, sh: sh, log: sh.Logger, store: cfg.Storage}
 	if t.log == nil {
 		t.log = slog.New(slog.DiscardHandler)
 	}
+	t.m = piece.NewManager(tf, nil)
+	t.m.SetLogger(t.log)
+	t.down, t.up = ratelimit.NewChild(sh.Down, cfg.MaxDown), ratelimit.NewChild(sh.Up, cfg.MaxUp)
+	t.m.SetLimits(t.down, t.up)
+	t.m.SetResumePath(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash))
+	t.m.SetLocalID(sh.PeerID)
+	t.book = session.NewAddrBook(time.Now)
+	t.m.SetBanHook(t.book.BanIP)
+	return t
+}
+
+// openSaved is a Torrent as its state file has it. Its payload is left
+// alone until a run needs it: a finished one may have been moved, and
+// checking a paused one would hold up the start.
+func openSaved(tf *torrent.TorrentFile, cfg TorrentConfig, sh *Shared) *Torrent {
+	t := newTorrent(tf, cfg, sh)
+	if state, err := piece.LoadResume(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash), tf.InfoHash, len(tf.PieceHashes)); err == nil {
+		t.m.SetCompleted(state.Completed)
+	}
+	t.checking.Store(true)
+	t.complete = t.done()
+	t.refresh(StateDownloading)
+	return t
+}
+
+func open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *Shared, o openOptions) (_ *Torrent, retErr error) {
+	if cfg.OutputDir == "" {
+		cfg.OutputDir = "."
+	}
+	t := newTorrent(tf, cfg, sh)
 	log := t.log
 	// Looked up before opening, which creates the files.
 	_, statErr := os.Stat(filepath.Join(cfg.OutputDir, tf.Name))
@@ -150,9 +192,6 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 	// have nothing to lose; anything else must be a finished download (exact
 	// sizes, and every piece below either matches or holds only zeros).
 	hasState := hasResumeState(cfg.OutputDir, tf)
-	notOurs := func(err error) error {
-		return fmt.Errorf("%s is already there and is not this torrent's download (%w); move it away or choose another output folder", filepath.Join(cfg.OutputDir, tf.Name), err)
-	}
 	// Files that do not exist yet: opening creates them. Until the state file
 	// is written they are not known to be ours, so any failure removes them,
 	// leaving the folder as it was found (and nothing for the next start to
@@ -161,7 +200,10 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 	if cfg.Storage == nil {
 		var err error
 		if created, err = piece.CheckExisting(cfg.OutputDir, tf, false); err != nil {
-			return nil, notOurs(err)
+			return nil, t.notOurs(err)
+		}
+		if o.mustExist && len(created) > 0 {
+			return nil, missingError(created[0])
 		}
 	}
 	defer func() {
@@ -179,29 +221,35 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 		}
 		if !zero {
 			if _, err := piece.CheckExisting(cfg.OutputDir, tf, true); err != nil {
-				return nil, notOurs(err)
+				return nil, t.notOurs(err)
 			}
 			mustMatch = true
 		}
 	}
 	if t.store == nil {
 		// resume=true: never truncate a payload already on disk.
-		fs, err := openStorage(cfg.OutputDir, tf, true, cfg.Preallocate)
+		fs, err := openStorage(cfg.OutputDir, tf, true, cfg.Preallocate && !o.mustExist)
 		if err != nil {
 			return nil, fmt.Errorf("opening output files: %w", err)
 		}
 		t.store = fs
 	}
-	t.m = piece.NewManager(tf, nil)
-	t.m.SetLogger(log)
-	t.down, t.up = ratelimit.NewChild(sh.Down, cfg.MaxDown), ratelimit.NewChild(sh.Up, cfg.MaxUp)
-	t.m.SetLimits(t.down, t.up)
 	var state *piece.ResumeState
 	var report piece.ResumeReport
 	var err error
-	if completed, ok := piece.LoadFastResume(cfg.OutputDir, tf); ok {
+	stamps := piece.Stamps(cfg.OutputDir, tf) // before hashing: a file changed meanwhile will not match
+	completed, fast := piece.LoadFastResume(cfg.OutputDir, tf)
+	fast = fast && !o.verify
+	switch {
+	case fast:
 		state = &piece.ResumeState{Completed: completed}
-	} else {
+	case o.verify:
+		if completed, err = piece.Recheck(ctx, tf, t.store); err != nil {
+			t.store.Close()
+			return nil, err
+		}
+		state = &piece.ResumeState{Completed: completed}
+	default:
 		state, report, err = piece.LoadVerifiedResume(ctx, cfg.OutputDir, tf, t.store)
 	}
 	switch {
@@ -235,7 +283,7 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 			}
 			if !safe {
 				t.store.Close()
-				return nil, fmt.Errorf("%s is already there and holds data that does not match this torrent; move it away or choose another output folder", filepath.Join(cfg.OutputDir, tf.Name))
+				return nil, t.notOurs(errNoMatch)
 			}
 		}
 		t.m.SetCompleted(completed)
@@ -243,22 +291,24 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 	case hasState:
 		log.Warn("ignoring invalid resume state", "err", err)
 	}
-	statePath := piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash)
-	t.m.SetResumePath(statePath)
-	if err != nil {
+	t.m.SetStamps(stamps)
+	if !fast {
 		// Written once the files are open, not on the first piece: the files
-		// are ours from now on, even if this run ends before any piece.
-		if saveErr := piece.SaveResume(statePath, tf.InfoHash, t.m.Completed(), piece.Stamps(cfg.OutputDir, tf)); saveErr != nil {
+		// are ours from now on, even if this run ends before any piece, and
+		// what was just hashed is not hashed again at the next start.
+		if saveErr := piece.SaveResume(piece.StateFilePath(cfg.OutputDir, tf.Name, tf.InfoHash), tf.InfoHash, t.m.Completed(), stamps); saveErr != nil {
 			t.store.Close()
 			return nil, fmt.Errorf("writing resume state: %w", saveErr)
 		}
 	}
 	created = nil // the state file now vouches for them
-	t.complete = t.m.CompletedBytes() == t.m.TotalLength()
-
-	t.m.SetLocalID(sh.PeerID)
-	t.book = session.NewAddrBook(time.Now)
-	t.m.SetBanHook(t.book.BanIP)
+	if cfg.Storage == nil {
+		if err := t.store.Close(); err != nil {
+			return nil, fmt.Errorf("closing the payload: %w", err)
+		}
+		t.store = nil
+	}
+	t.complete = t.done()
 	t.refresh(StateDownloading)
 	return t, nil
 }
@@ -323,6 +373,91 @@ func (t *Torrent) dhtLoop(ctx context.Context, r *netRun) {
 
 // pexInterval is how often peers hear about our connections (BEP 11).
 var pexInterval = time.Minute
+
+// errNoMatch: a payload with no state file holds data that is not the
+// torrent's.
+var errNoMatch = errors.New("its data does not match")
+
+func (t *Torrent) notOurs(err error) error {
+	return fmt.Errorf("%s is already there and is not this torrent's download (%w); move it away or choose another output folder", filepath.Join(t.cfg.OutputDir, t.tf.Name), err)
+}
+
+// errMissing: a payload file is gone. Only Resume may create it again: its
+// drive may just not be mounted.
+var errMissing = errors.New("missing")
+
+func missingError(path string) error {
+	return fmt.Errorf("%s is %w; unless it is put back first, resuming downloads it again", path, errMissing)
+}
+
+// missing is the error for the first payload file that is not there. With
+// exact, those there must have their exact size.
+func (t *Torrent) missing(exact bool) error {
+	if t.cfg.Storage != nil {
+		return nil
+	}
+	missing, err := piece.CheckExisting(t.cfg.OutputDir, t.tf, exact)
+	if err != nil {
+		return t.notOurs(err)
+	}
+	if len(missing) > 0 {
+		return missingError(missing[0])
+	}
+	return nil
+}
+
+// openFiles opens the payload for a run. A missing file is an error, and
+// files changed since the state file was saved are hashed. Without a state
+// file they are not known to be ours: as in open, data that does not match
+// is then left alone.
+func (t *Torrent) openFiles(ctx context.Context) error {
+	if t.cfg.Storage != nil {
+		return nil
+	}
+	hasState := hasResumeState(t.cfg.OutputDir, t.tf)
+	if err := t.missing(!hasState); err != nil {
+		return err
+	}
+	stamps := piece.Stamps(t.cfg.OutputDir, t.tf) // before hashing, as in open
+	completed, unchanged := piece.LoadFastResume(t.cfg.OutputDir, t.tf)
+	store, err := openStorage(t.cfg.OutputDir, t.tf, true, false)
+	if err != nil {
+		return fmt.Errorf("opening output files: %w", err)
+	}
+	if !unchanged {
+		t.log.Info("the payload changed since it was last saved: checking it", "torrent", torrent.Printable(t.tf.Name))
+		t.checking.Store(true)
+		safe := true
+		if completed, err = piece.Recheck(ctx, t.tf, store); err == nil && !hasState {
+			safe, err = piece.UnmatchedAllZero(ctx, t.tf, store, completed)
+		}
+		if err == nil && !safe {
+			err = t.notOurs(errNoMatch)
+		}
+		if err != nil {
+			store.Close()
+			return err
+		}
+	}
+	t.m.SetCompleted(completed)
+	t.m.SetStamps(stamps)
+	t.complete = t.done()
+	t.refresh(StateDownloading)
+	t.checking.Store(false) // only now: until then the pieces in Stats are a claim
+	t.store = store
+	return nil
+}
+
+// closeFiles ends what openFiles began.
+func (t *Torrent) closeFiles() {
+	if t.cfg.Storage != nil {
+		return
+	}
+	if err := t.store.Close(); err != nil {
+		t.log.Warn("closing the payload", "err", err) // the run's last save has flushed it
+	}
+	t.store = nil
+}
 
 // openStorage opens a torrent's payload files; tests wrap it.
 var openStorage = func(dir string, tf *torrent.TorrentFile, resume, preallocate bool) (piece.Storage, error) {
@@ -427,7 +562,6 @@ func (t *Torrent) Start(ctx context.Context) {
 	})
 	t.err, t.seedingSince = nil, time.Time{}
 	r.up0, r.down0 = t.m.UploadedBytes(), t.m.SessionDownloadedBytes()
-	t.m.AdmitPeers()
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 	t.mu.Lock()
@@ -436,20 +570,12 @@ func (t *Torrent) Start(ctx context.Context) {
 	go t.run(runCtx, r)
 }
 
-// recheck hashes every piece of the payload again, keeps those that match
-// and saves them. t must be stopped: nothing else writes the payload.
-func (t *Torrent) recheck(ctx context.Context) error {
+// setSeedLimits stops the Torrent and gives its next run these limits.
+func (t *Torrent) setSeedLimits(ratio float64, d time.Duration, noSeed bool) {
 	t.life.Lock()
 	defer t.life.Unlock()
-	completed, err := piece.Recheck(ctx, t.tf, t.store)
-	if err != nil {
-		return err
-	}
-	t.m.SetCompleted(completed)
-	t.m.SaveResume(t.store)
-	t.complete = t.m.CompletedBytes() == t.m.TotalLength() // missing pieces: download, then announce completed again
-	t.refresh(StateDone)
-	return nil
+	t.stop()
+	t.cfg.SeedRatio, t.cfg.SeedTime, t.cfg.NoSeed = ratio, d, noSeed
 }
 
 // Stop ends the running half and returns once every goroutine, peer and
@@ -512,15 +638,17 @@ func (t *Torrent) Wait() error {
 	return t.err
 }
 
-// Close stops the Torrent, tells the trackers it left, and closes its
-// storage. Calling it again does nothing.
+// Close stops the Torrent, tells the trackers it left, and closes
+// cfg.Storage if it was given one. Calling it again does nothing.
 func (t *Torrent) Close() error {
 	t.life.Lock()
 	defer t.life.Unlock()
 	if !t.closed {
 		t.closed = true
 		t.stop()
-		t.closeErr = t.store.Close()
+		if t.store != nil {
+			t.closeErr = t.store.Close()
+		}
 	}
 	return t.closeErr
 }
@@ -548,6 +676,20 @@ func (t *Torrent) Reannounce() (retryAfter time.Duration, ok bool) {
 // run owns every goroutine of one run.
 func (t *Torrent) run(ctx context.Context, r *netRun) {
 	defer close(r.done)
+	if err := t.openFiles(ctx); err != nil {
+		if ctx.Err() == nil {
+			t.err = err
+		}
+		t.mu.Lock()
+		t.cur = nil
+		t.mu.Unlock()
+		r.cancel()
+		t.m.ClosePeers() // any that came in meanwhile
+		t.refresh(StateDone)
+		return
+	}
+	defer t.closeFiles()
+	t.m.AdmitPeers()
 	var wg sync.WaitGroup
 	wg.Go(func() { r.swarm.Run(ctx) })
 	wg.Go(func() { r.ann.Run(ctx) })
@@ -574,6 +716,7 @@ loop:
 				wg.Go(func() { t.event(ctx, r, tracker.EventCompleted) })
 			}
 			if t.cfg.NoSeed {
+				r.finished = true
 				break loop
 			}
 		case err := <-runErr:
@@ -584,6 +727,7 @@ loop:
 			break loop
 		case <-tick.C:
 			if state == StateSeeding && t.seedLimitReached() {
+				r.finished = true
 				break loop
 			}
 		case <-ctx.Done():
@@ -640,19 +784,19 @@ func (t *Torrent) seedTime() time.Duration {
 }
 
 // ended reports whether the latest run is over, its final Stats stored,
-// and the error that ended it.
-func (t *Torrent) ended() (bool, error) {
+// whether NoSeed or a seed limit ended it, and the error that did.
+func (t *Torrent) ended() (over, finished bool, err error) {
 	t.mu.Lock()
 	r := t.last
 	t.mu.Unlock()
 	if r == nil {
-		return false, nil
+		return false, false, nil
 	}
 	select {
 	case <-r.done:
-		return true, t.err
+		return true, r.finished, t.err
 	default:
-		return false, nil
+		return false, false, nil
 	}
 }
 

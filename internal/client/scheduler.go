@@ -7,12 +7,17 @@ import (
 	"slices"
 	"time"
 
+	"github.com/itxkarthik/swarmrail/internal/metadata"
 	"github.com/itxkarthik/swarmrail/internal/torrent"
 )
 
 // A seed holding a slot that uploads under idleRate over idleWindow is
 // idle: it keeps serving but gives its slot to the next queued seed.
 const idleWindow, idleRate = 5 * time.Minute, 1024 // bytes/s
+
+// fetchRetry is how long a magnet nobody could serve waits, without a
+// slot, before its metadata is tried again.
+const fetchRetry = 10 * time.Minute
 
 // schedIn is what schedule knows of one queue entry.
 type schedIn struct {
@@ -33,8 +38,8 @@ type schedOut struct{ Run, Slot, Idle bool }
 // schedule decides, for queue in queue order, what each entry does. An
 // incomplete entry (fetching metadata included) uses the download pool, a
 // complete one the seed pool; 0 slots is unlimited. Holders keep their
-// slot; free slots go to the first eligible entries in queue order, and
-// nothing reorders the queue.
+// slot; free slots go to the first eligible entries in queue order, idle
+// seeds last, and nothing reorders the queue.
 func schedule(queue []schedIn, maxDownloads, maxSeeds int, now time.Time) []schedOut {
 	out := make([]schedOut, len(queue))
 	maxSlots := [2]int{maxDownloads, maxSeeds}
@@ -60,15 +65,18 @@ func schedule(queue []schedIn, maxDownloads, maxSeeds int, now time.Time) []sche
 			used[pool(q)]++
 		}
 	}
-	for i, q := range queue {
-		if !eligible(q) || q.Force || out[i].Slot || justIdle[i] {
-			continue
-		}
-		if free(pool(q)) {
-			out[i] = schedOut{Run: true, Slot: true}
-			used[pool(q)]++
-		} else if q.Idle && q.Running && q.Complete {
-			out[i] = schedOut{Run: true, Idle: true} // keeps serving until a slot frees
+	// Idle seeds run already: they get what those waiting to run leave.
+	for _, idle := range []bool{false, true} {
+		for i, q := range queue {
+			if !eligible(q) || q.Force || out[i].Slot || justIdle[i] || idle != (q.Idle && q.Running && q.Complete) {
+				continue
+			}
+			if free(pool(q)) {
+				out[i] = schedOut{Run: true, Slot: true}
+				used[pool(q)]++
+			} else if idle {
+				out[i] = schedOut{Run: true, Idle: true} // keeps serving until a slot frees
+			}
 		}
 	}
 	return out
@@ -86,6 +94,12 @@ type fetch struct {
 	done   chan struct{} // closed once tf and err are set
 	tf     *torrent.TorrentFile
 	err    error
+}
+
+// stop cancels f and waits for it.
+func (f *fetch) stop() {
+	f.cancel()
+	<-f.done
 }
 
 // loop schedules every second, when woken, and saves seed progress every
@@ -153,16 +167,19 @@ func (s *Session) reschedule() {
 func (s *Session) pass() {
 	now := s.hooks.now()
 	items := s.snapshot()
-	changed := false
+	changed, started := false, false
 	for _, it := range items {
 		changed = s.settle(it) || changed
 	}
 	in := make([]schedIn, len(items))
 	for i, it := range items {
+		if !it.retryAt.IsZero() && !now.Before(it.retryAt) {
+			s.set(func() { it.err, it.retryAt = nil, time.Time{} })
+		}
 		complete := it.t != nil && it.t.done()
 		in[i] = schedIn{ID: it.id, Complete: complete, Paused: it.e.Paused, Finished: it.e.Finished,
 			Errored: it.err != nil || it.tf != nil && it.t == nil || it.tf == nil && it.link == nil,
-			Force:   it.e.Force, Running: it.running || it.fetch != nil,
+			Force:   it.e.Force || it.now, Running: it.running || it.fetch != nil,
 			Slot: it.slot && it.slotSeed == complete, SlotSince: it.slotSince, Idle: it.idle,
 			UploadedWindow: s.sample(it, now)}
 	}
@@ -176,11 +193,11 @@ func (s *Session) pass() {
 		case it.t == nil:
 		case o.Run && !it.running:
 			it.t.Start(s.ctx)
+			started = true
 			s.set(func() { it.running, it.samples = true, nil })
 		case !o.Run && it.running:
 			it.t.Stop()
-			s.set(func() { it.running, it.samples = false, nil })
-			s.keepProgress(it)
+			s.takeRun(it)
 			changed = true
 		}
 		s.set(func() {
@@ -189,6 +206,12 @@ func (s *Session) pass() {
 			}
 			it.slot, it.slotSeed, it.idle = o.Slot, in[i].Complete, o.Idle
 		})
+	}
+	if started {
+		select {
+		case s.lsdWake <- struct{}{}:
+		default:
+		}
 	}
 	if changed {
 		if err := s.save(); err != nil {
@@ -212,15 +235,22 @@ func (s *Session) settle(it *item) bool {
 	if !it.running || s.ctx.Err() != nil { // a run cut by the session ending is not finished
 		return false
 	}
-	ended, err := it.t.ended()
-	if !ended {
+	return s.takeRun(it)
+}
+
+// takeRun takes in how it's run ended, if it has: finished, by an error,
+// or stopped by us. A complete NoSeed torrent is finished even if stopped
+// before it could end on its own, but not before its files are checked.
+func (s *Session) takeRun(it *item) bool {
+	over, finished, err := it.t.ended()
+	if !over {
 		return false
 	}
 	s.set(func() {
 		it.running, it.slot, it.samples = false, false, nil
 		if err != nil {
 			it.err = err
-		} else if it.t.done() {
+		} else if finished || it.e.NoSeed && it.t.done() && !it.t.checking.Load() {
 			it.e.Finished = true
 		}
 	})
@@ -260,7 +290,7 @@ func (s *Session) startFetch(it *item) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	f := &fetch{cancel: cancel, done: make(chan struct{})}
 	link, cfg := *it.link, it.config()
-	s.set(func() { it.fetch = f })
+	s.set(func() { it.fetch, it.retryAt = f, time.Time{} })
 	go func() {
 		defer s.kick()
 		defer close(f.done)
@@ -275,8 +305,7 @@ func (s *Session) stopFetch(it *item) {
 	if f == nil {
 		return
 	}
-	f.cancel()
-	<-f.done
+	f.stop()
 	s.set(func() { it.fetch = nil })
 	if s.opened(it, f) {
 		if err := s.save(); err != nil {
@@ -292,17 +321,22 @@ func (s *Session) opened(it *item, f *fetch) bool {
 		if errors.Is(f.err, context.Canceled) {
 			return false
 		}
-		s.set(func() { it.err = f.err })
+		s.set(func() {
+			it.err = f.err
+			if errors.Is(f.err, metadata.ErrNoPeer) {
+				it.err = fmt.Errorf("%w; trying again in %v", f.err, fetchRetry)
+				it.retryAt = s.hooks.now().Add(fetchRetry)
+			}
+		})
 		return false
 	}
-	cfg := it.config()
-	err := s.overlap(cfg.OutputDir, f.tf)
-	if err == nil && s.cfg.StateDir != "" {
+	var t *Torrent
+	var err error
+	if s.cfg.StateDir != "" {
 		err = saveMetainfo(s.cfg.StateDir, f.tf)
 	}
-	var t *Torrent
 	if err == nil {
-		t, err = Open(s.ctx, f.tf, cfg, s.sh)
+		t, err = s.open(it, f.tf, openOptions{})
 	}
 	s.set(func() {
 		it.tf, it.t, it.err, it.name = f.tf, t, err, torrent.Printable(f.tf.Name)
@@ -312,7 +346,9 @@ func (s *Session) opened(it *item, f *fetch) bool {
 
 // control changes torrent id with f, then schedules and saves.
 func (s *Session) control(id ID, f func(it *item) error) error {
-	s.ctl.Lock()
+	if err := s.begin(); err != nil {
+		return err
+	}
 	defer s.ctl.Unlock()
 	s.mu.Lock()
 	it := s.find(id)
@@ -337,22 +373,39 @@ func (s *Session) Pause(id ID) error {
 }
 
 // Resume lets torrent id run again in its queue position, clearing a
-// finished or error state too; a torrent that failed to open is opened
-// again.
+// finished or error state too. A torrent that failed to open is opened
+// again, downloading files that are missing; one that reached its seed
+// limit seeds on without a limit, as it would only finish again, unless
+// its files are missing: that is reported first.
 func (s *Session) Resume(id ID) error {
 	return s.control(id, func(it *item) error {
+		if it.e.Finished && !it.e.Paused && it.err == nil && it.t != nil {
+			if err := it.t.missing(false); err != nil {
+				s.set(func() { it.err = err })
+				return nil
+			}
+			s.set(func() { it.e.SeedRatio, it.e.SeedTime, it.e.NoSeed = 0, 0, false })
+			it.t.setSeedLimits(0, 0, false)
+		}
 		var t *Torrent
 		var err error
-		if it.tf != nil && it.t == nil {
-			if t, err = Open(s.ctx, it.tf, it.config(), s.sh); err == nil {
-				t.SetSeedProgress(it.e.Uploaded, it.e.Seeded)
+		reopen := it.tf != nil && (it.t == nil || errors.Is(it.err, errMissing))
+		if reopen {
+			if it.t != nil {
+				it.t.Close()
+			}
+			if s.cfg.StateDir != "" {
+				err = saveMetainfo(s.cfg.StateDir, it.tf) // what stopped it may be that this failed
+			}
+			if err == nil {
+				t, err = s.open(it, it.tf, openOptions{})
 			}
 		} else if it.tf == nil && it.link == nil {
 			err = errMetainfoMissing
 		}
 		s.set(func() {
 			it.e.Paused, it.e.Finished, it.err = false, false, err
-			if t != nil {
+			if reopen {
 				it.t = t
 			}
 		})
@@ -368,6 +421,32 @@ func (s *Session) ForceStart(id ID, on bool) error {
 	})
 }
 
+// RunNow runs torrent id without a slot until the session ends.
+func (s *Session) RunNow(id ID) error {
+	return s.control(id, func(it *item) error {
+		s.set(func() { it.now = true })
+		return nil
+	})
+}
+
+// SetSeedLimits replaces torrent id's seed limits. One that had finished
+// seeds on under them, unless noSeed.
+func (s *Session) SetSeedLimits(id ID, ratio float64, d time.Duration, noSeed bool) error {
+	return s.control(id, func(it *item) error {
+		s.set(func() { it.e.SeedRatio, it.e.SeedTime, it.e.NoSeed = ratio, d, noSeed })
+		if it.t != nil {
+			it.t.setSeedLimits(ratio, d, noSeed)
+			if it.running {
+				s.takeRun(it)
+			}
+		}
+		if !noSeed {
+			s.set(func() { it.e.Finished = false })
+		}
+		return nil
+	})
+}
+
 // Move puts torrent id at position in the queue, clamped to it.
 func (s *Session) Move(id ID, position int) error {
 	return s.control(id, func(it *item) error {
@@ -379,15 +458,15 @@ func (s *Session) Move(id ID, position int) error {
 	})
 }
 
-// SetLimits sets torrent id's own speed limits, under the session's; 0 is
-// unlimited.
-// Recheck stops torrent id, hashes its whole payload again and keeps only
-// the pieces that match: for data changed on disk in a way its size and
-// modification time do not show. The scheduler then starts it as usual.
-// It holds every other control until done; ending the session's context
-// stops it.
+// Recheck stops torrent id, opens its files again and hashes them whole,
+// keeping only the pieces that match: for data changed on disk in a way
+// its size and modification time do not show. The scheduler then starts it
+// as usual, unless its files cannot be opened, which stops it with that
+// error. It holds every other control until done; ending the session's
+// context stops it.
 func (s *Session) Recheck(id ID) error {
-	return s.control(id, func(it *item) error {
+	var openErr error
+	err := s.control(id, func(it *item) error {
 		if it.t == nil {
 			return fmt.Errorf("%s has no data to check yet", it.name)
 		}
@@ -395,19 +474,26 @@ func (s *Session) Recheck(id ID) error {
 		defer s.set(func() { it.checking = false })
 		if it.running {
 			it.t.Stop()
-			s.set(func() { it.running, it.samples = false, nil })
-			s.keepProgress(it)
+			s.takeRun(it)
 		}
-		if err := it.t.recheck(s.ctx); err != nil {
-			return err
+		if err := it.t.Close(); err != nil {
+			s.log.Warn("closing the payload before a recheck", "err", err)
 		}
-		if !it.t.done() {
-			s.set(func() { it.e.Finished = false }) // pieces to download again
-		}
+		var t *Torrent
+		t, openErr = s.open(it, it.tf, openOptions{mustExist: true, verify: true})
+		s.set(func() {
+			it.t, it.err = t, openErr
+			if t != nil && !t.done() {
+				it.e.Finished = false // pieces to download again
+			}
+		})
 		return nil
 	})
+	return errors.Join(err, openErr)
 }
 
+// SetLimits sets torrent id's own speed limits, under the session's; 0 is
+// unlimited.
 func (s *Session) SetLimits(id ID, down, up int64) error {
 	return s.control(id, func(it *item) error {
 		s.set(func() { it.e.MaxDown, it.e.MaxUp = down, up })

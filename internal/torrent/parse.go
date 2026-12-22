@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -169,7 +170,8 @@ func MarshalMetainfo(tf *TorrentFile) ([]byte, error) {
 	if len(tf.Info) == 0 {
 		return nil, fmt.Errorf("torrent %s has no info dictionary", tf.InfoHash)
 	}
-	// Keys in sorted order (BEP 3): announce, announce-list, info, url-list.
+	// Keys in sorted order (BEP 3): announce, announce-list,
+	// httpseeds, info, url-list.
 	out := []byte{'d'}
 	add := func(key string, v any) error {
 		enc, err := bencode.Marshal(v)
@@ -189,7 +191,8 @@ func MarshalMetainfo(tf *TorrentFile) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if len(tf.AnnounceTiers) > 1 || len(tf.AnnounceTiers) == 1 && len(tf.AnnounceTiers[0]) > 1 {
+	// Left out only when announce says the same: announce-list overrides it.
+	if t := tf.AnnounceTiers; len(t) > 1 || len(t) == 1 && !slices.Equal(t[0], []string{announce}) {
 		tiers := make([]any, 0, len(tf.AnnounceTiers))
 		for _, tier := range tf.AnnounceTiers {
 			urls := make([]any, 0, len(tier))
@@ -202,16 +205,23 @@ func MarshalMetainfo(tf *TorrentFile) ([]byte, error) {
 			return nil, err
 		}
 	}
-	out = append(out, "4:info"...)
-	out = append(out, tf.Info...)
-	if len(tf.URLList) > 0 {
-		urls := make([]any, 0, len(tf.URLList))
-		for _, u := range tf.URLList {
+	addURLs := func(key string, list []string) error {
+		if len(list) == 0 {
+			return nil
+		}
+		urls := make([]any, 0, len(list))
+		for _, u := range list {
 			urls = append(urls, u)
 		}
-		if err := add("url-list", urls); err != nil {
-			return nil, err
-		}
+		return add(key, urls)
+	}
+	if err := addURLs("httpseeds", tf.HTTPSeeds); err != nil {
+		return nil, err
+	}
+	out = append(out, "4:info"...)
+	out = append(out, tf.Info...)
+	if err := addURLs("url-list", tf.URLList); err != nil {
+		return nil, err
 	}
 	return append(out, 'e'), nil
 }

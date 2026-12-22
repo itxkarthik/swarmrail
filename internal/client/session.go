@@ -36,7 +36,10 @@ import (
 // ID names a torrent in a session: its info hash.
 type ID = torrent.InfoHash
 
-var errMetainfoMissing = errors.New("metainfo missing")
+var (
+	errMetainfoMissing = errors.New("metainfo missing")
+	errClosed          = errors.New("session closed")
+)
 
 // ErrLocked: another SwarmRail holds the state directory.
 var ErrLocked = lockfile.ErrLocked
@@ -95,9 +98,11 @@ type Session struct {
 	lock     *lockfile.Lock // held while StateDir is ours
 	settings Settings       // under mu
 	saveMu   sync.Mutex     // one save at a time
+	sealed   bool           // under saveMu: Close has saved, nothing may after
 
 	hooks    hooks
 	wake     chan struct{} // asks the loop to schedule now
+	lsdWake  chan struct{} // asks LSD to announce: a torrent started
 	stopLoop context.CancelFunc
 	loopDone chan struct{}
 
@@ -129,6 +134,7 @@ type item struct {
 	err  error                // why it stopped or failed to open
 
 	// The scheduler's.
+	now       bool // RunNow: no slot needed, until the session ends
 	running   bool // we started its run and it has not ended
 	slot      bool
 	slotSeed  bool // the pool slot is from
@@ -137,6 +143,7 @@ type item struct {
 	checking  bool       // Recheck is hashing its payload
 	samples   []upSample // uploaded totals over the last idleWindow
 	fetch     *fetch     // the metadata fetch under way
+	retryAt   time.Time  // when a fetch that found no peer is tried again
 }
 
 // Entry is one torrent of a session as List shows it.
@@ -147,6 +154,7 @@ type Entry struct {
 	Position int    // in the queue, from 0
 	Stats    *Stats // nil while fetching metadata or failed
 	Err      error  // with StateError: why
+	Retrying bool   // with StateError: it is tried again by itself
 	Force    bool   // force-started: runs without a slot
 	MaxDown  int64  // its own limits, bytes/s; 0 is unlimited
 	MaxUp    int64
@@ -169,7 +177,7 @@ func newSession(ctx context.Context, cfg SessionConfig, h hooks) (_ *Session, er
 	if cfg.StateDir != "" {
 		// Locked before anything is read: a second SwarmRail on this
 		// directory would write over the first's queue.
-		if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil {
+		if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 			return nil, err
 		}
 		if lock, err = lockfile.Acquire(filepath.Join(cfg.StateDir, "lock")); err != nil {
@@ -207,7 +215,7 @@ func newSession(ctx context.Context, cfg SessionConfig, h hooks) (_ *Session, er
 		return nil, fmt.Errorf("listening for inbound peers on port %d: %w", port, err)
 	}
 	port = tcp.Addr().(*net.TCPAddr).Port
-	s := &Session{cfg: cfg, log: log, ctx: ctx, lock: lock, settings: saved.Settings, hooks: h, wake: make(chan struct{}, 1)}
+	s := &Session{cfg: cfg, log: log, ctx: ctx, lock: lock, settings: saved.Settings, hooks: h, wake: make(chan struct{}, 1), lsdWake: make(chan struct{}, 1)}
 	if s.hooks.now == nil {
 		s.hooks.now = time.Now
 	}
@@ -251,6 +259,10 @@ func newSession(ctx context.Context, cfg SessionConfig, h hooks) (_ *Session, er
 	s.router = session.NewRouter(s.sh.PeerID, cfg.Encryption, s)
 	s.sh.Listener = s.router.Snapshot
 
+	if cfg.StateDir != "" {
+		s.restore(saved) // before anything below reads the queue
+	}
+
 	svcCtx, stop := context.WithCancel(ctx)
 	s.stopServices = stop
 	for _, ln := range listeners {
@@ -268,7 +280,7 @@ func newSession(ctx context.Context, cfg SessionConfig, h hooks) (_ *Session, er
 	}
 	if cfg.LSD {
 		s.services.Go(func() {
-			lsd.Run(svcCtx, lsd.Config{InfoHashes: s.lsdHashes, Port: uint16(port), Logger: log, Peers: s.lsdPeers})
+			lsd.Run(svcCtx, lsd.Config{InfoHashes: s.lsdHashes, Port: uint16(port), Logger: log, Peers: s.lsdPeers, Wake: s.lsdWake})
 		})
 	}
 	if s.ep != nil {
@@ -276,9 +288,6 @@ func newSession(ctx context.Context, cfg SessionConfig, h hooks) (_ *Session, er
 		udpCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 		s.stopUDP, s.udpDone = stop, make(chan struct{})
 		go func() { s.ep.Run(udpCtx); close(s.udpDone) }()
-	}
-	if cfg.StateDir != "" {
-		s.restore(saved.Torrents)
 	}
 	loopCtx, stop := context.WithCancel(ctx)
 	s.stopLoop, s.loopDone = stop, make(chan struct{})
@@ -293,10 +302,10 @@ func newSession(ctx context.Context, cfg SessionConfig, h hooks) (_ *Session, er
 
 // restore reopens the saved queue. An entry that cannot open stays in it,
 // failed with its reason; metainfo no entry names is a cut-short Add's,
-// and goes.
-func (s *Session) restore(entries []entry) {
+// and goes, unless the session file itself is gone.
+func (s *Session) restore(saved sessionFile) {
 	keep := map[string]bool{}
-	for _, e := range entries {
+	for _, e := range saved.Torrents {
 		it := &item{e: e, name: e.InfoHash}
 		keep[e.InfoHash+".torrent"] = true
 		s.items = append(s.items, it)
@@ -321,11 +330,16 @@ func (s *Session) restore(entries []entry) {
 			continue
 		}
 		it.tf, it.name = tf, torrent.Printable(tf.Name)
-		if it.t, err = Open(s.ctx, tf, it.config(), s.sh); err != nil {
-			it.err = err
+	}
+	// Opened once all are known: an overlap shows whatever the order.
+	for _, it := range s.items {
+		if it.tf == nil {
 			continue
 		}
-		it.t.SetSeedProgress(e.Uploaded, e.Seeded)
+		it.t, it.err = s.open(it, it.tf, openOptions{saved: it.e.Opened})
+	}
+	if saved.Version == 0 {
+		return
 	}
 	files, _ := os.ReadDir(filepath.Join(s.cfg.StateDir, "torrents"))
 	for _, f := range files {
@@ -333,6 +347,43 @@ func (s *Session) restore(entries []entry) {
 			os.Remove(filepath.Join(s.cfg.StateDir, "torrents", f.Name()))
 		}
 	}
+}
+
+// open opens it's payload as tf, unless its files are another torrent's.
+// Callers hold ctl.
+func (s *Session) open(it *item, tf *torrent.TorrentFile, o openOptions) (*Torrent, error) {
+	// Unknown when a magnet is added: one that proves private may have none.
+	if !it.e.Opened && !s.hasSources(tf, it.config().Peers) {
+		return nil, ErrNoSources
+	}
+	if err := s.overlap(it, it.e.SaveDir, tf); err != nil {
+		return nil, err
+	}
+	var t *Torrent
+	if o.saved {
+		t = openSaved(tf, it.config(), s.sh)
+	} else {
+		var err error
+		if t, err = open(s.ctx, tf, it.config(), s.sh, o); err != nil {
+			return nil, err
+		}
+	}
+	t.SetSeedProgress(it.e.Uploaded, it.e.Seeded)
+	s.set(func() { it.e.Opened = true })
+	return t, nil
+}
+
+// SourceName names a source given to Add for people and logs: a magnet
+// link itself can hold a tracker's passkey.
+func SourceName(source string) string {
+	if !strings.HasPrefix(source, "magnet:") {
+		return torrent.Printable(source)
+	}
+	link, err := magnet.Parse(source)
+	if err != nil {
+		return "magnet link"
+	}
+	return linkName(link)
 }
 
 func linkName(link magnet.Link) string {
@@ -475,12 +526,25 @@ func (s *Session) lsdPeers(ih [20]byte, peers []netip.AddrPort) {
 	}
 }
 
+// begin takes ctl for a control, unless the session has closed: another
+// process may own its files by then.
+func (s *Session) begin() error {
+	s.ctl.Lock()
+	if s.closed {
+		s.ctl.Unlock()
+		return errClosed
+	}
+	return nil
+}
+
 // Add adds the torrent source names, a magnet link or a .torrent file, at
 // the end of the queue, where it starts once it has a slot. A magnet
 // without cached metadata fetches it first, in a download slot. A torrent
 // already in the session returns its ID and ErrExists.
 func (s *Session) Add(ctx context.Context, source string, cfg TorrentConfig) (ID, error) {
-	s.ctl.Lock()
+	if err := s.begin(); err != nil {
+		return ID{}, err
+	}
 	defer s.ctl.Unlock()
 	defer s.pass()
 	if !strings.HasPrefix(source, "magnet:") {
@@ -526,7 +590,9 @@ func (s *Session) Add(ctx context.Context, source string, cfg TorrentConfig) (ID
 // AddTorrent adds tf, verifying any payload already on disk, at the end of
 // the queue, where it starts once it has a slot.
 func (s *Session) AddTorrent(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig) (ID, error) {
-	s.ctl.Lock()
+	if err := s.begin(); err != nil {
+		return ID{}, err
+	}
 	defer s.ctl.Unlock()
 	defer s.pass()
 	_, err := s.add(ctx, tf, "", cfg)
@@ -552,7 +618,7 @@ func (s *Session) add(ctx context.Context, tf *torrent.TorrentFile, source strin
 	if cfg.OutputDir, err = filepath.Abs(cmp.Or(cfg.OutputDir, ".")); err != nil {
 		return nil, err
 	}
-	if err := s.overlap(cfg.OutputDir, tf); err != nil {
+	if err := s.overlap(nil, cfg.OutputDir, tf); err != nil {
 		return nil, err
 	}
 	if s.cfg.StateDir != "" {
@@ -565,6 +631,10 @@ func (s *Session) add(ctx context.Context, tf *torrent.TorrentFile, source strin
 		return nil, err
 	}
 	it := &item{e: newEntry(tf.InfoHash, source, cfg), id: tf.InfoHash, name: torrent.Printable(tf.Name), tf: tf, t: t}
+	it.e.Opened = true
+	if link, err := magnet.Parse(source); err == nil { // from cached metadata
+		it.link = &link
+	}
 	if err := s.insert(it); err != nil {
 		t.Close()
 		return nil, err
@@ -575,10 +645,6 @@ func (s *Session) add(ctx context.Context, tf *torrent.TorrentFile, source strin
 // insert puts it at the end of the queue and saves the queue.
 func (s *Session) insert(it *item) error {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return errors.New("session closed")
-	}
 	if s.find(it.id) != nil {
 		s.mu.Unlock()
 		return ErrExists
@@ -594,30 +660,83 @@ func (s *Session) insert(it *item) error {
 	return nil
 }
 
-// overlap refuses tf in dir if one of its files is, or is in, or holds,
-// another torrent's file: they would write over each other.
-func (s *Session) overlap(dir string, tf *torrent.TorrentFile) error {
-	files, dirs := map[string]string{}, map[string]string{} // path → its torrent's name
-	s.mu.Lock()
-	for _, it := range s.items {
-		if it.tf == nil {
-			continue
+// claims are paths and the torrent using each, by lower-cased path: names
+// differing only in case are one file on some disks.
+type claims map[string][]claim
+
+type claim struct{ path, name string }
+
+func (c claims) add(path, name string) {
+	k := strings.ToLower(path)
+	if !slices.ContainsFunc(c[k], func(x claim) bool { return x.path == path }) {
+		c[k] = append(c[k], claim{path, name})
+	}
+}
+
+// owner is the torrent using path, or using the same file under a name in
+// another case.
+func (c claims) owner(path string) (string, bool) {
+	for _, x := range c[strings.ToLower(path)] {
+		if x.path == path || sameFile(x.path, path) {
+			return x.name, true
 		}
-		for _, p := range piece.PayloadPaths(it.e.SaveDir, it.tf) {
-			files[p] = it.name
+	}
+	return "", false
+}
+
+func sameFile(a, b string) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
+}
+
+// realDir is dir with its symlinks resolved, as far as it exists; known
+// caches results. shortcut: a folder mounted at two paths still looks like
+// two; compare os.SameFile of folders if that comes up.
+func realDir(dir string, known map[string]string) string {
+	if r, ok := known[dir]; ok {
+		return r
+	}
+	r, err := filepath.EvalSymlinks(dir)
+	if parent := filepath.Dir(dir); err != nil && parent != dir {
+		r = filepath.Join(realDir(parent, known), filepath.Base(dir))
+	} else if err != nil {
+		r = dir
+	}
+	known[dir] = r
+	return r
+}
+
+// overlap refuses tf in dir if one of its files is, or is in, or holds,
+// a file of a torrent other than self: they would write over each other.
+// Callers hold ctl.
+func (s *Session) overlap(self *item, dir string, tf *torrent.TorrentFile) error {
+	files, dirs, resolved := claims{}, claims{}, map[string]string{}
+	paths := func(dir string, tf *torrent.TorrentFile) []string {
+		out := piece.PayloadPaths(dir, tf)
+		for i, p := range out {
+			out[i] = filepath.Join(realDir(filepath.Dir(p), resolved), filepath.Base(p))
+		}
+		return out
+	}
+	for _, it := range s.items {
+		if it == self || it.tf == nil || !it.e.Opened {
+			continue // one that never opened has no files, whatever is there
+		}
+		for _, p := range paths(it.e.SaveDir, it.tf) {
+			files.add(p, it.name)
 			for d := filepath.Dir(p); d != filepath.Dir(d); d = filepath.Dir(d) {
-				dirs[d] = it.name
+				dirs.add(d, it.name)
 			}
 		}
 	}
-	s.mu.Unlock()
-	for _, p := range piece.PayloadPaths(dir, tf) {
-		owner, ok := files[p]
+	for _, p := range paths(dir, tf) {
+		owner, ok := files.owner(p)
 		if !ok {
-			owner, ok = dirs[p]
+			owner, ok = dirs.owner(p)
 		}
 		for d := filepath.Dir(p); !ok && d != filepath.Dir(d); d = filepath.Dir(d) {
-			owner, ok = files[d]
+			owner, ok = files.owner(d)
 		}
 		if ok {
 			return fmt.Errorf("%s is already used by %q", p, owner)
@@ -633,6 +752,9 @@ func (s *Session) save() error {
 	}
 	s.saveMu.Lock() // the last snapshot taken is the last written
 	defer s.saveMu.Unlock()
+	if s.sealed {
+		return errClosed
+	}
 	s.mu.Lock()
 	f := sessionFile{Version: sessionVersion, Settings: s.settings}
 	for _, it := range s.items {
@@ -647,9 +769,12 @@ func (s *Session) save() error {
 
 // Remove takes torrent id out of the session, stopping it, and with
 // deleteData deletes its payload and state files. Only its own files go:
-// other files in its folders stay.
+// other files in its folders stay, and a torrent that never opened has
+// none.
 func (s *Session) Remove(id ID, deleteData bool) error {
-	s.ctl.Lock()
+	if err := s.begin(); err != nil {
+		return err
+	}
 	defer s.ctl.Unlock()
 	defer s.pass() // its slot goes to the next
 	s.mu.Lock()
@@ -669,7 +794,9 @@ func (s *Session) Remove(id ID, deleteData bool) error {
 		s.mu.Unlock()
 		return err
 	}
-	s.stopFetch(it)
+	if it.fetch != nil {
+		it.fetch.stop() // metadata that arrived meanwhile is not wanted
+	}
 	var errs []error
 	if it.t != nil {
 		errs = append(errs, it.t.Close())
@@ -679,8 +806,12 @@ func (s *Session) Remove(id ID, deleteData bool) error {
 			errs = append(errs, err)
 		}
 	}
-	if deleteData && it.tf != nil {
-		errs = append(errs, piece.RemovePayload(it.e.SaveDir, it.tf))
+	if deleteData && it.tf != nil && it.e.Opened {
+		if err := s.overlap(nil, it.e.SaveDir, it.tf); err != nil {
+			errs = append(errs, fmt.Errorf("data kept: %w", err))
+		} else {
+			errs = append(errs, piece.RemovePayload(it.e.SaveDir, it.tf))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -691,12 +822,13 @@ func (s *Session) List() []Entry {
 	defer s.mu.Unlock()
 	out := make([]Entry, len(s.items))
 	for i, it := range s.items {
-		e := Entry{ID: it.id, Name: it.name, Position: i, Err: it.err, Force: it.e.Force, MaxDown: it.e.MaxDown, MaxUp: it.e.MaxUp}
+		e := Entry{ID: it.id, Name: it.name, Position: i, Err: it.err, Retrying: it.err != nil && !it.retryAt.IsZero(), Force: it.e.Force, MaxDown: it.e.MaxDown, MaxUp: it.e.MaxUp}
+		checking := it.checking || it.running && it.t.checking.Load() // before Stats: once false, they are checked
 		if it.t != nil {
 			e.Stats = it.t.Stats()
 		}
 		switch {
-		case it.checking:
+		case checking:
 			e.State = StateChecking
 		case it.err != nil:
 			e.State = StateError
@@ -747,12 +879,6 @@ func (s *Session) Reannounce(id ID) (retryAfter time.Duration, ok bool) {
 	return 0, false
 }
 
-// OpenMagnet returns link's torrent, cached in cfg.OutputDir or fetched
-// with the session's peer ID, port and DHT; see the function OpenMagnet.
-func (s *Session) OpenMagnet(ctx context.Context, link magnet.Link, cfg TorrentConfig, progress func(tried int)) (*torrent.TorrentFile, error) {
-	return OpenMagnet(ctx, link, cfg, s.sh, progress)
-}
-
 // UsesDHT reports whether the session's DHT node runs.
 func (s *Session) UsesDHT() bool { return s.sh.DHT != nil }
 
@@ -797,9 +923,16 @@ func (s *Session) Close() error {
 	}
 	wg.Wait()
 	for _, it := range items {
-		s.keepProgress(it)
+		if it.running {
+			s.takeRun(it)
+		} else {
+			s.keepProgress(it)
+		}
 	}
 	errs = append(errs, s.save())
+	s.saveMu.Lock()
+	s.sealed = true // SetGlobalLimits does not wait for ctl
+	s.saveMu.Unlock()
 	s.stopServices()
 	s.services.Wait()
 	if s.sh.UTP != nil {

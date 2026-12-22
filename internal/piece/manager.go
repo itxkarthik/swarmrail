@@ -64,6 +64,8 @@ type Manager struct {
 
 	// Resume support
 	savePath string               // path to .gtstate file (empty = no periodic saves)
+	stamps   []FileStamp          // the payload files' stamps as last saved; nil if unknown
+	stamped  []bool               // the pieces completed at that save
 	tf       *torrent.TorrentFile // for the payload's stamps
 	infoHash torrent.InfoHash     // for matching saved state
 
@@ -447,9 +449,10 @@ func (m *Manager) Completed() []bool {
 }
 
 // saveResume writes the completed pieces to the resume file, if one is
-// set, once store has flushed them, with the payload's stamps taken after
-// the flush. A failed flush keeps the previous file: it vouches only for
-// pieces flushed before.
+// set, once store has flushed them. Files we wrote new pieces to since the
+// last save are stamped after the flush; the others keep their stamp, so
+// one another program changed is checked at the next start. A failed flush
+// keeps the previous file: it vouches only for pieces flushed before.
 func (m *Manager) saveResume(store Storage) {
 	if m.savePath == "" {
 		return
@@ -459,17 +462,26 @@ func (m *Manager) saveResume(store Storage) {
 		m.log.Warn("flushing the payload failed; resume state not saved", "err", err)
 		return
 	}
-	if err := SaveResume(m.savePath, m.infoHash, completed, Stamps(filepath.Dir(m.savePath), m.tf)); err != nil {
-		m.log.Warn("saving resume state failed", "err", err)
+	fresh := slices.Clone(completed)
+	for i := range m.stamped {
+		fresh[i] = completed[i] && !m.stamped[i]
 	}
+	stamps := restamp(m.tf, m.stamps, Stamps(filepath.Dir(m.savePath), m.tf), fresh)
+	if err := SaveResume(m.savePath, m.infoHash, completed, stamps); err != nil {
+		m.log.Warn("saving resume state failed", "err", err)
+		return
+	}
+	m.stamps, m.stamped = stamps, completed
 }
 
 // SetResumePath makes Run save progress to path every saveEvery, at
 // completion and when it returns.
 func (m *Manager) SetResumePath(path string) { m.savePath = path }
 
-// SaveResume saves the resume state now, as a run does when it ends.
-func (m *Manager) SaveResume(store Storage) { m.saveResume(store) }
+// SetStamps gives the payload files' stamps from when the pieces completed
+// so far were known good. Without them saves carry none, and the next
+// start checks everything.
+func (m *Manager) SetStamps(files []FileStamp) { m.stamps, m.stamped = files, m.Completed() }
 
 // TorrentName returns the torrent's display name.
 func (m *Manager) TorrentName() string { return m.outputName }
