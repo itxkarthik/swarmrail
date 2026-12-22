@@ -186,7 +186,7 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 	}
 	if t.store == nil {
 		// resume=true: never truncate a payload already on disk.
-		fs, err := piece.OpenFileStorage(cfg.OutputDir, tf, true, cfg.Preallocate)
+		fs, err := openStorage(cfg.OutputDir, tf, true, cfg.Preallocate)
 		if err != nil {
 			return nil, fmt.Errorf("opening output files: %w", err)
 		}
@@ -196,7 +196,14 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 	t.m.SetLogger(log)
 	t.down, t.up = ratelimit.NewChild(sh.Down, cfg.MaxDown), ratelimit.NewChild(sh.Up, cfg.MaxUp)
 	t.m.SetLimits(t.down, t.up)
-	state, report, err := piece.LoadVerifiedResume(ctx, cfg.OutputDir, tf, t.store)
+	var state *piece.ResumeState
+	var report piece.ResumeReport
+	var err error
+	if completed, ok := piece.LoadFastResume(cfg.OutputDir, tf); ok {
+		state = &piece.ResumeState{Completed: completed}
+	} else {
+		state, report, err = piece.LoadVerifiedResume(ctx, cfg.OutputDir, tf, t.store)
+	}
 	switch {
 	case ctx.Err() != nil:
 		t.store.Close()
@@ -241,7 +248,7 @@ func Open(ctx context.Context, tf *torrent.TorrentFile, cfg TorrentConfig, sh *S
 	if err != nil {
 		// Written once the files are open, not on the first piece: the files
 		// are ours from now on, even if this run ends before any piece.
-		if saveErr := piece.SaveResume(statePath, tf.InfoHash, t.m.Completed()); saveErr != nil {
+		if saveErr := piece.SaveResume(statePath, tf.InfoHash, t.m.Completed(), piece.Stamps(cfg.OutputDir, tf)); saveErr != nil {
 			t.store.Close()
 			return nil, fmt.Errorf("writing resume state: %w", saveErr)
 		}
@@ -316,6 +323,11 @@ func (t *Torrent) dhtLoop(ctx context.Context, r *netRun) {
 
 // pexInterval is how often peers hear about our connections (BEP 11).
 var pexInterval = time.Minute
+
+// openStorage opens a torrent's payload files; tests wrap it.
+var openStorage = func(dir string, tf *torrent.TorrentFile, resume, preallocate bool) (piece.Storage, error) {
+	return piece.OpenFileStorage(dir, tf, resume, preallocate)
+}
 
 func (t *Torrent) publicPorts(pc *peer.PeerConnection) (tcp, udp uint16) {
 	var dhtPort uint16
@@ -422,6 +434,22 @@ func (t *Torrent) Start(ctx context.Context) {
 	t.cur, t.last = r, r
 	t.mu.Unlock()
 	go t.run(runCtx, r)
+}
+
+// recheck hashes every piece of the payload again, keeps those that match
+// and saves them. t must be stopped: nothing else writes the payload.
+func (t *Torrent) recheck(ctx context.Context) error {
+	t.life.Lock()
+	defer t.life.Unlock()
+	completed, err := piece.Recheck(ctx, t.tf, t.store)
+	if err != nil {
+		return err
+	}
+	t.m.SetCompleted(completed)
+	t.m.SaveResume(t.store)
+	t.complete = t.m.CompletedBytes() == t.m.TotalLength() // missing pieces: download, then announce completed again
+	t.refresh(StateDone)
+	return nil
 }
 
 // Stop ends the running half and returns once every goroutine, peer and

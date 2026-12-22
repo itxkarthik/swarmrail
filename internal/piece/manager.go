@@ -7,6 +7,7 @@ import (
 	"github.com/itxkarthik/swarmrail/internal/ratelimit"
 	"log/slog"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -62,8 +63,9 @@ type Manager struct {
 	sessionDownloaded atomic.Uint64
 
 	// Resume support
-	savePath string           // path to .gtstate file (empty = no periodic saves)
-	infoHash torrent.InfoHash // for matching saved state
+	savePath string               // path to .gtstate file (empty = no periodic saves)
+	tf       *torrent.TorrentFile // for the payload's stamps
+	infoHash torrent.InfoHash     // for matching saved state
 
 	// Upload support
 	store       Storage                     // set during Run for serving uploaded pieces
@@ -84,6 +86,7 @@ type Manager struct {
 // NewManager creates a Manager ready to start downloading.
 func NewManager(tf *torrent.TorrentFile, peers []*peer.PeerConnection) *Manager {
 	m := &Manager{
+		tf:             tf,
 		totalPieces:    len(tf.PieceHashes),
 		pieceLength:    uint64(tf.PieceLength),
 		totalLength:    uint64(tf.Length),
@@ -444,17 +447,19 @@ func (m *Manager) Completed() []bool {
 }
 
 // saveResume writes the completed pieces to the resume file, if one is
-// set, once store has flushed them. A failed flush keeps the previous
-// file: it vouches only for pieces flushed before.
+// set, once store has flushed them, with the payload's stamps taken after
+// the flush. A failed flush keeps the previous file: it vouches only for
+// pieces flushed before.
 func (m *Manager) saveResume(store Storage) {
 	if m.savePath == "" {
 		return
 	}
+	completed := m.Completed() // before the flush: every piece in it is flushed
 	if err := store.Sync(); err != nil {
 		m.log.Warn("flushing the payload failed; resume state not saved", "err", err)
 		return
 	}
-	if err := SaveResume(m.savePath, m.infoHash, m.Completed()); err != nil {
+	if err := SaveResume(m.savePath, m.infoHash, completed, Stamps(filepath.Dir(m.savePath), m.tf)); err != nil {
 		m.log.Warn("saving resume state failed", "err", err)
 	}
 }
@@ -462,6 +467,9 @@ func (m *Manager) saveResume(store Storage) {
 // SetResumePath makes Run save progress to path every saveEvery, at
 // completion and when it returns.
 func (m *Manager) SetResumePath(path string) { m.savePath = path }
+
+// SaveResume saves the resume state now, as a run does when it ends.
+func (m *Manager) SaveResume(store Storage) { m.saveResume(store) }
 
 // TorrentName returns the torrent's display name.
 func (m *Manager) TorrentName() string { return m.outputName }

@@ -1,17 +1,20 @@
 package tui
 
 import (
-	"charm.land/bubbles/v2/table"
+	"context"
 	"errors"
 	"fmt"
-	"github.com/itxkarthik/swarmrail/internal/tracker"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
+	"charm.land/bubbles/v2/table"
 	"github.com/itxkarthik/swarmrail/internal/client"
 	"github.com/itxkarthik/swarmrail/internal/piece"
+	"github.com/itxkarthik/swarmrail/internal/tracker"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -269,5 +272,262 @@ func TestSourcesShowUTP(t *testing.T) {
 				t.Fatalf("%dx%d view has no %q:\n%s", size.width, size.height, want, view)
 			}
 		}
+	}
+}
+
+// fakeSession is a Session that records what the list asks of it.
+type fakeSession struct {
+	entries     []client.Entry
+	added       []string
+	addCfg      client.TorrentConfig
+	addID       client.ID
+	addErr      error
+	removed     map[client.ID]bool // id → deleteData
+	paused      []client.ID
+	resumed     []client.ID
+	forced      map[client.ID]bool
+	moved       map[client.ID]int
+	limits      map[client.ID][2]int64
+	gdown, gup  int64
+	reannounced []client.ID
+	rechecked   []client.ID
+}
+
+func newFakeSession(entries ...client.Entry) *fakeSession {
+	return &fakeSession{entries: entries, removed: map[client.ID]bool{}, forced: map[client.ID]bool{},
+		moved: map[client.ID]int{}, limits: map[client.ID][2]int64{}}
+}
+
+func (f *fakeSession) List() []client.Entry { return slices.Clone(f.entries) }
+func (f *fakeSession) Torrent(id client.ID) (*client.Stats, bool) {
+	for _, e := range f.entries {
+		if e.ID == id {
+			return e.Stats, true
+		}
+	}
+	return nil, false
+}
+func (f *fakeSession) Add(_ context.Context, source string, cfg client.TorrentConfig) (client.ID, error) {
+	f.added, f.addCfg = append(f.added, source), cfg
+	return f.addID, f.addErr
+}
+func (f *fakeSession) Remove(id client.ID, deleteData bool) error {
+	f.removed[id] = deleteData
+	return nil
+}
+func (f *fakeSession) Pause(id client.ID) error               { f.paused = append(f.paused, id); return nil }
+func (f *fakeSession) Resume(id client.ID) error              { f.resumed = append(f.resumed, id); return nil }
+func (f *fakeSession) ForceStart(id client.ID, on bool) error { f.forced[id] = on; return nil }
+func (f *fakeSession) Move(id client.ID, pos int) error       { f.moved[id] = pos; return nil }
+func (f *fakeSession) SetLimits(id client.ID, down, up int64) error {
+	f.limits[id] = [2]int64{down, up}
+	return nil
+}
+func (f *fakeSession) Recheck(id client.ID) error { f.rechecked = append(f.rechecked, id); return nil }
+func (f *fakeSession) Settings() client.Settings {
+	return client.Settings{MaxDownloads: 3, MaxSeeds: 5}
+}
+func (f *fakeSession) GlobalLimits() (int64, int64)   { return f.gdown, f.gup }
+func (f *fakeSession) SetGlobalLimits(down, up int64) { f.gdown, f.gup = down, up }
+func (f *fakeSession) Reannounce(id client.ID) (time.Duration, bool) {
+	f.reannounced = append(f.reannounced, id)
+	return 0, true
+}
+
+func press(m tea.Model, ks ...string) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	for _, k := range ks {
+		var msg tea.KeyPressMsg
+		switch k {
+		case "enter":
+			msg = tea.KeyPressMsg{Code: tea.KeyEnter}
+		case "esc":
+			msg = tea.KeyPressMsg{Code: tea.KeyEscape}
+		default:
+			r := []rune(k)[0]
+			msg = tea.KeyPressMsg{Code: unicode.ToLower(r), Text: k}
+			if unicode.IsUpper(r) {
+				msg.Mod = tea.ModShift
+			}
+		}
+		m, cmd = m.Update(msg)
+	}
+	return m, cmd
+}
+
+func typeText(m tea.Model, s string) tea.Model {
+	for _, r := range s {
+		m, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	return m
+}
+
+// run carries out the session call a key started and hands its result back.
+func run(t *testing.T, m tea.Model, cmd tea.Cmd) tea.Model {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("no command")
+	}
+	m, _ = m.Update(cmd())
+	return m
+}
+
+var idA, idB = client.ID{0xa}, client.ID{0xb}
+
+func twoEntries() *fakeSession {
+	return newFakeSession(
+		client.Entry{ID: idA, Name: "alpha", State: client.StateDownloading, Stats: &client.Stats{Name: "alpha", TotalLength: 100, PiecesTotal: 1, Pieces: []bool{false}}},
+		client.Entry{ID: idB, Name: "beta", State: client.StatePaused, Position: 1, Stats: &client.Stats{Name: "beta", TotalLength: 100, PiecesTotal: 1, Pieces: []bool{false}}},
+	)
+}
+
+func sized(m tea.Model) tea.Model {
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	return m
+}
+
+func TestListAddsMagnetAndPath(t *testing.T) {
+	f := newFakeSession()
+	m := sized(NewApp(f, client.TorrentConfig{OutputDir: "/dl", SeedRatio: 2}, nil))
+	link := "magnet:?xt=urn:btih:" + strings.Repeat("ab", 20)
+	m, _ = press(m, "a")
+	m = typeText(m, link)
+	m, cmd := press(m, "enter")
+	m = run(t, m, cmd)
+	m, _ = press(m, "a")
+	m = typeText(m, "/x/a.torrent")
+	_, cmd = press(m, "enter")
+	run(t, m, cmd)
+	if !slices.Equal(f.added, []string{link, "/x/a.torrent"}) || f.addCfg.OutputDir != "/dl" || f.addCfg.SeedRatio != 2 {
+		t.Fatalf("added %q with %+v", f.added, f.addCfg)
+	}
+}
+
+func TestListAddDuplicateFocusesIt(t *testing.T) {
+	f := twoEntries()
+	f.addID, f.addErr = idB, client.ErrExists
+	m := sized(NewApp(f, client.TorrentConfig{}, nil))
+	m, _ = press(m, "a")
+	m = typeText(m, "/x/b.torrent")
+	m, cmd := press(m, "enter")
+	m = run(t, m, cmd)
+	if got := m.(App).selected(); got != idB {
+		t.Fatalf("selected %v, want the existing torrent", got)
+	}
+}
+
+func TestListRemoveConfirm(t *testing.T) {
+	f := twoEntries()
+	m := sized(NewApp(f, client.TorrentConfig{}, nil))
+	m, cmd := press(m, "x", "esc")
+	if cmd != nil {
+		t.Fatal("esc still removes")
+	}
+	m, cmd = press(m, "x", "k")
+	m = run(t, m, cmd)
+	if del, ok := f.removed[idA]; !ok || del {
+		t.Fatalf("k: removed %v", f.removed)
+	}
+	m, _ = press(m, "j")
+	_, cmd = press(m, "x", "d")
+	run(t, m, cmd)
+	if del, ok := f.removed[idB]; !ok || !del {
+		t.Fatalf("d: removed %v", f.removed)
+	}
+}
+
+func TestListPauseForceMove(t *testing.T) {
+	f := twoEntries()
+	m := sized(NewApp(f, client.TorrentConfig{}, nil))
+	for _, k := range []string{"p", "f"} {
+		var cmd tea.Cmd
+		m, cmd = press(m, k)
+		m = run(t, m, cmd)
+	}
+	m, _ = press(m, "j")
+	for _, k := range []string{"p", "K"} {
+		var cmd tea.Cmd
+		m, cmd = press(m, k)
+		m = run(t, m, cmd)
+	}
+	if !slices.Equal(f.paused, []client.ID{idA}) || !slices.Equal(f.resumed, []client.ID{idB}) || !f.forced[idA] {
+		t.Fatalf("paused %v resumed %v forced %v", f.paused, f.resumed, f.forced)
+	}
+	if pos, ok := f.moved[idB]; !ok || pos != 0 {
+		t.Fatalf("K moved %v", f.moved)
+	}
+	_, cmd := press(m, "J")
+	run(t, m, cmd)
+	if f.moved[idB] != 2 {
+		t.Fatalf("J moved %v", f.moved)
+	}
+}
+
+func TestListDetailAndBack(t *testing.T) {
+	f := twoEntries()
+	m := sized(NewApp(f, client.TorrentConfig{}, nil))
+	m, _ = press(m, "d") // on the list: the global limit
+	if f.gdown == 0 || len(f.limits) != 0 {
+		t.Fatalf("list d: global %d, per-torrent %v", f.gdown, f.limits)
+	}
+	m, _ = press(m, "enter")
+	if v := m.View().Content; !strings.Contains(v, "Sources") || !strings.Contains(v, "alpha") {
+		t.Fatalf("enter did not open the detail view:\n%s", v)
+	}
+	m, _ = press(m, "u") // in the detail view: this torrent's limit
+	if l, ok := f.limits[idA]; !ok || l[1] == 0 {
+		t.Fatalf("detail u: per-torrent %v", f.limits)
+	}
+	m, _ = press(m, "esc")
+	if v := m.View().Content; !strings.Contains(v, "beta") || strings.Contains(v, "Sources") {
+		t.Fatalf("esc did not go back to the list:\n%s", v)
+	}
+}
+
+func TestListFitsSmallTerminals(t *testing.T) {
+	f := twoEntries()
+	f.entries = append(f.entries, client.Entry{ID: client.ID{0xc}, Name: "fetching\x1b[2J", State: client.StateFetching, Position: 2})
+	for _, size := range []struct {
+		w, h int
+		last string // the rightmost column it has room for
+	}{{120, 30, "↑"}, {60, 12, "Done"}, {30, 6, "State"}} {
+		var m tea.Model = NewApp(f, client.TorrentConfig{}, nil)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: size.w, Height: size.h})
+		v := m.View().Content
+		if strings.Contains(v, "\x1b[2J") {
+			t.Fatalf("raw escape in the view")
+		}
+		lines := strings.Split(v, "\n")
+		for _, line := range lines {
+			if got := lipgloss.Width(line); got > size.w {
+				t.Fatalf("%dx%d line width %d:\n%s", size.w, size.h, got, v)
+			}
+		}
+		if !strings.Contains(v, size.last) || len(lines) > size.h {
+			t.Fatalf("%dx%d: no %q column or %d lines:\n%s", size.w, size.h, size.last, len(lines), v)
+		}
+	}
+}
+
+// A paused torrent's run has ended, but its detail view says Paused, not
+// Finished with "press q to exit".
+func TestDetailShowsSessionState(t *testing.T) {
+	f := twoEntries()
+	f.entries[0].State, f.entries[0].Stats.State = client.StatePaused, client.StateDone
+	m, _ := press(sized(NewApp(f, client.TorrentConfig{}, nil)), "enter")
+	if v := m.View().Content; !strings.Contains(v, "Paused") || strings.Contains(v, "Finished") || strings.Contains(v, "Press q") {
+		t.Fatalf("detail of a paused torrent:\n%s", v)
+	}
+	if f.entries[0].Stats.State != client.StateDone {
+		t.Fatal("the session's snapshot was modified")
+	}
+}
+
+func TestListRecheck(t *testing.T) {
+	f := twoEntries()
+	m, cmd := press(sized(NewApp(f, client.TorrentConfig{}, nil)), "c")
+	run(t, m, cmd)
+	if !slices.Equal(f.rechecked, []client.ID{idA}) {
+		t.Fatalf("rechecked %v", f.rechecked)
 	}
 }

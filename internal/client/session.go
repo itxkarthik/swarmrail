@@ -134,6 +134,7 @@ type item struct {
 	slotSeed  bool // the pool slot is from
 	slotSince time.Time
 	idle      bool
+	checking  bool       // Recheck is hashing its payload
 	samples   []upSample // uploaded totals over the last idleWindow
 	fetch     *fetch     // the metadata fetch under way
 }
@@ -147,6 +148,8 @@ type Entry struct {
 	Stats    *Stats // nil while fetching metadata or failed
 	Err      error  // with StateError: why
 	Force    bool   // force-started: runs without a slot
+	MaxDown  int64  // its own limits, bytes/s; 0 is unlimited
+	MaxUp    int64
 }
 
 // NewSession binds the listen port, TCP and, for the DHT or uTP, UDP, and
@@ -688,11 +691,13 @@ func (s *Session) List() []Entry {
 	defer s.mu.Unlock()
 	out := make([]Entry, len(s.items))
 	for i, it := range s.items {
-		e := Entry{ID: it.id, Name: it.name, Position: i, Err: it.err, Force: it.e.Force}
+		e := Entry{ID: it.id, Name: it.name, Position: i, Err: it.err, Force: it.e.Force, MaxDown: it.e.MaxDown, MaxUp: it.e.MaxUp}
 		if it.t != nil {
 			e.Stats = it.t.Stats()
 		}
 		switch {
+		case it.checking:
+			e.State = StateChecking
 		case it.err != nil:
 			e.State = StateError
 		case it.e.Paused:

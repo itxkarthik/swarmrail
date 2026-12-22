@@ -24,7 +24,7 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - encrypted peer connections (MSE/PE), preferred by default, so ISPs cannot spot and throttle the traffic
 - rarest-first piece selection with endgame fallback
 - SHA1 verification and disk writes
-- resume state saved as `.gtstate`
+- resume state saved as `.gtstate`, with fast resume: a restart skips hashing data that has not changed
 - WebSeed support via BEP 17 and BEP 19
 - responsive Bubble Tea/Bubbles TUI with exact progress, speed, ETA, and unified peer/WebSeed sources
 - manual tracker reannounce from the TUI with a tracker-friendly cooldown
@@ -102,6 +102,8 @@ go build -o swarmrail ./cmd/swarmrail
 ```
 
 SwarmRail keeps one session: the torrents added to it, their order in the queue, and the settings. It lives in `swarmrail` under the user config directory (`~/.config/swarmrail` on Linux, `~/Library/Application Support/swarmrail` on macOS, `%AppData%\swarmrail` on Windows): `session.json`, each torrent's metadata in `torrents/`, and the DHT routing table. Settings typed on the command line (`--max-down`, `--max-up`, `--max-downloads`, `--max-seeds`, `--output`, `--port`, `--encryption`, `--no-dht`, `--no-lsd`, `--no-utp`, `--no-portmap`) replace the saved ones and are saved; those left out keep their saved values. `--seed-ratio`, `--seed-time`, `--no-seed` and `--preallocate` apply to the torrents on this command line only. `--output` is the folder new torrents are saved to; the first run uses `~/Downloads` if there is one, else the current directory. Only one SwarmRail runs per session: a second one prints `SwarmRail is already running; add it from the TUI` and exits.
+
+On a restart SwarmRail does not hash a torrent's data again if every one of its files has the size and modification time it had when its pieces were last saved (after the data was flushed to disk); only a torrent whose files changed is checked in full. Size and modification time are a heuristic: a tool that rewrites bytes in place and puts the old time back, a restored backup, or a disk error goes unseen. If a file may have changed that way, or a torrent's data seems wrong, select it in the TUI and press `c`: SwarmRail stops it, hashes all of its data, keeps only the pieces that match, and downloads the rest again.
 
 Torrents take turns. At most `--max-downloads` torrents download at once and `--max-seeds` seed at once (0 is no limit); the rest wait, queued, in the order they were added. A finished download moves to the seed queue and frees its slot. A seed that has sent less than 1 KiB/s for five minutes stops counting against `--max-seeds`, so another can start, but it keeps serving any peer that asks. Without `--tui`, a terminal shows one line, `N active · M queued · ↓ rate · ↑ rate`; anywhere else (a log file, a service) SwarmRail writes a line each time a torrent changes state.
 

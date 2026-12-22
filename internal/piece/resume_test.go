@@ -34,7 +34,7 @@ func TestLoadVerifiedResumeResetsMissingSingleFilePieces(t *testing.T) {
 	tf := resumeTestTorrent("payload.bin", piece0, piece1)
 	dir := t.TempDir()
 	statePath := StateFilePath(dir, tf.Name, tf.InfoHash)
-	if err := SaveResume(statePath, tf.InfoHash, []bool{true, true}); err != nil {
+	if err := SaveResume(statePath, tf.InfoHash, []bool{true, true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, tf.Name), piece0, 0o644); err != nil {
@@ -72,7 +72,7 @@ func TestLoadVerifiedResumeReadsPiecesAcrossMultipleFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "two.bin"), []byte("defgh"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true, true}); err != nil {
+	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true, true}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -93,7 +93,7 @@ func TestLoadVerifiedResumeMigratesLegacyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy := LegacyStateFilePath(dir, tf.Name)
-	if err := SaveResume(legacy, tf.InfoHash, []bool{true}); err != nil {
+	if err := SaveResume(legacy, tf.InfoHash, []bool{true}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -115,10 +115,10 @@ func TestLoadVerifiedResumeMigratesLegacyState(t *testing.T) {
 func TestSaveResumeLeavesNoTemporaryFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.gtstate")
-	if err := SaveResume(path, [20]byte{1}, []bool{true}); err != nil {
+	if err := SaveResume(path, [20]byte{1}, []bool{true}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveResume(path, [20]byte{1}, []bool{false}); err != nil {
+	if err := SaveResume(path, [20]byte{1}, []bool{false}, nil); err != nil {
 		t.Fatalf("replacing existing state: %v", err)
 	}
 	state, err := LoadResume(path, [20]byte{1}, 1)
@@ -169,7 +169,7 @@ func TestResumeVerifiesAcrossPadFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true}); err != nil {
+	if err := SaveResume(StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	state, report, err := verifyResume(t, dir, tf)
@@ -211,7 +211,7 @@ func TestSaveResumeWritesPackedBitfield(t *testing.T) {
 		completed[i] = i%2 == 0
 	}
 	path := filepath.Join(t.TempDir(), "s.gtstate")
-	if err := SaveResume(path, [20]byte{1}, completed); err != nil {
+	if err := SaveResume(path, [20]byte{1}, completed, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
@@ -242,7 +242,7 @@ func TestLoadResumeReadsLegacyBoolArray(t *testing.T) {
 
 func TestLoadResumeRejectsShortBitfield(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.gtstate")
-	if err := SaveResume(path, [20]byte{1}, make([]bool, 8)); err != nil {
+	if err := SaveResume(path, [20]byte{1}, make([]bool, 8), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadResume(path, [20]byte{1}, 9); err == nil {
@@ -358,6 +358,7 @@ type syncStorage struct {
 	path, ih string
 	err      error
 	seen     [][]bool
+	during   func() // runs inside Sync, as a write landing mid-flush
 }
 
 func (s *syncStorage) Sync() error {
@@ -366,6 +367,9 @@ func (s *syncStorage) Sync() error {
 	st, err := LoadResume(s.path, ih, 2)
 	if err == nil {
 		s.seen = append(s.seen, st.Completed)
+	}
+	if s.during != nil {
+		s.during()
 	}
 	return s.err
 }
@@ -376,7 +380,7 @@ func newSyncManager(t *testing.T, dir string, syncErr error) (*Manager, *syncSto
 	t.Helper()
 	tf := resumeTestTorrent("payload.bin", []byte("abcd"), []byte("efgh"))
 	path := StateFilePath(dir, tf.Name, tf.InfoHash)
-	if err := SaveResume(path, tf.InfoHash, []bool{false, false}); err != nil {
+	if err := SaveResume(path, tf.InfoHash, []bool{false, false}, nil); err != nil {
 		t.Fatal(err)
 	}
 	m := NewManager(tf, nil)
@@ -408,5 +412,65 @@ func TestSyncFailureKeepsSnapshot(t *testing.T) {
 	m.saveResume(store)
 	if after, _ := os.ReadFile(path); string(after) != string(before) {
 		t.Fatalf("resume file changed after a failed Sync: %s → %s", before, after)
+	}
+}
+
+// Fast resume trusts the saved pieces only while every payload file has
+// the size and modification time it had when they were saved.
+func TestLoadFastResume(t *testing.T) {
+	tf := resumeTestTorrent("payload.bin", []byte("abcd"), []byte("efgh"))
+	dir := t.TempDir()
+	file, path := filepath.Join(dir, tf.Name), StateFilePath(dir, tf.Name, tf.InfoHash)
+	if err := os.WriteFile(file, []byte("abcdefgh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	save := func(files []FileStamp) {
+		t.Helper()
+		if err := SaveResume(path, tf.InfoHash, []bool{true, false}, files); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(Stamps(dir, tf))
+	if got, ok := LoadFastResume(dir, tf); !ok || !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("stamped: %v %v", got, ok)
+	}
+	save(nil)
+	if _, ok := LoadFastResume(dir, tf); ok {
+		t.Fatal("trusted a state without file stamps")
+	}
+	save(Stamps(dir, tf))
+	if err := os.Chtimes(file, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadFastResume(dir, tf); ok {
+		t.Fatal("trusted a file whose mtime changed")
+	}
+	save(Stamps(dir, tf))
+	if err := os.Truncate(file, 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadFastResume(dir, tf); ok {
+		t.Fatal("trusted a file whose size changed")
+	}
+	save(nil)
+	os.Remove(file)
+	if Stamps(dir, tf) != nil {
+		t.Fatal("stamped a missing file")
+	}
+	if _, ok := LoadFastResume(dir, tf); ok {
+		t.Fatal("trusted no stamps against no files")
+	}
+}
+
+// A piece completed while the payload flushes may not be on disk yet: the
+// save that follows must not list it.
+func TestPieceDuringSyncNotSaved(t *testing.T) {
+	m, store, path := newSyncManager(t, t.TempDir(), nil)
+	store.during = func() { m.SetCompleted([]bool{true, true}) }
+	m.saveResume(store)
+	var ih torrent.InfoHash
+	copy(ih[:], store.ih)
+	if st, err := LoadResume(path, ih, 2); err != nil || !st.Completed[0] || st.Completed[1] {
+		t.Fatalf("saved %v, %v; want [true false]", st, err)
 	}
 }

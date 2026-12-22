@@ -33,7 +33,7 @@ func TestPEXThreePeers(t *testing.T) {
 	store := piece.NewMemStorage(tf.Length)
 	store.WriteAt(payload[:half], 0)
 	dir := t.TempDir()
-	if err := piece.SaveResume(piece.StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true, true, false, false}); err != nil {
+	if err := piece.SaveResume(piece.StateFilePath(dir, tf.Name, tf.InfoHash), tf.InfoHash, []bool{true, true, false, false}, nil); err != nil {
 		t.Fatal(err)
 	}
 	s, err := New(t.Context(), tf, Config{OutputDir: dir, Storage: store})
