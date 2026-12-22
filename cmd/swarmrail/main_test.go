@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/itxkarthik/swarmrail/internal/mse"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,7 +16,7 @@ import (
 
 	"github.com/itxkarthik/swarmrail/internal/bencode"
 	"github.com/itxkarthik/swarmrail/internal/client"
-	"github.com/itxkarthik/swarmrail/internal/torrent"
+	"github.com/itxkarthik/swarmrail/internal/mse"
 )
 
 func TestFlagsRejectNegativeSeedRatio(t *testing.T) {
@@ -26,7 +26,7 @@ func TestFlagsRejectNegativeSeedRatio(t *testing.T) {
 		}
 	}
 	o, err := parseFlags([]string{"-seed-ratio", "1.5", "-seed-time", "2m", "-no-seed", "x.torrent"}, io.Discard)
-	if err != nil || o.cfg.SeedRatio != 1.5 || o.cfg.SeedTime != 2*time.Minute || !o.cfg.NoSeed || o.torrentPath != "x.torrent" {
+	if err != nil || o.cfg.SeedRatio != 1.5 || o.cfg.SeedTime != 2*time.Minute || !o.cfg.NoSeed || !slices.Equal(o.sources, []string{"x.torrent"}) {
 		t.Fatalf("parsed %+v, err %v", o, err)
 	}
 }
@@ -40,14 +40,13 @@ func TestFlagsPortMap(t *testing.T) {
 	}
 }
 
-func TestProgressLineShowsSeedingRatio(t *testing.T) {
-	prev := &client.Stats{Uploaded: 1_000_000}
-	s := &client.Stats{State: client.StateSeeding, TotalLength: 2_000_000, Uploaded: 3_000_000}
-	got := progressLine(s, prev, time.Second)
-	for _, want := range []string{"Seeding", "ratio 1.50", "up 2.0 MB/s"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("progressLine = %q, missing %q", got, want)
-		}
+func TestSummaryLine(t *testing.T) {
+	st := func(down, up uint64) *client.Stats { return &client.Stats{Transferred: down, Uploaded: up} }
+	prev := []client.Entry{{State: client.StateDownloading, Stats: st(0, 1_000_000)}, {State: client.StateSeeding, Stats: st(0, 0)}}
+	list := []client.Entry{{State: client.StateDownloading, Stats: st(500_000, 1_000_000)}, {State: client.StateSeeding, Stats: st(0, 2_000_000)},
+		{State: client.StateQueued}, {State: client.StatePaused}}
+	if got, want := summaryLine(list, prev, time.Second), "2 active · 1 queued · ↓ 500 KB/s · ↑ 2.0 MB/s"; got != want {
+		t.Fatalf("summaryLine = %q, want %q", got, want)
 	}
 }
 
@@ -62,20 +61,17 @@ func TestLineClearerStartsRecordsOnCleanLine(t *testing.T) {
 }
 
 // Off a terminal (a log file, a service) there are no escape codes and no
-// line per second: only state changes and the final line are written.
-func TestStatusOutputOffTerminal(t *testing.T) {
-	down := &client.Stats{State: client.StateDownloading, TotalLength: 100}
-	seed := &client.Stats{State: client.StateSeeding, TotalLength: 100}
-	if got := statusOutput(false, false, down, down); got != "" {
-		t.Fatalf("unchanged state wrote %q", got)
+// line per second: only a line per torrent state change.
+func TestStateLinesOffTerminal(t *testing.T) {
+	a, b := client.ID{1}, client.ID{2}
+	states := map[client.ID]client.State{}
+	got := stateLines([]client.Entry{{ID: a, Name: "a", State: client.StateDownloading}, {ID: b, Name: "b\x1b[2J", State: client.StateQueued}}, states)
+	if len(got) != 2 || got[0] != "a: Downloading" || strings.ContainsRune(got[1], '\x1b') {
+		t.Fatalf("first lines %q", got)
 	}
-	for _, got := range []string{statusOutput(false, false, seed, down), statusOutput(false, true, seed, seed)} {
-		if !strings.HasPrefix(got, "Seeding") || !strings.HasSuffix(got, "\n") || strings.ContainsAny(got, "\r\x1b") {
-			t.Fatalf("off-terminal line = %q", got)
-		}
-	}
-	if got := statusOutput(true, false, down, down); !strings.HasPrefix(got, "\r") || !strings.HasSuffix(got, "\x1b[K") {
-		t.Fatalf("terminal redraw = %q", got)
+	got = stateLines([]client.Entry{{ID: a, Name: "a", State: client.StateDownloading}, {ID: b, Name: "b", State: client.StateError, Err: errors.New("disk full")}}, states)
+	if len(got) != 1 || got[0] != "b: Error: disk full" {
+		t.Fatalf("after one change %q", got)
 	}
 }
 
@@ -117,9 +113,10 @@ func TestRunTrackerlessWithoutDHTFails(t *testing.T) {
 	}
 	oldArgs := os.Args
 	t.Cleanup(func() { os.Args = oldArgs })
+	isolate(t)
 	os.Args = []string{"swarmrail", "-output", dir, "-port", strconv.Itoa(port), "-no-portmap", "-no-lsd", path}
-	if err := run(); !errors.Is(err, errNoSources) {
-		t.Fatalf("run = %v, want %v", err, errNoSources)
+	if err := run(); !errors.Is(err, client.ErrNoSources) {
+		t.Fatalf("run = %v, want %v", err, client.ErrNoSources)
 	}
 }
 
@@ -140,6 +137,7 @@ func TestRunTrackerlessWithLSDStarts(t *testing.T) {
 	}
 	oldArgs, oldNotify := os.Args, signalNotifyContext
 	t.Cleanup(func() { os.Args, signalNotifyContext = oldArgs, oldNotify })
+	isolate(t)
 	os.Args = []string{"swarmrail", "-output", dir, "-port", "0", "-no-dht", "-no-portmap", path}
 	signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {
 		ctx, cancel := context.WithCancel(parent)
@@ -167,6 +165,7 @@ func TestRunCtrlCDuringCheckIsClean(t *testing.T) {
 	}
 	oldArgs, oldNotify := os.Args, signalNotifyContext
 	t.Cleanup(func() { os.Args, signalNotifyContext = oldArgs, oldNotify })
+	isolate(t)
 	os.Args = []string{"swarmrail", "-output", dir, "-port", "0", "-no-dht", "-no-portmap", path}
 	signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {
 		ctx, cancel := context.WithCancel(parent)
@@ -175,15 +174,6 @@ func TestRunCtrlCDuringCheckIsClean(t *testing.T) {
 	}
 	if err := run(); err != nil {
 		t.Fatalf("run after Ctrl-C = %v, want nil", err)
-	}
-}
-
-// With the DHT a public torrent needs no tracker; a private one always
-// does (BEP 27), and so does any torrent with -no-dht.
-func TestHasSourcesDHT(t *testing.T) {
-	public, private := &torrent.TorrentFile{}, &torrent.TorrentFile{Private: true}
-	if !hasSources(public, nil, true) || hasSources(public, nil, false) || hasSources(private, nil, true) {
-		t.Fatal("DHT sources misjudged")
 	}
 }
 
@@ -243,60 +233,11 @@ func TestFlagsDHT(t *testing.T) {
 	}
 }
 
-func TestLoadTorrentMagnet(t *testing.T) {
-	s, dir := testSession(t), t.TempDir()
-	_, _, err := loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20), s, dir, false, io.Discard, false)
-	if err == nil || !strings.Contains(err.Error(), "the DHT is off") {
-		t.Fatalf("magnet without sources: %v", err)
-	}
-	if _, _, err := loadTorrent(t.Context(), "magnet:?dn=x", s, dir, false, io.Discard, false); err == nil || !strings.Contains(err.Error(), "info hash") {
-		t.Fatalf("magnet without a hash: %v", err)
-	}
-	_, _, err = loadTorrent(t.Context(), filepath.Join(t.TempDir(), "missing.torrent"), s, dir, false, io.Discard, false)
-	if err == nil || !strings.Contains(err.Error(), "reading torrent file") {
-		t.Fatalf("missing file: %v", err)
-	}
-}
-
 func TestUsageMentionsMagnet(t *testing.T) {
 	var out strings.Builder
-	parseFlags(nil, &out)
-	if !strings.Contains(out.String(), "Usage: swarmrail [flags] <torrent-file|magnet-link>") {
+	parseFlags([]string{"-h"}, &out)
+	if !strings.Contains(out.String(), "Usage: swarmrail [flags] [torrent-file|magnet-link ...]") {
 		t.Fatalf("usage = %q", out.String())
-	}
-}
-
-func TestLoadTorrentMagnetKeepsLinkPeers(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel() // no fetch: only the parse result matters
-	_, peers, _ := loadTorrent(ctx, "magnet:?xt=urn:btih:"+strings.Repeat("ab", 20)+"&x.pe=127.0.0.1:1", testSession(t), t.TempDir(), false, io.Discard, false)
-	if len(peers) != 1 || peers[0].String() != "127.0.0.1:1" {
-		t.Fatalf("peers = %v", peers)
-	}
-}
-
-// A cached magnet whose metadata has no trackers, opened from a link with
-// no tr= or x.pe=, has no way to find peers: fail instead of waiting forever.
-func TestLoadTorrentCachedMagnetWithoutSources(t *testing.T) {
-	dir := t.TempDir()
-	info, err := bencode.Marshal(map[string]any{"length": 1, "name": "a", "piece length": 16384, "pieces": strings.Repeat("x", 20)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tf, err := torrent.ParseInfo(info)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := torrent.MarshalMetainfo(tf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(client.CachePath(dir, tf.InfoHash), raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = loadTorrent(t.Context(), "magnet:?xt=urn:btih:"+tf.InfoHash.String(), testSession(t), dir, false, io.Discard, false)
-	if err == nil || !strings.Contains(err.Error(), "no tracker") {
-		t.Fatalf("err = %v, want the no-tracker error", err)
 	}
 }
 
@@ -319,14 +260,104 @@ func TestFlagsUTP(t *testing.T) {
 	}
 }
 
-// testSession is a session on a free port, TCP only, closed when the test
-// ends.
-func testSession(t *testing.T) *client.Session {
+// isolate gives run a state directory of the test's own.
+func isolate(t *testing.T) string {
 	t.Helper()
-	s, err := client.NewSession(t.Context(), client.SessionConfig{})
+	dir, old := t.TempDir(), userConfigDir
+	userConfigDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { userConfigDir = old })
+	return dir
+}
+
+// Only the flags typed on the command line replace saved settings; a
+// first run takes every flag's value.
+func TestParseFlagsVisited(t *testing.T) {
+	o, err := parseFlags([]string{"-max-seeds", "2", "-no-dht", "-output", "/dl", "a.torrent", "b.torrent"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
-	return s
+	saved := client.Settings{Port: 7000, MaxSeeds: 9, MaxDownloads: 4, SaveDir: "/x", DHT: true, LSD: true, UTP: true, Encryption: "require", MaxUp: 5}
+	want := saved
+	want.MaxSeeds, want.DHT, want.SaveDir = 2, false, "/dl"
+	if got := o.merge(saved, true); got != want {
+		t.Fatalf("over saved settings: %+v\nwant %+v", got, want)
+	}
+	first := o.merge(client.Settings{}, false)
+	if first.Port != 6881 || first.MaxDownloads != 3 || first.MaxSeeds != 2 || first.DHT || !first.UTP || !first.LSD ||
+		!first.PortMap || first.Encryption != "prefer" || first.SaveDir != "/dl" {
+		t.Fatalf("first run: %+v", first)
+	}
+	if !slices.Equal(o.sources, []string{"a.torrent", "b.torrent"}) {
+		t.Fatalf("sources %v", o.sources)
+	}
+}
+
+func TestDefaultSaveDir(t *testing.T) {
+	home := t.TempDir()
+	wd, _ := os.Getwd()
+	if got := defaultSaveDir(home); got != wd {
+		t.Fatalf("no Downloads folder: %q, want the current directory %q", got, wd)
+	}
+	os.Mkdir(filepath.Join(home, "Downloads"), 0o755)
+	if got := defaultSaveDir(home); got != filepath.Join(home, "Downloads") {
+		t.Fatalf("with Downloads: %q", got)
+	}
+}
+
+func TestLockedMessage(t *testing.T) {
+	dir := isolate(t)
+	s, err := client.NewSession(t.Context(), client.SessionConfig{StateDir: filepath.Join(dir, "swarmrail")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"swarmrail", "-port", "0", "-no-portmap", "-no-dht", "-no-lsd"}
+	var out strings.Builder
+	if code := report(&out, run()); code != 1 || out.String() != "SwarmRail is already running; add it from the TUI\n" {
+		t.Fatalf("exit %d, printed %q", code, out.String())
+	}
+}
+
+type fakeLister struct{ lists [][]client.Entry }
+
+func (f *fakeLister) List() []client.Entry {
+	l := f.lists[0]
+	if len(f.lists) > 1 {
+		f.lists = f.lists[1:]
+	}
+	return l
+}
+
+// With -no-seed the command exits once its own torrents are downloaded;
+// torrents restored from earlier runs do not hold it open.
+func TestNoSeedExitsForOwnSources(t *testing.T) {
+	own, restored := client.ID{1}, client.ID{2}
+	full := &client.Stats{PiecesDone: 4, PiecesTotal: 4}
+	half := &client.Stats{PiecesDone: 2, PiecesTotal: 4}
+	f := &fakeLister{lists: [][]client.Entry{
+		{{ID: own, State: client.StateDownloading, Stats: half}, {ID: restored, State: client.StateDownloading, Stats: half}},
+		{{ID: own, State: client.StateFinished, Stats: full}, {ID: restored, State: client.StateDownloading, Stats: half}},
+	}}
+	tick := make(chan time.Time)
+	done := make(chan error, 1)
+	go func() { done <- watch(t.Context(), f, []client.ID{own}, true, io.Discard, false, tick) }()
+	select {
+	case err := <-done:
+		t.Fatalf("returned while its torrent was downloading: %v", err)
+	case tick <- time.Now():
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not exit once its torrent finished")
+	}
+	failed := &fakeLister{lists: [][]client.Entry{{{ID: own, Name: "x", State: client.StateError, Err: errors.New("disk full")}}}}
+	if err := watch(t.Context(), failed, []client.ID{own}, true, io.Discard, false, nil); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("own torrent failed: %v", err)
+	}
 }

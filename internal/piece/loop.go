@@ -215,7 +215,7 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 		l.completed = true
 		stopWebseeds() // nothing left to fetch
 		if l.verified != l.lastSave {
-			l.m.saveResume()
+			l.m.saveResume(l.disk)
 			l.lastSave = l.verified
 		}
 		if onComplete == nil {
@@ -263,7 +263,7 @@ func (l *loop) run(parent context.Context, initial []*peer.PeerConnection, onCom
 			l.chokeRound(now)
 		case <-saveTick.C:
 			if l.verified != l.lastSave {
-				l.m.saveResume()
+				l.m.saveResume(l.disk)
 				l.lastSave = l.verified
 			}
 		case <-ctx.Done():

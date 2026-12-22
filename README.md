@@ -28,7 +28,8 @@ SwarmRail is a BitTorrent client written in Go. It implements torrent parsing, t
 - WebSeed support via BEP 17 and BEP 19
 - responsive Bubble Tea/Bubbles TUI with exact progress, speed, ETA, and unified peer/WebSeed sources
 - manual tracker reannounce from the TUI with a tracker-friendly cooldown
-- download and upload rate limits, set by flag and changed live from the TUI
+- many torrents in one session, with a download queue: download and seed slots, force-start, and a session that comes back after a restart
+- download and upload rate limits for the whole session, set by flag and changed live from the TUI
 - bounded peer-wire frames, upload requests, and filesystem-safe torrent paths
 - strict, canonical bencode decoding and sorted-key encoding, covered by fuzz tests
 
@@ -60,11 +61,20 @@ go build -o swarmrail ./cmd/swarmrail
 ## Run
 
 ```bash
-# CLI
-./swarmrail --output /downloads path/to/file.torrent
+# Add two torrents to the session and run it until Ctrl-C
+./swarmrail --output /downloads a.torrent b.torrent
+
+# Run the session again: everything added earlier comes back, in order
+./swarmrail
 
 # TUI
 ./swarmrail --tui --output /downloads path/to/file.torrent
+
+# Three downloads and five seeds at once (the defaults)
+./swarmrail --max-downloads 3 --max-seeds 5
+
+# Download, then exit instead of seeding
+./swarmrail --no-seed path/to/file.torrent
 
 # Custom inbound listen port
 ./swarmrail --port 6881 --output /downloads path/to/file.torrent
@@ -91,11 +101,15 @@ go build -o swarmrail ./cmd/swarmrail
 ./swarmrail --output /downloads 'magnet:?xt=urn:btih:...&tr=udp://tracker.example:1337'
 ```
 
+SwarmRail keeps one session: the torrents added to it, their order in the queue, and the settings. It lives in `swarmrail` under the user config directory (`~/.config/swarmrail` on Linux, `~/Library/Application Support/swarmrail` on macOS, `%AppData%\swarmrail` on Windows): `session.json`, each torrent's metadata in `torrents/`, and the DHT routing table. Settings typed on the command line (`--max-down`, `--max-up`, `--max-downloads`, `--max-seeds`, `--output`, `--port`, `--encryption`, `--no-dht`, `--no-lsd`, `--no-utp`, `--no-portmap`) replace the saved ones and are saved; those left out keep their saved values. `--seed-ratio`, `--seed-time`, `--no-seed` and `--preallocate` apply to the torrents on this command line only. `--output` is the folder new torrents are saved to; the first run uses `~/Downloads` if there is one, else the current directory. Only one SwarmRail runs per session: a second one prints `SwarmRail is already running; add it from the TUI` and exits.
+
+Torrents take turns. At most `--max-downloads` torrents download at once and `--max-seeds` seed at once (0 is no limit); the rest wait, queued, in the order they were added. A finished download moves to the seed queue and frees its slot. A seed that has sent less than 1 KiB/s for five minutes stops counting against `--max-seeds`, so another can start, but it keeps serving any peer that asks. Without `--tui`, a terminal shows one line, `N active · M queued · ↓ rate · ↑ rate`; anywhere else (a log file, a service) SwarmRail writes a line each time a torrent changes state.
+
 Peer connections are encrypted with Message Stream Encryption (MSE, also called Protocol Encryption), which many ISPs' traffic shaping cannot see through and some swarms require. With the default `--encryption prefer`, SwarmRail encrypts every connection it opens, dials a peer again in plain BitTorrent if the peer hangs up on the key exchange (one that stays silent until the deadline is not retried), and accepts incoming peers either way. `require` refuses anything that is not RC4 encrypted end to end, and `disable` never encrypts. The key exchange is 768-bit Diffie-Hellman, then RC4 with the first 1 KiB of keystream dropped, as the spec says. It hides the traffic; it does not authenticate anyone, and RC4 is weak, so treat it as obfuscation, not privacy. Incoming handshakes are bounded: weak public keys are refused, padding past 512 bytes ends the handshake, and it must finish within 10 seconds.
 
-Rates count piece data only, in bytes per second with decimal K, M and G (500K is 500,000 bytes/s), and 0 is unlimited. In the TUI, `d` and `u` lower the download and upload limit one step (10K, 20K, 50K, … 100M; the first step down from unlimited is the one below the current speed), `D` and `U` raise it, and past 100M it is unlimited again. Uploads wait for their share before each 16 KiB block is read from disk. Downloads are held back where they start: a block is requested only when the limit allows it, so nothing arrives faster than asked for and peers' connections are never stalled. A webseed fetches a whole piece at full speed, and its next fetch waits until the limit has caught up.
+Rate limits cover the whole session, every torrent together. They count piece data only, in bytes per second with decimal K, M and G (500K is 500,000 bytes/s), and 0 is unlimited. In the TUI, `d` and `u` lower the download and upload limit one step (10K, 20K, 50K, … 100M; the first step down from unlimited is the one below the current speed), `D` and `U` raise it, and past 100M it is unlimited again. Uploads wait for their share before each 16 KiB block is read from disk. Downloads are held back where they start: a block is requested only when the limit allows it, so nothing arrives faster than asked for and peers' connections are never stalled. A webseed fetches a whole piece at full speed, and its next fetch waits until the limit has caught up.
 
-A magnet link needs no tracker: SwarmRail finds peers through the DHT, the link's trackers (`tr=`), and its peers (`x.pe=`), and fetches the metadata from them (BEP 9). With `--no-dht` it needs a tracker or a peer. The fetched metadata is cached as `<infohash>.torrent` in the output directory and reused on the next start; trackers and webseeds in the link replace the cached ones. While fetching, SwarmRail announces a placeholder `left` of 16 KiB, because the size is not known yet.
+A magnet link needs no tracker: SwarmRail finds peers through the DHT, the link's trackers (`tr=`), and its peers (`x.pe=`), and fetches the metadata from them (BEP 9). With `--no-dht` it needs a tracker or a peer. The fetched metadata is kept with the session and cached as `<infohash>.torrent` in the output directory; trackers and webseeds in the link replace the cached ones. While fetching, SwarmRail announces a placeholder `left` of 16 KiB, because the size is not known yet.
 
 ## Test
 

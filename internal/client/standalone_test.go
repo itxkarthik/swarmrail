@@ -34,8 +34,8 @@ type Config struct {
 // New opens tf in a new session, unstarted. The session closes when ctx
 // ends, or at once if opening fails.
 func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (*Torrent, error) {
-	s, err := NewSession(context.WithoutCancel(ctx), SessionConfig{Port: cfg.Port, Encryption: cfg.Encryption,
-		UTP: cfg.UTP, UTPOnly: cfg.UTPOnly, Logger: cfg.Logger})
+	s, err := newSession(context.WithoutCancel(ctx), SessionConfig{Port: cfg.Port, Encryption: cfg.Encryption,
+		UTP: cfg.UTP, UTPOnly: cfg.UTPOnly, Logger: cfg.Logger}, hooks{manual: true})
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +44,7 @@ func New(ctx context.Context, tf *torrent.TorrentFile, cfg Config) (*Torrent, er
 	}
 	t, err := s.add(ctx, tf, "", TorrentConfig{OutputDir: cfg.OutputDir, Preallocate: cfg.Preallocate,
 		SeedRatio: cfg.SeedRatio, SeedTime: cfg.SeedTime, NoSeed: cfg.NoSeed,
-		MaxDown: cfg.MaxDown, MaxUp: cfg.MaxUp, Storage: cfg.Storage, Peers: cfg.Peers}, false)
+		MaxDown: cfg.MaxDown, MaxUp: cfg.MaxUp, Storage: cfg.Storage, Peers: cfg.Peers})
 	if err != nil {
 		s.Close()
 		return nil, err
