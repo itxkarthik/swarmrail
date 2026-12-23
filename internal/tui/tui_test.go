@@ -728,3 +728,50 @@ func TestDetailsFollowRetry(t *testing.T) {
 		t.Fatalf("details after the retry began:\n%s", v)
 	}
 }
+
+// styledText returns the text drawn with the SGR parameters sgr, one entry
+// per line that has any.
+func styledText(view, sgr string) (out []string) {
+	runs := regexp.MustCompile(`\x1b\[([0-9;]*)m([^\x1b]*)`)
+	for _, line := range strings.Split(view, "\n") {
+		var text string
+		for _, run := range runs.FindAllStringSubmatch(line, -1) {
+			if strings.Contains(run[1], sgr) {
+				text += run[2]
+			}
+		}
+		if text != "" {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+func TestListTitleFillsWidth(t *testing.T) {
+	const onIndigo = "48;2;124;58;237"
+	for _, width := range []int{60, 72, 80, 132} {
+		var m tea.Model = NewApp(twoEntries(), client.TorrentConfig{}, nil)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		inner := width - 8 // the box, its padding and margin
+		if m.(App).bare() {
+			inner = width - 2
+		}
+		if bar := styledText(m.View().Content, onIndigo); len(bar) != 1 || lipgloss.Width(bar[0]) != inner {
+			t.Errorf("width %d: title bar %q, want one line of %d", width, bar, inner)
+		}
+	}
+}
+
+func TestSelectedRowIsGreen(t *testing.T) {
+	const onGreen = "38;2;34;197;94"
+	m := sized(NewApp(twoEntries(), client.TorrentConfig{}, nil))
+	m, _ = press(m, "j")
+	if rows := styledText(m.View().Content, onGreen); len(rows) != 1 || !strings.Contains(rows[0], "beta") {
+		t.Errorf("list: green rows %q, want only beta's", rows)
+	}
+	src := &fakeSource{stats: client.Stats{Sources: []piece.SourceSnapshot{{Kind: "webseed", Endpoint: "first"}, {Kind: "webseed", Endpoint: "second"}}}}
+	green := strings.Join(styledText(viewAt(t, NewModel(src, nil), 120, 30), onGreen), "\n") // the speed is green too
+	if !strings.Contains(green, "first") || strings.Contains(green, "second") {
+		t.Errorf("details: green text %q, want the first source's row and not the second's", green)
+	}
+}

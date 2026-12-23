@@ -27,8 +27,7 @@ var (
 			Foreground(white).
 			Background(indigo).
 			Bold(true).
-			Padding(0, 2).
-			Width(80)
+			Padding(0, 2)
 
 	// Section titles
 	SectionStyle = lipgloss.NewStyle().

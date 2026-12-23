@@ -130,7 +130,7 @@ func NewModel(src Source, cancel context.CancelFunc) Model {
 	spinnerModel := spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(lipgloss.NewStyle().Foreground(indigo)))
 	tableStyles := table.DefaultStyles()
 	tableStyles.Header = tableStyles.Header.Foreground(indigo).Bold(true)
-	tableStyles.Cell = tableStyles.Cell.Foreground(white)
+	// No cell colour: it would paint over the selected row's.
 	tableStyles.Selected = tableStyles.Selected.Foreground(green).Bold(true)
 	sources := table.New(table.WithFocused(true), table.WithHeight(6), table.WithStyles(tableStyles))
 	helpModel := help.New()

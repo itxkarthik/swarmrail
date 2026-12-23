@@ -122,7 +122,7 @@ type App struct {
 func NewApp(s Session, defaults client.TorrentConfig, cancel context.CancelFunc) App {
 	styles := table.DefaultStyles()
 	styles.Header = styles.Header.Foreground(indigo).Bold(true)
-	styles.Cell = styles.Cell.Foreground(white)
+	// No cell colour: it would paint over the selected row's.
 	styles.Selected = styles.Selected.Foreground(green).Bold(true)
 	km := table.DefaultKeyMap() // without d and u, which set limits here
 	km.HalfPageUp, km.HalfPageDown = key.NewBinding(key.WithDisabled()), key.NewBinding(key.WithDisabled())
@@ -462,7 +462,7 @@ func (a App) View() tea.View {
 		content = "Loading..."
 	} else {
 		var b strings.Builder
-		b.WriteString(HeaderStyle.Render("SwarmRail") + "\n")
+		b.WriteString(HeaderStyle.Width(a.table.Width()).Render("SwarmRail") + "\n")
 		b.WriteString(a.totals() + "\n")
 		b.WriteString(a.table.View() + "\n")
 		switch a.mode {
